@@ -2278,3 +2278,23 @@ at the X selection, Latin-1 STRING, owner like xfreerdp3 -> relay as UTF-8, tear
 connected to a FreeRDP shadow server. **Not verified:** the last hop into a real RDP guest (FreeRDP's shadow server has no clipboard
 channel and I did not open sessions on the live host): that xfreerdp3 forwards a UTF8_STRING owner to the guest follows from
 `xf_cliprdr.c` (XFixes owner notify, UTF8_STRING in its client formats) and from the Xvfb leg being identical to what x11vnc's owner did.
+
+### I87 · Mouse thumb wheel and back/forward buttons never reached the guest, and could navigate the Cockpit page away · Sev L · FIXED (1.11.8.20261128)
+The Guacamole mouse state carries only left/middle/right/up/down. A horizontal wheel (Logitech MX Master 3 thumb wheel) and browser buttons 3/4
+(back/forward) were dropped, and in the main Cockpit window a back/forward click or horizontal swipe navigated the PAGE. Worse, for a pure
+horizontal wheel event `Guacamole.Mouse` falls back to `wheelDelta` when `deltaY` is 0 and could turn it into a vertical scroll.
+**Fix (page-side, `guac-rdp.js` TESTHOOK:XMOUSE block):** a capture-phase listener on the display container.
+- Horizontal wheel: `deltaX` is accumulated (pixel/line/page `deltaMode`; 50 px per click, max 8 clicks per event) and each step is sent as
+  Shift down, wheel click (button 4/5 press + release at the current pointer position, held buttons preserved), Shift up. **Direction:**
+  `deltaX > 0` (scroll right) = wheel DOWN, `deltaX < 0` = wheel UP (browsers scroll right on Shift+wheel-down); constant `XM_RIGHT_IS_WHEEL_DOWN`.
+  A Shift the user physically holds is not pressed/released again. Pure vertical events are untouched; for diagonal events only the horizontal
+  part is handled here and Guacamole.Mouse still sends the vertical part once. Pure horizontal events are hidden from Guacamole.Mouse.
+- Back/forward (mousedown): Alt_L down, Left/Right down, up, Alt_L up (a physically held Alt is left alone). mousedown, mouseup and auxclick of
+  buttons 3/4 get `preventDefault` + `stopPropagation` (Chromium navigates on mouseup).
+- Keys use `sendGuestKeyEvent` directly (never `keyboard.press`; see the TYPECLIP comment). Nothing is sent without a connected client.
+- New option "Extra mouse buttons" (default on; remembered like the other connect-bar controls, hash + localStorage, so pop-outs inherit it).
+  When off, horizontal wheel and buttons 3/4 are still kept from navigating the browser but nothing is sent.
+Same page for the pop-out window and every scenario (bridge, wayland-vnc, remote, vnc). The page has no view-only mode (the relay allow-list does
+not let the browser set `read-only`), so there is no input-disabled state to honour beyond "no client".
+**Verified:** unit tests `tests/js/extra_mouse.test.js`. **Not verified:** a real Logitech mouse and a real browser (no live-host changes).
+In the pop-out the browser has no history to leave, so only the guest mapping matters there (owner note).

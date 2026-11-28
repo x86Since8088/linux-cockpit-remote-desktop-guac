@@ -116,6 +116,7 @@
         clipboardOn = !$("opt-clipboard") || $("opt-clipboard").checked;
         soundOn = !!($("opt-audio") && $("opt-audio").checked);
         traceOn = !!($("opt-trace") && $("opt-trace").checked);
+        xmouseOn = !$("opt-xmouse") || $("opt-xmouse").checked;
     }
     // Opt-in diagnostic logging for clipboard and sound specifically -- the two
     // paths this project's own history shows get reported as "just doesn't
@@ -878,7 +879,7 @@
         head.appendChild(title); head.appendChild(closeBtn);
         card.appendChild(head);
         [ "target", "hostwrap", "portwrap", "authwrap", "credwrap", "passwrap",
-          "resolution", "scale", "opt-clipboard", "opt-audio", "opt-trace" ].forEach(function (id) {
+          "resolution", "scale", "opt-clipboard", "opt-audio", "opt-xmouse", "opt-trace" ].forEach(function (id) {
             moveField(card, id);
         });
         var btns = document.createElement("div"); btns.className = "row";
@@ -1354,6 +1355,96 @@
         curScale = s;
         d.scale(s);
     }
+
+    // ---- Extra mouse controls (I87): thumb wheel + back/forward buttons -------
+    // The Guacamole mouse state carries only left/middle/right/up/down, so a
+    // horizontal wheel (MX Master thumb wheel) and browser buttons 3/4 (back /
+    // forward) cannot reach the guest, and in the main Cockpit window a back
+    // click or horizontal swipe navigates the PAGE away. This block translates
+    // them page-side: horizontal wheel -> Shift + vertical wheel clicks (the
+    // common convention), back/forward -> Alt+Left / Alt+Right. Keys go through
+    // sendGuestKeyEvent directly, never keyboard.press (see the TYPECLIP block's
+    // comment: keyboard.press shares state with real keystrokes).
+    // TESTHOOK:XMOUSE:BEGIN -- tests/js/extra_mouse.test.js extracts this block
+    // (verbatim); outer scope needed: client, keyboard, sendGuestKeyEvent,
+    // realShiftDown, guestMouseState (all stubbed in the test).
+    // Direction convention: browsers scroll RIGHT on Shift+wheel-DOWN, so
+    // deltaX > 0 (scroll right) -> wheel DOWN (button 5) under Shift, and
+    // deltaX < 0 -> wheel UP (button 4). Flip this one constant to invert.
+    var XM_RIGHT_IS_WHEEL_DOWN = true;
+    var XM_STEP_PX = 50;           // accumulated horizontal pixels per wheel click
+    var XM_PX_PER_LINE = 40;       // deltaMode 1 (lines)
+    var XM_PX_PER_PAGE = 800;      // deltaMode 2 (pages)
+    var XM_MAX_STEPS = 8;          // clicks per single event (a fling cannot flood the guest)
+    var XM_SHIFT_L = 0xFFE1, XM_ALT_L = 0xFFE9, XM_LEFT = 0xFF51, XM_RIGHT = 0xFF53;
+    var xmouseOn = true;           // the "Extra mouse buttons" option
+    var xmWheelAccum = 0;
+    var xmLastState = null;        // newest pointer state seen by Guacamole.Mouse (x, y, buttons)
+    var xmInstalledOn = [];
+    function xmNoteState(st) {
+        xmLastState = { x: st.x, y: st.y, left: !!st.left, middle: !!st.middle, right: !!st.right };
+    }
+    function xmReady() { return !!(client && xmouseOn); }
+    function xmDeltaXPx(e) {
+        var dx = e.deltaX || 0;
+        if (e.deltaMode === 1) return dx * XM_PX_PER_LINE;
+        if (e.deltaMode === 2) return dx * XM_PX_PER_PAGE;
+        return dx;
+    }
+    function xmAltHeld() {
+        var p = keyboard && keyboard.pressed;
+        return !!(p && (p[0xFFE9] || p[0xFFEA] || p[0xFE03]));
+    }
+    function xmWheelClick(goDown) {
+        var st = xmLastState;
+        if (!client || !st) return;
+        client.sendMouseState(guestMouseState({ x: st.x, y: st.y, left: st.left, middle: st.middle, right: st.right, up: !goDown, down: goDown }));
+        client.sendMouseState(guestMouseState({ x: st.x, y: st.y, left: st.left, middle: st.middle, right: st.right, up: false, down: false }));
+    }
+    function xmHandleWheel(e) {
+        var dx = e.deltaX || 0;
+        if (!dx) return;                       // pure vertical: Guacamole.Mouse handles it untouched
+        e.preventDefault();                    // never let the browser swipe back/forward
+        // Pure horizontal: Guacamole.Mouse would read wheelDelta as VERTICAL (its
+        // deltaY is 0), so hide the event from it. Diagonal events still reach it
+        // and it uses only deltaY, so the vertical part is sent exactly once.
+        if (!e.deltaY) e.stopPropagation();
+        if (!xmReady() || !xmLastState) { xmWheelAccum = 0; return; }
+        var px = xmDeltaXPx(e);
+        if (xmWheelAccum && (xmWheelAccum > 0) !== (px > 0)) xmWheelAccum = 0;   // direction change
+        xmWheelAccum += px;
+        var whole = Math.floor(Math.abs(xmWheelAccum) / XM_STEP_PX);
+        if (!whole) return;
+        var right = xmWheelAccum > 0;
+        xmWheelAccum -= (right ? 1 : -1) * whole * XM_STEP_PX;
+        var steps = Math.min(XM_MAX_STEPS, whole);
+        var goDown = (right === XM_RIGHT_IS_WHEEL_DOWN);
+        var shiftHeld = realShiftDown();       // a Shift the user physically holds stays untouched
+        if (!shiftHeld) sendGuestKeyEvent(true, XM_SHIFT_L);
+        for (var i = 0; i < steps; i++) xmWheelClick(goDown);
+        if (!shiftHeld) sendGuestKeyEvent(false, XM_SHIFT_L);
+    }
+    function xmHandleButton(e) {
+        if (e.button !== 3 && e.button !== 4) return;
+        e.preventDefault();                    // the browser/Cockpit must not navigate (Chromium: on mouseup)
+        e.stopPropagation();
+        if (e.type !== "mousedown" || !xmReady()) return;
+        var arrow = (e.button === 3) ? XM_LEFT : XM_RIGHT;
+        var altHeld = xmAltHeld();
+        if (!altHeld) sendGuestKeyEvent(true, XM_ALT_L);
+        sendGuestKeyEvent(true, arrow);
+        sendGuestKeyEvent(false, arrow);
+        if (!altHeld) sendGuestKeyEvent(false, XM_ALT_L);
+    }
+    // Capture phase on the display's container: runs before Guacamole.Mouse's own
+    // listeners on the display element. Idempotent per container.
+    function installExtraMouse(box) {
+        if (!box || xmInstalledOn.indexOf(box) >= 0) return;
+        xmInstalledOn.push(box);
+        box.addEventListener("wheel", xmHandleWheel, { capture: true, passive: false });
+        ["mousedown", "mouseup", "auxclick"].forEach(function (t) { box.addEventListener(t, xmHandleButton, true); });
+    }
+    // TESTHOOK:XMOUSE:END
 
     // Translate a Guacamole.Mouse.State from rendered pixels to guest pixels using
     // the live scale, preserving buttons and scroll. See curScale above.
@@ -2013,9 +2104,10 @@
         // Divide the mouse position by the live display scale (guestMouseState) so
         // clicks land on the right guest pixel at any zoom and after any resize.
         if (typeof mouse.onEach === "function")
-            mouse.onEach(["mousedown", "mouseup", "mousemove"], function (e) { if (client) client.sendMouseState(guestMouseState(e.state)); });
+            mouse.onEach(["mousedown", "mouseup", "mousemove"], function (e) { xmNoteState(e.state); if (client) client.sendMouseState(guestMouseState(e.state)); });
         else
-            mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = function (st) { if (client) client.sendMouseState(guestMouseState(st)); };
+            mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = function (st) { xmNoteState(st); if (client) client.sendMouseState(guestMouseState(st)); };
+        installExtraMouse(box);   // I87: thumb wheel + back/forward (capture phase, before Guacamole.Mouse)
         // Keyboard capture needs FOCUS. This plugin runs inside a Cockpit iframe,
         // and Guacamole.Keyboard only sees keydown/keyup while its target element
         // holds focus. It previously listened on `document` with nothing ever
@@ -3320,6 +3412,7 @@
         { key: "scale",  id: "scale",         kind: "select" },
         { key: "clip",   id: "opt-clipboard", kind: "check"  },
         { key: "audio",  id: "opt-audio",     kind: "check"  },
+        { key: "xmouse", id: "opt-xmouse",    kind: "check"  },
         { key: "trace",  id: "opt-trace",     kind: "check"  }
     ];
     var CONTROLS_LS_KEY = "edy-rdp-controls";
@@ -3455,6 +3548,10 @@
             saveClipPref(client && activeKey ? activeKey : $("target").value, clipboardOn);
             trace("clipboard", "toggle -> " + (clipboardOn ? "on" : "off"));
             if (client) setStatus(clipboardOn ? "Clipboard passthrough on." : "Clipboard passthrough off.");
+        });
+        $("opt-xmouse").addEventListener("change", function () {
+            xmouseOn = $("opt-xmouse").checked; xmWheelAccum = 0;
+            if (client) setStatus(xmouseOn ? "Extra mouse buttons on." : "Extra mouse buttons off.");
         });
         $("opt-audio").addEventListener("change", function () {
             soundOn = $("opt-audio").checked;
