@@ -1,3 +1,12 @@
+## 1.11.8.20261128 - 2026-11-28
+
+Extra mouse controls (KNOWN_ISSUES I87): Logitech MX Master 3 thumb wheel and back/forward buttons on the Remote Desktop page.
+
+- **New:** horizontal wheel is sent to the session as Shift + vertical scroll (scroll right = wheel down); back/forward buttons as Alt+Left / Alt+Right.
+- **Fix:** over the display, back/forward clicks and horizontal swipes no longer navigate the Cockpit page away.
+- **Option:** "Extra mouse buttons" (default on, remembered; when off nothing is sent but navigation is still blocked over the display).
+- Static page change only (`guac-rdp.js`, `index.html`); tests in `tests/js/extra_mouse.test.js`.
+
 ## 1.11.7.20261127 - 2026-11-27
 
 Bridge clipboard, both directions (KNOWN_ISSUES I85, I86; I83's open cause is found). Owner-reported live on 1.11.6 (console):
