@@ -59,7 +59,7 @@ function make(opts) {
         SEAT_MODE: opts.seat === undefined ? true : opts.seat,
         activeKey: 'console',
         keyboard: { reset() { calls.keyReset++; } },
-        connect(k) { calls.connect.push(k); if (opts.connectThrows) throw new Error('boom'); },
+        connect(k) { calls.connect.push(k); },
         setTimeout(f, ms) { timers.push({ f, ms, live: true }); return timers.length; },
         clearTimeout(id) { if (timers[id - 1]) timers[id - 1].live = false; },
     });
@@ -161,51 +161,46 @@ test('input blocked while shown; Enter/Space still activate the button; released
     assert.strictEqual(x.prevented, 0, 'handlers removed after hide');
 });
 
-test('Reconnect: runs connect with the same key, shows Reconnecting, disabled; success hides', () => {
+test('Reconnect: reloads the page immediately, no connect(), no timer; shows Reconnecting, disabled', () => {
     const s = make();
     s.ctx.dcOnDrop(true, 'r');
     s.button().fire('click', ev({}));
-    assert.deepStrictEqual(s.calls.connect, ['console']);
+    assert.strictEqual(s.calls.reload, 1);
+    assert.deepStrictEqual(s.calls.connect, []);
+    assert.strictEqual(s.timers.length, 0);
     assert.strictEqual(s.button().disabled, true);
     assert.match(s.button().textContent, /Reconnecting/);
-    assert.ok(s.modal(), 'still up until connected');
-    assert.strictEqual(s.timers.length, 1);
-    assert.strictEqual(s.timers[0].ms, s.ctx.RECONNECT_TIMEOUT_MS);
-    assert.strictEqual(s.ctx.RECONNECT_TIMEOUT_MS, 15000);
+    assert.ok(s.modal(), 'stays up while the reload happens');
+});
+
+test('double-click / concurrent reconnect guard: a single reload', () => {
+    const s = make();
+    s.ctx.dcOnDrop(true, 'r');
+    s.button().fire('click', ev({}));
+    s.button().fire('click', ev({}));
+    s.button().fire('click', ev({}));
+    assert.strictEqual(s.calls.reload, 1);
+    assert.deepStrictEqual(s.calls.connect, []);
+});
+
+test('a drop event after Reconnect was clicked is swallowed (no second reload, no new modal)', () => {
+    const s = make();
+    s.ctx.dcOnDrop(true, 'r');
+    s.button().fire('click', ev({}));
+    assert.strictEqual(s.ctx.dcOnDrop(false, 'x'), true);
+    assert.strictEqual(s.calls.reload, 1);
+});
+
+test('if the page reconnects on its own the modal is hidden', () => {
+    const s = make();
+    s.ctx.dcOnDrop(true, 'r');
     s.ctx.dcOnConnected();
-    assert.strictEqual(s.modal(), undefined, 'hidden after connected');
-    assert.strictEqual(s.timers[0].live, false, 'timeout cancelled');
-    assert.strictEqual(s.calls.reload, 0);
+    assert.strictEqual(s.modal(), undefined);
 });
 
-test('Reconnect timeout forces location.reload', () => {
-    const s = make();
-    s.ctx.dcOnDrop(true, 'r');
-    s.button().fire('click', ev({}));
-    s.timers[0].f();
-    assert.strictEqual(s.calls.reload, 1);
-});
-
-test('Reconnect failure (error during reconnect, or connect throwing) forces location.reload', () => {
-    const s = make();
-    s.ctx.dcOnDrop(true, 'r');
-    s.button().fire('click', ev({}));
-    assert.strictEqual(s.ctx.dcOnDrop(false, 'RDP error: x'), true);   // never reached connected state
-    assert.strictEqual(s.calls.reload, 1);
-    const t = make({ connectThrows: true });
-    t.ctx.dcOnDrop(true, 'r');
-    t.button().fire('click', ev({}));
-    assert.strictEqual(t.calls.reload, 1);
-});
-
-test('double-click / concurrent reconnect guard', () => {
-    const s = make();
-    s.ctx.dcOnDrop(true, 'r');
-    s.button().fire('click', ev({}));
-    s.button().fire('click', ev({}));
-    s.button().fire('click', ev({}));
-    assert.strictEqual(s.calls.connect.length, 1);
-    assert.strictEqual(s.timers.length, 1);
+test('dead code removed: no in-place reconnect path, timeout constant or timer', () => {
+    assert.ok(!/RECONNECT_TIMEOUT_MS|dcTimer|dcReload/.test(block));
+    assert.ok(!/(^|[^A-Za-z])connect\(/.test(block));
 });
 
 test('a second drop while the modal is up does not stack modals', () => {

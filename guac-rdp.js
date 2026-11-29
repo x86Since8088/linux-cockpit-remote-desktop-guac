@@ -1843,20 +1843,15 @@
     // When a session that WAS up ends unexpectedly in a pop-out window (relay
     // channel closed, tunnel/guacd/RDP error, or a bare unexpected disconnect), a
     // full-viewport, undismissable alertdialog says so and offers Reconnect. It
-    // stays until a reconnect reaches the connected state; if the reconnect fails
-    // or does not connect within RECONNECT_TIMEOUT_MS the page is force-reloaded
-    // (the hash keeps the auto-connect parameters; it holds no secrets).
+    // stays until the page is reloaded: Reconnect immediately calls
+    // location.reload() (the hash keeps the auto-connect parameters; it holds no
+    // secrets). If the page somehow reconnects on its own the modal is hidden.
     // Never shown for a deliberate Disconnect/window close (teardown() is then
     // already running: `disposing`) nor for a failure before the first success.
     // TESTHOOK:DCMODAL:BEGIN -- tests/js/popout_reconnect_modal.test.js extracts this block
-    var RECONNECT_TIMEOUT_MS = 15000;
     var dcEl = null, dcReasonEl = null, dcBtn = null;
-    var dcShown = false, dcReconnecting = false, dcTimer = null;
+    var dcShown = false, dcReconnecting = false;
     function dcIsPopout() { return !!(MONITOR_MODE || SEAT_MODE); }
-    function dcReload() {
-        if (dcTimer) { clearTimeout(dcTimer); dcTimer = null; }
-        location.reload();
-    }
     function dcKeyBlock(ev) {
         if (!dcShown) return;
         var k = ev.key;
@@ -1912,7 +1907,6 @@
         dcBtn.focus();
     }
     function dcHide() {
-        if (dcTimer) { clearTimeout(dcTimer); dcTimer = null; }
         dcReconnecting = false;
         if (!dcShown) return;
         dcShown = false;
@@ -1922,22 +1916,20 @@
         if (dcEl && dcEl.parentNode) dcEl.parentNode.removeChild(dcEl);
     }
     // Called on every unexpected end of a session. Returns true if it took the
-    // event (modal shown, or reconnect failed -> reload).
+    // event (modal shown, or a reload is already under way).
     function dcOnDrop(wasUp, reason) {
         if (!dcIsPopout()) return false;
-        if (dcReconnecting) { dcReload(); return true; }   // the reconnect itself failed
+        if (dcReconnecting) return true;                   // reload already requested; the page is going away
         if (!wasUp) return false;                          // initial-connect failure: today's behaviour
         dcShow(reason);
         return true;
     }
-    function dcOnConnected() { if (dcShown || dcReconnecting) dcHide(); }
+    function dcOnConnected() { if (dcShown) dcHide(); }   // page reconnected on its own
     function dcReconnect() {
         if (!dcShown || dcReconnecting) return;            // double-click / concurrent guard
         dcReconnecting = true;
         dcBtn.disabled = true; dcBtn.textContent = "Reconnecting…";
-        dcTimer = setTimeout(dcReload, RECONNECT_TIMEOUT_MS);
-        try { connect(activeKey || undefined); }           // same flow, same parameters; old client was disposed by teardown()
-        catch (e) { dcReload(); }
+        location.reload();                                 // fresh page, same hash parameters
     }
     // TESTHOOK:DCMODAL:END
 
