@@ -1,3 +1,12 @@
+## 1.11.10.20261129 - 2026-11-29
+
+Pop-out "disconnected" modal: Reconnect now reloads (KNOWN_ISSUES I88).
+
+- **Change:** clicking Reconnect immediately reloads the page (button shows "Reconnecting…" and is disabled; double clicks reload once). Removed the
+  in-place reconnect attempt and its 15 s timeout.
+- When it shows, non-dismissability, focus trap and input blocking are unchanged.
+- Static page change only (`guac-rdp.js`); tests in `tests/js/popout_reconnect_modal.test.js`.
+
 ## 1.11.9.20261129 - 2026-11-29
 
 Pop-out "disconnected" modal (KNOWN_ISSUES I88).
