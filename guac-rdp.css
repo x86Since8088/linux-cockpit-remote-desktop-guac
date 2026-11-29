@@ -325,3 +325,12 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
     .st-skip { color: #9aa5a0; }
     .st-run  { color: #d0b75c; }
 }
+
+/* Pop-out "disconnected" modal (I88): full-viewport, undismissable overlay. */
+#dcmodal { position:fixed; inset:0; z-index:2147483000; display:flex; align-items:center;
+           justify-content:center; background:rgba(0,0,0,.72); }
+#dcmodal .dc-card { max-width:32rem; margin:1rem; padding:1.25rem 1.5rem; background:var(--panel);
+           color:var(--ink); border:1px solid var(--line); border-top:4px solid var(--err);
+           border-radius:4px; box-shadow:0 8px 32px rgba(0,0,0,.5); }
+#dcmodal h2 { margin:0 0 .5rem; font-size:1.15rem; }
+#dcmodal p { margin:0 0 1rem; color:var(--muted); overflow-wrap:anywhere; }

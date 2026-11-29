@@ -2298,3 +2298,24 @@ Same page for the pop-out window and every scenario (bridge, wayland-vnc, remote
 not let the browser set `read-only`), so there is no input-disabled state to honour beyond "no client".
 **Verified:** unit tests `tests/js/extra_mouse.test.js`. **Not verified:** a real Logitech mouse and a real browser (no live-host changes).
 In the pop-out the browser has no history to leave, so only the guest mapping matters there (owner note).
+
+### I88 · A pop-out whose relay channel closed was left showing a dead display and a one-line status · Sev M · FIXED (1.11.9.20261129)
+When the relay channel closed ("Relay error: relay channel closed (disconnected)"), or the tunnel/guacd/RDP reported an error, the pop-out
+(`#monitor` / `#seat` windows, which have no connect bar) was left blank with only the status line changed; the owner asked for a
+persistent full-screen modal with a Reconnect button.
+**Fix (page-side, `guac-rdp.js` TESTHOOK:DCMODAL block, `guac-rdp.css` `#dcmodal`):** a `role="alertdialog"` `aria-modal="true"` full-viewport
+overlay "Disconnected from the remote session" plus the underlying reason. Not dismissable: backdrop clicks, Escape and all keys are swallowed
+(capture-phase document handlers, so nothing reaches the remote), no close control, focus trapped on Reconnect. Hidden only when a
+reconnect reaches the connected state (client state 3).
+- **Origin:** `CockpitRelayTunnel` channel `close` handler with `options.problem` -> `tunnel.onerror` -> `explain("Relay error", e)`.
+- **Triggers covered (only when the session had been up, `sessionWasOpen`, and no teardown was already running):** tunnel `onerror` (relay channel
+  closed with a problem, protocol error, guacd `error` instruction), `client.onerror` ("RDP error"), and a bare unexpected client state 5
+  (e.g. a channel closed without a problem). **Not shown:** Disconnect button, window close/pagehide, settings-driven reconnects (all run
+  `teardown()`, `disposing` is set), greeter follow-up reconnects, initial-connect failures (today's behaviour), and the main Cockpit
+  window (modal is pop-out only: `MONITOR_MODE || SEAT_MODE`).
+- **Reconnect:** disables the button ("Reconnecting…"), runs the existing `connect(activeKey)` flow (old client already disposed by
+  `teardown`, clipboard typing aborted by the session-generation bump). If the connected state is not reached within `RECONNECT_TIMEOUT_MS`
+  (15 s), or an error/drop happens meanwhile, `location.reload()`. The hash (`monitor=N`/`seat`, target, res, scale, clip, audio, xmouse,
+  trace, tab) holds no credentials, and none were added. Double clicks cannot start a second reconnect.
+**Verified:** unit tests `tests/js/popout_reconnect_modal.test.js` (fake DOM; wiring asserted on the shipped source). **Not verified:** a real
+browser (no live-host changes).
