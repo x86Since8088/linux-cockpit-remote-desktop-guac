@@ -1,3 +1,13 @@
+## 1.11.9.20261129 - 2026-11-29
+
+Pop-out "disconnected" modal (KNOWN_ISSUES I88).
+
+- **New:** in pop-out windows (`#monitor`, `#seat`), when a session that was up ends unexpectedly (relay channel closed, tunnel/RDP/guacd error,
+  unexpected disconnect) a full-screen, undismissable alert dialog with a Reconnect button is shown until a reconnect succeeds. A reconnect that
+  fails or takes over 15 s force-reloads the page. Input to the remote is blocked while it is shown.
+- Deliberate Disconnect, window close, initial-connect failures and the main Cockpit window behave as before.
+- Static page change only (`guac-rdp.js`, `guac-rdp.css`); tests in `tests/js/popout_reconnect_modal.test.js`.
+
 ## 1.11.8.20261128 - 2026-11-28
 
 Extra mouse controls (KNOWN_ISSUES I87): Logitech MX Master 3 thumb wheel and back/forward buttons on the Remote Desktop page.

@@ -1839,6 +1839,108 @@
             .catch(function () { return key; });
     }
 
+    // ---- pop-out "disconnected" modal (I88) ------------------------------------
+    // When a session that WAS up ends unexpectedly in a pop-out window (relay
+    // channel closed, tunnel/guacd/RDP error, or a bare unexpected disconnect), a
+    // full-viewport, undismissable alertdialog says so and offers Reconnect. It
+    // stays until a reconnect reaches the connected state; if the reconnect fails
+    // or does not connect within RECONNECT_TIMEOUT_MS the page is force-reloaded
+    // (the hash keeps the auto-connect parameters; it holds no secrets).
+    // Never shown for a deliberate Disconnect/window close (teardown() is then
+    // already running: `disposing`) nor for a failure before the first success.
+    // TESTHOOK:DCMODAL:BEGIN -- tests/js/popout_reconnect_modal.test.js extracts this block
+    var RECONNECT_TIMEOUT_MS = 15000;
+    var dcEl = null, dcReasonEl = null, dcBtn = null;
+    var dcShown = false, dcReconnecting = false, dcTimer = null;
+    function dcIsPopout() { return !!(MONITOR_MODE || SEAT_MODE); }
+    function dcReload() {
+        if (dcTimer) { clearTimeout(dcTimer); dcTimer = null; }
+        location.reload();
+    }
+    function dcKeyBlock(ev) {
+        if (!dcShown) return;
+        var k = ev.key;
+        if (k === "Tab") {   // focus trap: the only focusable thing is the button
+            ev.preventDefault(); ev.stopPropagation();
+            if (dcBtn && !dcBtn.disabled) dcBtn.focus();
+            return;
+        }
+        // Enter/Space activate the focused Reconnect button; everything else
+        // (incl. Escape) is swallowed so nothing reaches the remote session.
+        if (ev.target === dcBtn && (k === "Enter" || k === " ") && !dcBtn.disabled) return;
+        ev.preventDefault(); ev.stopPropagation();
+        if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    }
+    function dcBuild() {
+        dcEl = document.createElement("div");
+        dcEl.id = "dcmodal";
+        dcEl.setAttribute("role", "alertdialog");
+        dcEl.setAttribute("aria-modal", "true");
+        dcEl.setAttribute("aria-labelledby", "dcmodal-title");
+        dcEl.setAttribute("aria-describedby", "dcmodal-reason");
+        var card = document.createElement("div"); card.className = "dc-card";
+        var h = document.createElement("h2"); h.id = "dcmodal-title";
+        h.textContent = "Disconnected from the remote session";
+        dcReasonEl = document.createElement("p"); dcReasonEl.id = "dcmodal-reason";
+        dcBtn = document.createElement("button"); dcBtn.id = "dcmodal-reconnect";
+        dcBtn.type = "button"; dcBtn.textContent = "Reconnect";
+        dcBtn.addEventListener("click", dcReconnect);
+        card.appendChild(h); card.appendChild(dcReasonEl); card.appendChild(dcBtn);
+        dcEl.appendChild(card);
+        // The backdrop is part of the overlay: clicks anywhere do nothing.
+        ["mousedown", "mouseup", "click", "dblclick", "contextmenu", "wheel", "auxclick"].forEach(function (t) {
+            dcEl.addEventListener(t, function (ev) {
+                if (ev.target === dcBtn) return;
+                ev.preventDefault(); ev.stopPropagation();
+            }, true);
+        });
+        dcEl.addEventListener("focusin", function (ev) {
+            if (dcShown && ev.target !== dcBtn && dcBtn && !dcBtn.disabled) dcBtn.focus();
+        });
+    }
+    function dcShow(reason) {
+        if (dcShown) return;
+        if (!dcEl) dcBuild();
+        dcReasonEl.textContent = reason || "The connection to the remote session was lost.";
+        dcBtn.disabled = false; dcBtn.textContent = "Reconnect";
+        document.body.appendChild(dcEl);
+        dcShown = true;
+        document.addEventListener("keydown", dcKeyBlock, true);
+        document.addEventListener("keyup", dcKeyBlock, true);
+        document.addEventListener("keypress", dcKeyBlock, true);
+        try { if (keyboard) keyboard.reset(); } catch (e) { /* ignore */ }
+        dcBtn.focus();
+    }
+    function dcHide() {
+        if (dcTimer) { clearTimeout(dcTimer); dcTimer = null; }
+        dcReconnecting = false;
+        if (!dcShown) return;
+        dcShown = false;
+        document.removeEventListener("keydown", dcKeyBlock, true);
+        document.removeEventListener("keyup", dcKeyBlock, true);
+        document.removeEventListener("keypress", dcKeyBlock, true);
+        if (dcEl && dcEl.parentNode) dcEl.parentNode.removeChild(dcEl);
+    }
+    // Called on every unexpected end of a session. Returns true if it took the
+    // event (modal shown, or reconnect failed -> reload).
+    function dcOnDrop(wasUp, reason) {
+        if (!dcIsPopout()) return false;
+        if (dcReconnecting) { dcReload(); return true; }   // the reconnect itself failed
+        if (!wasUp) return false;                          // initial-connect failure: today's behaviour
+        dcShow(reason);
+        return true;
+    }
+    function dcOnConnected() { if (dcShown || dcReconnecting) dcHide(); }
+    function dcReconnect() {
+        if (!dcShown || dcReconnecting) return;            // double-click / concurrent guard
+        dcReconnecting = true;
+        dcBtn.disabled = true; dcBtn.textContent = "Reconnecting…";
+        dcTimer = setTimeout(dcReload, RECONNECT_TIMEOUT_MS);
+        try { connect(activeKey || undefined); }           // same flow, same parameters; old client was disposed by teardown()
+        catch (e) { dcReload(); }
+    }
+    // TESTHOOK:DCMODAL:END
+
     function connect(forceKey) {
         $("go").disabled = true;
         resolveConsoleFallback(forceKey || $("target").value).then(connectAs);
@@ -2021,6 +2123,7 @@
         applySoundGate();
 
         var errored = false;
+        var myClient = client;
         function explain(prefix, e) {
             errored = true;
             var lockedSeat = false;
@@ -2053,7 +2156,9 @@
             setStatus(prefix + ": " + msg, "err");
             // Offer the one action that actually resumes THIS session.
             if (lockedSeat) offerUnlock(key);
+            var wasUp = sessionWasOpen, mine = (client === myClient) && !disposing;
             teardown(true);
+            if (mine) dcOnDrop(wasUp, prefix + ": " + msg);   // I88: pop-out modal (relay/RDP/guacd error after the session was up)
         }
         tunnel.onerror = function (e) { explain("Relay error", e); };
         client.onerror = function (e) { explain("RDP error", e); };
@@ -2064,6 +2169,7 @@
             if (s === 3) { currentUuid = (tunnel && tunnel.uuid ? String(tunnel.uuid) : "").replace(/^\$/, ""); }
             if (s === 3) applyScale();
             if (s === 3) sessionWasOpen = true;
+            if (s === 3 && client === myClient) dcOnConnected();
             if (s === 3) {
                 if (key === "greeter") {
                     greeterFollowArmed = true;
@@ -2091,8 +2197,11 @@
                     teardown(true);
                     window.setTimeout(function () { connect("greeter"); }, 400);
                 } else {
+                    var dcDrop = !errored && !disposing && client === myClient;   // not a deliberate teardown
+                    var dcWasUp = sessionWasOpen;
                     if (!errored) setStatus("Disconnected.");
                     teardown(true);
+                    if (dcDrop) dcOnDrop(dcWasUp, "The remote session ended unexpectedly.");   // I88
                 }
             }
         };
