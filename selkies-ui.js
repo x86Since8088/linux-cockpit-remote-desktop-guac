@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// selkies-ui.js -- the "Streaming: Guacamole (default) / Selkies" choice in the Session modal and the
+// Selkies session toolbar. DOM glue only; credentials live in selkies-client.js. guac-rdp.js calls
+// the hooks (init / refresh / wants / connect / disconnect / active / renderDeps).
+(function (global) {
+    "use strict";
+    var lib = global.GuacSelkiesLib;
+    var ctl = null, env = null, probeInfo = null, isActive = false, intentional = false;
+    var frame = null, tickTimer = null, reconnectTimer = null, tries = 0, lastPhase = "idle";
+    var MAX_TRIES = 6;
+    var REASONS = {
+        "not-installed": "Selkies is not installed on this host.",
+        "client-version-mismatch": "The installed Selkies and the web client shipped with this plugin differ in version.",
+        "unpinned-version": "The installed Selkies is not the release this plugin is built for.",
+        "start-failed": "Your Selkies session could not be started.",
+        "not-ready": "Your Selkies session did not come up in time.",
+        "denied": "The session was refused (it ended or expired). Connect again.",
+        "upstream": "The Selkies session did not answer."
+    };
+    function $(id) { return env.$(id); }
+    function why(code) { return REASONS[code] || ("Selkies is unavailable (" + code + ")."); }
+
+    function usable() { return !!(probeInfo && probeInfo.installed && probeInfo.usable); }
+
+    // refresh the Streaming field for the currently selected Session target
+    function refresh(target) {
+        if (!env) return;
+        var wrap = $("streamwrap"), sel = $("streaming"), note = $("streamnote");
+        if (!wrap) return;
+        if (!probeInfo || !probeInfo.installed) { wrap.hidden = true; return; }   // not installed: no choice at all
+        wrap.hidden = false;
+        var isolated = target === "isolated";
+        sel.disabled = !isolated || !usable() || isActive;
+        if (!isolated) note.textContent = "Selkies is only offered for the Isolated desktop; this session uses Guacamole.";
+        else if (!usable()) note.textContent = why(probeInfo.reason);
+        else note.textContent = sel.value === "selkies"
+            ? "A separate private desktop (not GNOME), streamed over this Cockpit connection."
+            : "";
+    }
+    function wants(target) {
+        var sel = env && $("streaming");
+        return !!sel && target === "isolated" && usable() && sel.value === "selkies";
+    }
+
+    function setBar(text) { var e = $("selkies-state"); if (e) e.textContent = text; }
+    function fmt(ms) {
+        var s = Math.round(ms / 1000);
+        return s >= 60 ? Math.floor(s / 60) + "m " + (s % 60) + "s" : s + "s";
+    }
+    function tick() {
+        if (!isActive || !ctl) return;
+        var st = ctl.state();
+        if (reconnectTimer) return;
+        if (st.phase === "error") setBar("Session key problem: " + why(st.error));
+        else setBar("Connected. Session key renews in " + fmt(Math.max(0, st.ttlMs / 2 - (st.ttlMs - st.expInMs)))
+                    + " (renewed " + st.renewals + "x)");
+    }
+
+    // ---- the sandboxed Selkies frame --------------------------------------------------------------
+    // <iframe sandbox="allow-scripts">: NO allow-same-origin, so the frame has an opaque origin and cannot reach
+    // this page, its cockpit object, cookies or storage. Tokens deliberately absent: allow-same-origin (the point),
+    // allow-top-navigation, allow-popups, allow-forms, allow-modals, allow-downloads, allow-pointer-lock (the
+    // client uses it only for gaming mode, which is hidden). Fullscreen and clipboard are Permissions-Policy
+    // delegations (the allow= attribute), not sandbox tokens.
+    // This page owns the Cockpit channel, the key and the handle; the frame gets stream bytes over ONE
+    // MessageChannel port, handed to a frame that proves it knows a one-time nonce from the URL fragment.
+    var bootData = null, bridge = null, msgListener = null;
+
+    function sha256Hex(buf) {
+        return global.crypto.subtle.digest("SHA-256", buf).then(function (d) {
+            return Array.prototype.map.call(new Uint8Array(d), function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
+        });
+    }
+    // fetch the client files once per page (kept in memory only), verifying every file against selkies-files.json
+    function loadBoot() {
+        if (bootData) return Promise.resolve(bootData);
+        var base = "../guac-rdp-selkies/";
+        return fetch(base + "selkies-files.json", { credentials: "same-origin" }).then(function (r) {
+            if (!r.ok) throw new Error("client manifest " + r.status);
+            return r.json();
+        }).then(function (info) {
+            var modules = {}, styles = [];
+            var names = info.modules.concat(info.styles);
+            return Promise.all(names.map(function (n) {
+                return fetch(base + n, { credentials: "same-origin" }).then(function (r) {
+                    if (!r.ok) throw new Error(n + " " + r.status);
+                    return r.arrayBuffer();
+                }).then(function (buf) {
+                    return sha256Hex(buf).then(function (h) {
+                        if (h !== info.sha256[n]) throw new Error("hash mismatch for " + n);
+                        return [n, new TextDecoder().decode(buf)];
+                    });
+                });
+            })).then(function (pairs) {
+                var byName = {}; pairs.forEach(function (p) { byName[p[0]] = p[1]; });
+                info.modules.forEach(function (n) { modules[n] = byName[n]; });
+                info.styles.forEach(function (n) { styles.push(byName[n]); });
+                bootData = { t: "boot", modules: modules, styles: styles, entry: info.entry };
+                return bootData;
+            });
+        });
+    }
+    function randomNonce() {
+        var a = new Uint8Array(24); global.crypto.getRandomValues(a);
+        return btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+    }
+    function closeBridge() {
+        if (msgListener) { global.removeEventListener("message", msgListener); msgListener = null; }
+        if (bridge) { bridge.close(); bridge = null; }
+    }
+    function showFrame() {
+        var box = $("display");
+        closeBridge();
+        box.innerHTML = "";
+        var nonce = randomNonce(), f = document.createElement("iframe"), handed = false;
+        frame = f;
+        f.className = "selkies-frame"; f.id = "selkies-frame";
+        f.title = "Selkies desktop";
+        f.setAttribute("sandbox", "allow-scripts");
+        f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen");
+        f.setAttribute("referrerpolicy", "no-referrer");
+        msgListener = function (ev) {
+            // strict: from THIS frame's window, whose opaque origin serialises as "null", with THIS nonce, once
+            if (handed || ev.source !== f.contentWindow || ev.origin !== "null") return;
+            if (!ev.data || ev.data.selkiesReady !== nonce) return;
+            handed = true;
+            loadBoot().then(function (boot) {
+                if (frame !== f || !isActive) return;
+                var ch = new MessageChannel();
+                bridge = lib.createPortBridge(ctl, ch.port1, {
+                    onStreamOpen: onStreamOpen, onStreamClose: onStreamClose,
+                    onViolation: function (why) { setBar("The Selkies frame misbehaved (" + why + "); connection closed."); env.setStatus("Selkies frame closed: " + why, "err"); }
+                });
+                f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);   // "*": an opaque origin cannot be named
+                ch.port1.postMessage(boot);
+            }).catch(function (e) { env.setStatus("Could not load the Selkies client: " + (e && e.message), "err"); finish(true); });
+        };
+        global.addEventListener("message", msgListener);
+        // socket_worker=false: the client would otherwise open its WebSocket in a Worker, where the shim cannot reach it.
+        f.src = "../guac-rdp-selkies/index.html?socket_worker=false#" + nonce;
+        box.appendChild(f);
+    }
+
+    function onStreamOpen() {
+        tries = 0;
+        if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
+        env.setStatus("Selkies desktop connected.");
+    }
+    function onStreamClose(info) {
+        if (!isActive || intentional) return;
+        if (reconnectTimer) return;
+        // grace period: the Selkies client reconnects by itself; only reload its frame when it does not
+        reconnectTimer = global.setTimeout(function () {
+            reconnectTimer = null;
+            if (!isActive || intentional) return;
+            tries++;
+            if (tries > MAX_TRIES) {
+                setBar("Connection lost (" + (info && info.reason ? info.reason : "closed") + "). Press Connect to start again.");
+                env.setStatus("Selkies connection lost.", "err");
+                finish(false);
+                return;
+            }
+            var delay = Math.min(30000, 1000 * Math.pow(2, tries - 1));
+            setBar("Reconnecting (" + tries + "/" + MAX_TRIES + ")…");
+            env.setStatus("Selkies connection dropped; reconnecting…");
+            reconnectTimer = global.setTimeout(function () {
+                reconnectTimer = null;
+                if (!isActive || intentional) return;
+                // a refused attach means the handle/key is gone: begin() mints new ones (and restarts a stopped unit)
+                var st = ctl.state();
+                var p = st.haveKey ? Promise.resolve() : ctl.begin();
+                p.then(function () { if (isActive && !intentional) showFrame(); },
+                       function (e) { setBar("Could not reconnect: " + why(e && e.message)); onStreamClose(info); });
+            }, delay);
+        }, 3000);
+    }
+
+    function connect() {
+        intentional = false; isActive = true; tries = 0;
+        var dlg = global.document && global.document.getElementById("sessioncard");   // get the Session modal out of the way
+        if (dlg && dlg.open && dlg.close) dlg.close();
+        env.setStatus("Starting your Selkies desktop… (the first start takes a few seconds)");
+        $("selkies-bar").hidden = false; setBar("Starting…");
+        env.setBusy(true);
+        refresh("isolated");
+        return ctl.begin().then(function () {
+            showFrame();
+            if (!tickTimer) tickTimer = global.setInterval(tick, 1000);
+            tick();
+        }, function (e) {
+            env.setStatus("Could not start Selkies: " + why(e && e.message), "err");
+            finish(false);
+        });
+    }
+
+    function finish(release) {
+        isActive = false; intentional = true;
+        if (tickTimer) { global.clearInterval(tickTimer); tickTimer = null; }
+        if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
+        closeBridge();
+        if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
+        frame = null;
+        if (release !== false) ctl.release();
+        var bar = $("selkies-bar"); if (bar) bar.hidden = true;
+        env.setBusy(false);
+        refresh($("target").value);
+    }
+    function disconnect() {
+        env.setStatus("Disconnected. Your Selkies desktop keeps running; it is stopped after the idle limit, or press End session.");
+        finish(true);
+    }
+    function endSession() {
+        env.setStatus("Ending your Selkies session…");
+        intentional = true;
+        return ctl.end().then(function () { finish(false); env.setStatus("Selkies session ended."); });
+    }
+
+    function renderDeps(body) {
+        if (!body) return;
+        body.innerHTML = "";
+        function row(k, v, warn) {
+            var tr = document.createElement("tr"), a = document.createElement("td"), b = document.createElement("td");
+            a.textContent = k; b.textContent = v; if (warn) b.className = "warn";
+            tr.appendChild(a); tr.appendChild(b); body.appendChild(tr);
+        }
+        if (!probeInfo) { row("Selkies streaming", "not installed (deploy.sh --with-selkies)"); return; }
+        row("Selkies streaming", probeInfo.installed ? "installed " + (probeInfo.version || "?") : "not installed (deploy.sh --with-selkies)", !probeInfo.installed);
+        row("Pinned release", probeInfo.pinned || "?");
+        row("Web client shipped", probeInfo.client || "none", probeInfo.installed && probeInfo.client !== probeInfo.version);
+        row("Offered in the Session modal", usable() ? "yes" : "no" + (probeInfo.reason ? " (" + probeInfo.reason + ")" : ""), !usable());
+    }
+
+    function init(e) {
+        env = e;
+        if (!lib || !global.cockpit) return;
+        ctl = lib.create({ onstate: function (st) {
+            if (st.phase !== lastPhase) { lastPhase = st.phase; tick(); }
+        } });
+        var f = $("selkies-fullscreen"), en = $("selkies-end");
+        if (f) f.addEventListener("click", function () {
+            if (frame && frame.requestFullscreen) frame.requestFullscreen().catch(function () {});
+        });
+        if (en) en.addEventListener("click", endSession);
+        var dc = $("selkies-disconnect");
+        if (dc) dc.addEventListener("click", disconnect);
+        var sel = $("streaming");
+        if (sel) sel.addEventListener("change", function () { refresh($("target").value); });
+        ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); },
+                         function () { probeInfo = null; refresh($("target").value); });
+    }
+
+    global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, connect: connect, disconnect: disconnect,
+                             active: function () { return isActive; }, renderDeps: renderDeps,
+                             reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); }) : Promise.resolve(); },
+                             _state: function () { return ctl ? ctl.state() : null; } };
+})(window);

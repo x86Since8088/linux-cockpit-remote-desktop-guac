@@ -1,0 +1,13 @@
+[Unit]
+Description=edy-rdp Selkies broker socket (SO_PEERCRED authenticated; group members only)
+
+[Socket]
+ListenStream=/run/edy-rdp/selkies.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=cockpit-guac-rdp
+FileDescriptorName=selkies
+Service=edy-rdp-selkies-broker.service
+
+[Install]
+WantedBy=sockets.target

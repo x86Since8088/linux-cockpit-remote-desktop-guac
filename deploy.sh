@@ -9,6 +9,12 @@
 #   ./deploy.sh --with-image          also pre-pull the pinned guacd image
 #   ./deploy.sh --with-units          also ENABLE AND START the units
 #   ./deploy.sh --all                 all four of the above
+#   ./deploy.sh --with-selkies        opt-in: install the PINNED Selkies release (2.3.0) from its
+#                                     official GitHub release (SHA-256 hard-coded in this script,
+#                                     verified BEFORE install; a mismatch refuses) and enable the
+#                                     Selkies broker socket, which adds "Streaming: Selkies" to the
+#                                     Isolated session. NOT in --all; without it nothing changes.
+#                                     [--selkies-pkg FILE: use a downloaded package, still verified]
 #   ./deploy.sh --with-locked-remote-desktop   opt-in: install+enable the "Allow
 #                                     Locked Remote Desktop" extension for the
 #                                     invoking user (remote-unlock the locked
@@ -57,6 +63,7 @@ VERSION="$( [[ -f "$SRC/VERSION" ]] && cat "$SRC/VERSION" || echo "1.1.1" )"
 ROOT="/opt/$PROJECT"
 ACTION=deploy
 KEEP=1
+WITH_SELKIES=0; SELKIES_PKG=""
 WITH_USERS=0; WITH_DEPS=0; WITH_IMAGE=0; WITH_UNITS=0; WITH_ALRD=0; ALRD_USER=""
 WHEELS=""
 
@@ -86,17 +93,20 @@ while (($#)); do
     --with-deps)  WITH_DEPS=1; shift ;;
     --with-image) WITH_IMAGE=1; shift ;;
     --with-units) WITH_UNITS=1; shift ;;
+    --with-selkies) WITH_SELKIES=1; shift ;;
+    --selkies-pkg) SELKIES_PKG="${2:?--selkies-pkg needs a file}"; shift 2 ;;
     --with-locked-remote-desktop) WITH_ALRD=1; shift ;;   # opt-in, NOT in --all (security tradeoff)
     --alrd-user)  ALRD_USER="${2:?--alrd-user needs a name}"; shift 2 ;;   # desktop user for the above
     --all)        WITH_USERS=1; WITH_DEPS=1; WITH_IMAGE=1; WITH_UNITS=1; shift ;;
     --verify)     ACTION=verify; shift ;;
     --uninstall)  ACTION=uninstall; shift ;;
     --remove)     ACTION=remove; shift ;;
-    -h|--help)    sed -n '2,34p' "$SELF" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help)    sed -n '2,40p' "$SELF" | sed 's/^# \?//'; exit 0 ;;
     *)            die "unknown option: $1" ;;
   esac
 done
 [[ "$ROOT" == /* ]] || die "--install-to must be an absolute path (got: $ROOT)"
+[[ -z "$SELKIES_PKG" || "$SELKIES_PKG" == /* ]] || die "--selkies-pkg must be an absolute path (got: $SELKIES_PKG)"
 [[ -z "$WHEELS" || "$WHEELS" == /* ]] || die "--wheels must be an absolute path (got: $WHEELS)"
 
 # The outcome, unmistakably. A job wrapper once masked this script's exit
@@ -418,6 +428,99 @@ ensure_shadow_group() {
         || { groupadd --system "$g"; say created "group $g"; }
 }
 
+# ---------------------------------------------------------------------------
+# Selkies (--with-selkies): the optional streaming engine. ONE pinned release, ONE hard-coded
+# SHA-256 per package file, verified before anything is installed. Values are the release's own
+# asset digests (GitHub API, selkies-project/selkies tag 2.3.0) and were re-computed from the
+# downloaded .deb. Bumping the pin means: new version + new hashes here, SELKIES_VERSION in
+# selkies/edy_rdp_selkies_broker.py (PINNED_VERSION), and a refreshed selkies-web/ client
+# (selkies/edy-rdp-selkies-client-refresh.py) -- the broker refuses a client/server mismatch.
+# No pip: the package carries its own interpreter-free executable.
+# ---------------------------------------------------------------------------
+SELKIES_VERSION=2.3.0
+SELKIES_URL_BASE="https://github.com/selkies-project/selkies/releases/download/$SELKIES_VERSION"
+declare -A SELKIES_SHA256=(
+    [selkies-2.3.0-amd64.deb]=a382ebe860d14fb2b1adf42d1c1ecb9eb55f17b19d1acd21d01cf987cb796114
+    [selkies-2.3.0-arm64.deb]=e8690529b98371b959707dfee3a47644d55afa996a30fcc8bed798d46b4eca1b
+    [selkies-2.3.0-x86_64.rpm]=ce88333a43ac65aa01b086a23f2b9013f2d59bb09d5ba35edb1598942d5f6eb8
+    [selkies-2.3.0-aarch64.rpm]=1f461216f5e920bce80e3aa86ccefa9806198528044bdc5c5652ad2f006cee48
+)
+SELKIES_BIN=/opt/selkies/bin/selkies
+
+selkies_pkg_name() {
+    local m; m="$(uname -m)"
+    if command -v dpkg >/dev/null 2>&1; then
+        case "$m" in x86_64) echo "selkies-$SELKIES_VERSION-amd64.deb" ;; aarch64) echo "selkies-$SELKIES_VERSION-arm64.deb" ;; *) return 1 ;; esac
+    elif command -v rpm >/dev/null 2>&1; then
+        case "$m" in x86_64|aarch64) echo "selkies-$SELKIES_VERSION-$m.rpm" ;; *) return 1 ;; esac
+    else
+        return 1
+    fi
+}
+
+# selkies_verify FILE EXPECTED-NAME - refuse unless the file's SHA-256 is the pinned one for that name.
+selkies_verify() {
+    local file=$1 name=$2 want got
+    want="${SELKIES_SHA256[$name]:-}"
+    [[ -n "$want" ]] || die "no pinned SHA-256 for $name"
+    got="$(sha256sum -- "$file" | awk '{print $1}')"
+    [[ "$got" == "$want" ]] || die "SHA-256 MISMATCH for $name: expected $want, got $got. Refusing to install; nothing was changed."
+    ok "SHA-256 verified: $name"
+}
+
+# The per-session password file is protected by a POSIX ACL for one uid (setfacl), not by a group.
+ensure_acl_tools() {
+    command -v setfacl >/dev/null 2>&1 && return 0
+    [[ -z "$D" ]] || { say staged "setfacl check skipped under DESTDIR"; return 0; }
+    say installing "the acl package (setfacl: per-uid ACL on the Selkies password file)"
+    if   command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y acl >/dev/null
+    elif command -v dnf     >/dev/null 2>&1; then dnf install -y acl >/dev/null
+    elif command -v zypper  >/dev/null 2>&1; then zypper -n install acl >/dev/null
+    elif command -v pacman  >/dev/null 2>&1; then pacman -S --noconfirm acl >/dev/null
+    fi
+    command -v setfacl >/dev/null 2>&1 || die "setfacl is required for --with-selkies (install the 'acl' package)"
+}
+
+install_selkies() {
+    local have name tmp pkg
+    have="$("$SELKIES_BIN" --version 2>/dev/null | sed -n 's/^selkies \([0-9][0-9.]*\).*/\1/p' | head -n1 || true)"
+    if [[ "$have" == "$SELKIES_VERSION" ]]; then ok "Selkies $have already installed"; return 0; fi
+    [[ -z "$D" ]] || { say staged "Selkies install skipped under DESTDIR"; return 0; }
+    name="$(selkies_pkg_name)" || die "no pinned Selkies package for this host (needs dpkg or rpm, x86_64 or aarch64)"
+    tmp="$(mktemp -d)"; chmod 0700 "$tmp"
+    pkg="$tmp/$name"
+    if [[ -n "$SELKIES_PKG" ]]; then
+        [[ -f "$SELKIES_PKG" ]] || die "--selkies-pkg $SELKIES_PKG is not a file"
+        install -m 0600 -- "$SELKIES_PKG" "$pkg"
+    else
+        command -v curl >/dev/null 2>&1 || die "curl is needed to fetch Selkies (or pass --selkies-pkg FILE)"
+        say fetching "$SELKIES_URL_BASE/$name"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$pkg" "$SELKIES_URL_BASE/$name" \
+            || { rm -rf -- "$tmp"; die "could not download $name"; }
+    fi
+    selkies_verify "$pkg" "$name" || { rm -rf -- "$tmp"; exit 1; }
+    case "$name" in
+        *.deb) DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "$pkg" >/dev/null ;;
+        *.rpm) if command -v dnf >/dev/null 2>&1; then dnf install -y "$pkg" >/dev/null; else rpm -Uvh --replacepkgs "$pkg" >/dev/null; fi ;;
+    esac || { rm -rf -- "$tmp"; die "installing $name failed"; }
+    rm -rf -- "$tmp"
+    have="$("$SELKIES_BIN" --version 2>/dev/null | sed -n 's/^selkies \([0-9][0-9.]*\).*/\1/p' | head -n1 || true)"
+    [[ "$have" == "$SELKIES_VERSION" ]] || die "Selkies installed but reports version '$have', not $SELKIES_VERSION"
+    ok "Selkies $have installed ($SELKIES_BIN)"
+}
+
+enable_selkies() {
+    [[ -z "$D" ]] || return 0
+    systemctl daemon-reload
+    getent group "$RELAY_GROUP" >/dev/null \
+        || warn "group $RELAY_GROUP does not exist: edy-rdp-selkies.socket cannot start until it does (--with-users)"
+    systemctl enable --now edy-rdp-selkies.socket \
+        || die "could not start edy-rdp-selkies.socket (journalctl -u edy-rdp-selkies.socket)"
+    say enabled "edy-rdp-selkies.socket (Selkies broker)"
+    # a broker already running keeps the OLD code until restarted; it holds only keys, which are re-issued
+    systemctl try-restart edy-rdp-selkies-broker.service || true
+}
+
 pull_image() {
     local img
     img="$(env_get "$ENVF" GUACD_IMAGE || true)"
@@ -436,6 +539,12 @@ copy_declared_payload_into() {
     for f in "${PAGE_DIRS[@]}"; do
         install -d -m 0755 -- "$dst/$f"
         find "$SRC/$f" -maxdepth 1 -type f -exec install -m 0644 -- {} "$dst/$f/" \;
+    done
+    for f in "${PAGE_PKGS[@]}"; do      # a whole tree (assets/ subdirectory included)
+        d="${f%%:*}"
+        while IFS= read -r -d '' g; do
+            install -D -m 0644 "${OWN[@]}" -- "$SRC/$g" "$dst/$g"
+        done < <(cd -- "$SRC" && find "$d" -type f -print0)
     done
     for f in "${LIBEXEC[@]}"; do
         d="$dst/$(dirname -- "${f%%:*}")"
@@ -622,6 +731,13 @@ do_deploy() {
 
     ((WITH_IMAGE)) && { step "guacd image"; pull_image; }
 
+    if ((WITH_SELKIES)); then
+        step "Selkies streaming (--with-selkies)"
+        ensure_acl_tools
+        install_selkies
+        enable_selkies
+    fi
+
     # The one running-state change a plain deploy makes, and why (I61): install.sh
     # has just COPIED the nft rules and the reserved-ports sysctl drop-in, but the
     # kernel only reads them when edy-rdp-firewall.service starts or reloads. A
@@ -697,7 +813,7 @@ do_deploy() {
        at all (docs/KNOWN_ISSUES.md I29). Enable it deliberately:
            systemctl enable --now edy-rdp-rotate-rdplogin.timer"
     else
-        printf '\nunits were rendered and placed, and NOT enabled.\n'
+        printf '\nunits were rendered and placed, and NOT enabled%s.\n' "$( ((WITH_SELKIES)) && echo ' (except the Selkies broker socket, --with-selkies)')"
     fi
 
     if ((WITH_ALRD)); then

@@ -878,7 +878,7 @@
         closeBtn.addEventListener("click", function () { card.close(); });
         head.appendChild(title); head.appendChild(closeBtn);
         card.appendChild(head);
-        [ "target", "hostwrap", "portwrap", "authwrap", "credwrap", "passwrap",
+        [ "target", "streamwrap", "hostwrap", "portwrap", "authwrap", "credwrap", "passwrap",
           "resolution", "scale", "opt-clipboard", "opt-audio", "opt-xmouse", "opt-trace" ].forEach(function (id) {
             moveField(card, id);
         });
@@ -1939,6 +1939,9 @@
     }
 
     function connectAs(key) {
+        // Optional streaming engine (selkies-ui.js): the Isolated desktop, delivered by Selkies instead
+        // of Guacamole, when Selkies is installed and chosen. Everything else is unchanged.
+        if (window.GuacSelkiesUI && window.GuacSelkiesUI.wants(key)) { window.GuacSelkiesUI.connect(); return; }
         var t = TARGETS[key];
         // Remote is admin-gated only if the server sets EDY_RDP_REMOTE_ADMIN_ONLY;
         // prove admin when the Cockpit session is already elevated (no polkit prompt
@@ -2395,6 +2398,7 @@
                   : (t.admin && !isAdmin) ? "  ⚠ Needs administrative access."
                   : (manual ? "" : "  The gate key is read from the server; you never see or type it.");
         $("hint").textContent = t.note + extra;
+        if (window.GuacSelkiesUI) window.GuacSelkiesUI.refresh(key);   // optional Streaming: Selkies field
     }
 
     function fmtAge(sec) {
@@ -2814,6 +2818,7 @@
     function renderDeps() {
         depsListCache = {};
         renderDepsStatus();
+        if (window.GuacSelkiesUI) window.GuacSelkiesUI.reprobe().then(function () { window.GuacSelkiesUI.renderDeps($("deps-selkies-body")); });
         renderDepsHistory();
         renderDepsPackages();
         $("deps-diff-wrap").hidden = true;
@@ -3509,6 +3514,7 @@
     // choice visible, shareable, and inheritable by the pop-out windows.
     var URL_CONTROLS = [
         { key: "target", id: "target",        kind: "select" },
+        { key: "stream", id: "streaming",     kind: "select" },
         { key: "res",    id: "resolution",    kind: "select" },
         { key: "scale",  id: "scale",         kind: "select" },
         { key: "clip",   id: "opt-clipboard", kind: "check"  },
@@ -3718,12 +3724,17 @@
             // guac disconnect (teardown) closes the CONNECTION; the desktop stays
             // reconnectable until the session TTL. Explicit desktop kill remains
             // available via the Sessions tab's Terminate button.
+            if (window.GuacSelkiesUI && window.GuacSelkiesUI.active()) { window.GuacSelkiesUI.disconnect(); return; }
             setStatus("Disconnecting…");
             greeterFollowArmed = false;
             teardown(false);
         });
         $("addmon").addEventListener("click", openMonitorWindow);
         $("popout").addEventListener("click", openSeatWindow);
+        if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
+            $: $, setStatus: setStatus,
+            setBusy: function (b) { $("go").disabled = !!b; $("stop").disabled = !b; }
+        });
         refreshUi();
         setStatus("Idle. Choose a session and connect.");
         // Pop-up modes: #monitor = a fresh virtual monitor (closes with the window);

@@ -179,6 +179,21 @@ env_check_values() {
                 printf '%s: must be unix:<path>\n' "$k"; rc=1; fi ;;
           EDY_RDP_DOOR_USER)
             [[ "$v" =~ ^[a-z_][a-z0-9_-]*$ ]] || { printf '%s: must be a unix user name\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_AUTH_TTL)
+            [[ "$v" =~ ^[0-9]{2,5}$ ]] && (( 10#$v >= 30 && 10#$v <= 86400 )) \
+                || { printf '%s: must be 30-86400 (seconds)\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_IDLE_TTL)
+            [[ "$v" =~ ^[0-9]{2,6}$ ]] && (( 10#$v >= 60 && 10#$v <= 604800 )) \
+                || { printf '%s: must be 60-604800 (seconds)\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_CPU_QUOTA)
+            [[ "$v" =~ ^[0-9]{2,5}%$ ]] || { printf '%s: must be a percentage such as 150%%\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_MEMORY_MAX)
+            [[ "$v" =~ ^[0-9]+[KMG]?$ || "$v" =~ ^[0-9]{1,3}%$ ]] \
+                || { printf '%s: must be bytes with an optional K/M/G suffix, or a percentage\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_SESSION)
+            [[ "$v" =~ ^[A-Za-z0-9_./-]+$ ]] || { printf '%s: must be "desktop" or one program name\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_BIN)
+            [[ "$v" == /* ]] || { printf '%s: must be an absolute path\n' "$k"; rc=1; } ;;
           EDY_RDP_UPDATE_REPO)
             [[ "$v" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
                 || { printf '%s: must be owner/repo\n' "$k"; rc=1; } ;;

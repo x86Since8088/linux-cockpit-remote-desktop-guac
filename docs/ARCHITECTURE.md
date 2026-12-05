@@ -129,3 +129,11 @@ the remote host itself. The user's credential is used only for that connection a
 relay-managed credential. This keeps the guacd-only-dials-loopback and single-target-decision
 invariants intact while adding an off-box capability that is gated, not open. See
 KNOWN_ISSUES I33–I35 for the SSRF/injection/MITM analysis.
+
+## Optional: Selkies streaming path
+
+Beside the Guacamole path above, `deploy.sh --with-selkies` adds a second delivery for the Isolated scenario:
+page (`selkies-client.js`) -> Cockpit `stream` channel -> `/run/edy-rdp/selkies.sock` (root broker,
+`SO_PEERCRED`, HMAC key store) -> the user's own `/run/edy-rdp-selkies/<uid>/selkies.sock` (Selkies, WebSocket
+mode, run as that user by `edy-rdp-selkies@<uid>.service`). It never touches guacd, the relay or the nftables
+gates, opens no port, and is documented in [SELKIES.md](SELKIES.md).

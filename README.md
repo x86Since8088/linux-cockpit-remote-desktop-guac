@@ -1,6 +1,6 @@
 # cockpit-guac-rdp
 
-**Version 1.11.11.20261205** ([CHANGELOG](CHANGELOG.md)) · BSD-3-Clause · pinned prerequisites in [requires.txt](requires.txt)
+**Version 1.12.0.20261205** ([CHANGELOG](CHANGELOG.md)) · BSD-3-Clause · pinned prerequisites in [requires.txt](requires.txt)
 
 Browser-based RDP into this host's GNOME desktop, from inside Cockpit, with guacd
 **never exposed on a port** and **no session hijacking**.
@@ -43,6 +43,37 @@ Each connection spins up a per-connection bridge: a vanilla **FreeRDP 3** client
 publishes on a loopback VNC port; guacd's VNC client bridges that to the browser. guacd's
 own bundled FreeRDP2 cannot negotiate to grd, which is why the FreeRDP3 bridge exists
 (see [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) I26).
+
+## Selkies streaming (optional)
+
+The Session modal's **Streaming** field lets the **Isolated** desktop be delivered by
+[Selkies](https://github.com/selkies-project/selkies) instead of Guacamole: **Guacamole (default) / Selkies**.
+It appears only when Selkies is installed (`deploy.sh --with-selkies`), the choice is remembered per session, and
+every other scenario stays Guacamole-only (the field is disabled there, with the reason beside it).
+
+**What it is:** a separate, lightweight private desktop per user (Xvfb, CPU/x264 encoding, Selkies' own desktop
+shell or one application) streamed over one WebSocket on **Cockpit's own HTTPS connection**; no port, no UDP.
+**What it is not:** it is not your GNOME session and not the Isolated GNOME desktop, it is for the private
+desktop only, and it has no audio, file transfer, sharing, camera or gamepad in this release.
+
+**Security model:** access is a random per-session *key*, not a credential. Cockpit does not forward cookies to
+the bridge, so the key lives **only in the page's memory** (never a cookie, storage, URL or log) and is checked by
+a root broker that authenticates the caller by `SO_PEERCRED`, stores only `HMAC-SHA256(secret, key)` bound to
+uid + session + Cockpit bridge + expiry, compares in constant time, answers every failure with one `denied`,
+rate-limits failures per uid, audits without secrets, renews the key at half its TTL (default 10 minutes), and
+revokes keys and streams when the session or the bridge ends. Selkies' own basic-auth password is injected by the
+broker upstream and never reaches the browser. The Selkies client is third-party code, so it runs in a **sandboxed iframe
+with an opaque origin** (no `allow-same-origin`) in its own Cockpit package: it cannot reach the page, `cockpit` or the key, receives stream bytes only over one MessagePort,
+and the guac-rdp page keeps Cockpit's default CSP. The key binding stops other uids and non-bridge callers; it does not separate code running as the *same* uid (see docs/SELKIES.md).
+Only real login accounts get a desktop (not root, system uids, the relay account or nologin shells).
+
+**TLS / post-quantum:** the stream rides Cockpit's HTTPS, so it gets whatever Cockpit's TLS negotiates (including
+a hybrid post-quantum key exchange if the browser and TLS library offer one); this feature adds and disables
+nothing, and WebSocket mode has no separate DTLS leg. The local hops are UNIX sockets guarded by permissions.
+
+**Install:** `sudo ./deploy.sh --with-users --with-selkies` installs the pinned Selkies **2.3.0** release package
+after verifying its hard-coded SHA-256 (a mismatch refuses), and enables the broker socket. Without the flag
+nothing changes. Full detail, the exact Selkies flags turned off and why: [docs/SELKIES.md](docs/SELKIES.md).
 
 ## Security properties
 - **guacd is never on a host port.** It binds `127.0.0.1:4822` in the host netns; an
@@ -302,6 +333,8 @@ and concrete hardening recommendations.
 | `relay/session_registry.py` | persistent per-user session state + prune policy |
 | `relay/control.py` | management API: list / terminate / register / elevate |
 | `relay/bridge.py` | orchestrates the per-connection FreeRDP3 bridge |
+| `selkies/edy_rdp_selkies_broker.py` | optional Selkies streaming: root broker (SO_PEERCRED, HMAC key store, upstream password injection); `selkies/edy-rdp-selkies-start.sh` is the per-session unit's launcher |
+| `selkies-client.js`, `selkies-ui.js`, `selkies-web/` | optional Selkies streaming, page side: broker client, Session-modal field and toolbar, and the Selkies web client (its own Cockpit package `guac-rdp-selkies`) |
 | `relay/selfupdate.py` | self-update: version compare, GitHub release check, cache, health check, payload/rollback bookkeeping |
 | `relay/edy_rdp_reaper.py` | closes idle greeters + prunes the registry |
 | `relay/test_*.py` | unit tests (isolation, gates, allow-list, reaper, reconnect, codec) |
