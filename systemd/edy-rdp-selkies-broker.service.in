@@ -1,0 +1,31 @@
+[Unit]
+Description=edy-rdp Selkies broker (root; SO_PEERCRED, HMAC-only key store, upstream password injection)
+Requires=edy-rdp-selkies.socket
+After=edy-rdp-selkies.socket
+
+[Service]
+Type=simple
+# Root on purpose (no User= line: systemd's default; an explicit User=root makes it take a
+# capability-keeping path some nested-container systemds refuse): it must reach each user's 0700
+# Selkies socket and start/stop the per-user units. The capability set is cut to exactly that.
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=EDY_RDP_PYTHON=/usr/bin/python3
+Environment=EDY_RDP_SELKIES_WEB=@INSTALL_PATH@/payload/selkies-web
+EnvironmentFile=@ENV_FILE@
+EnvironmentFile=-@INSTALL_PATH@/venv.env
+ExecStart=/usr/bin/env ${EDY_RDP_PYTHON} @LIBEXEC@/edy_rdp_selkies_broker.py --log-level ${EDY_RDP_LOG_LEVEL}
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/edy-rdp
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

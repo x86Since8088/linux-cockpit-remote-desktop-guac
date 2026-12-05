@@ -170,6 +170,28 @@ EDY_RDP_PULSE_SEAT_UID=auto
 # separate enable flag for this feature, only this repo override.
 EDY_RDP_UPDATE_REPO=x86Since8088/linux-cockpit-remote-desktop-guac
 
+# --- optional Selkies streaming (deploy.sh --with-selkies; docs/SELKIES.md) ----
+
+# Only read when Selkies is installed. Apply with: systemctl restart edy-rdp-selkies-broker.service
+# (limits apply to the NEXT session start).
+#
+# How long a per-session Selkies key can START a stream, in seconds (30-86400). The page renews it
+# at half this time and re-issues it when it lapses; a stream that is already attached is never
+# dropped because a key expired. Default 10 minutes.
+EDY_RDP_SELKIES_AUTH_TTL=600
+# Seconds a Selkies desktop with no connected stream and no key activity is kept before the broker
+# stops it (60-604800). Default 15 minutes, matching the Isolated desktop's reconnect window.
+EDY_RDP_SELKIES_IDLE_TTL=900
+# Per-session systemd limits (CPUQuota=, MemoryMax=). CPU: a percentage of ONE core (150%).
+# Memory: bytes with an optional K/M/G suffix, or a percentage of RAM.
+EDY_RDP_SELKIES_CPU_QUOTA=150%
+EDY_RDP_SELKIES_MEMORY_MAX=2G
+# What the session runs: "desktop" = Selkies' own lightweight desktop shell (panel, taskbar, file
+# manager; NOT GNOME), or the name of one application to show alone (for example xterm).
+EDY_RDP_SELKIES_SESSION=desktop
+# The Selkies executable (the package installs it here).
+EDY_RDP_SELKIES_BIN=/opt/selkies/bin/selkies
+
 # --- the 3390 "Remote Login" door -------------------------------------------
 
 # Username of the greeter door credential that edy-rdp-rotate-rdplogin rotates.
