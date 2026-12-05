@@ -1964,7 +1964,7 @@
                 var vh = $("host").value.trim();
                 var vp = ($("port").value || "").toString().trim();
                 var vpw = $("pass").value;
-                if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(vh)) { setStatus("Enter the VNC host as an IPv4 address (e.g. 192.168.2.20).", "err"); $("go").disabled = false; return; }
+                if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(vh)) { setStatus("Enter the VNC host as an IPv4 address (e.g. 192.0.2.20).", "err"); $("go").disabled = false; return; }
                 if (vp && !/^\d{1,5}$/.test(vp)) { setStatus("Port must be a number between 1 and 65535.", "err"); $("go").disabled = false; return; }
                 // A password is optional: a VNC server may have auth disabled.
                 creds = cockpit.resolve({ username: "", password: vpw });
@@ -1975,7 +1975,7 @@
                 var rh = $("host").value.trim();
                 var rp = ($("port").value || "").toString().trim();
                 var ru = $("user").value.trim(), rpw = $("pass").value;
-                if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(rh)) { setStatus("Enter the remote host as an IPv4 address (e.g. 192.168.2.20).", "err"); $("go").disabled = false; return; }
+                if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(rh)) { setStatus("Enter the remote host as an IPv4 address (e.g. 192.0.2.20).", "err"); $("go").disabled = false; return; }
                 if (rp && !/^\d{1,5}$/.test(rp)) { setStatus("Port must be a number between 1 and 65535.", "err"); $("go").disabled = false; return; }
                 if (!ru || !rpw) { setStatus("Enter the RDP username and password for the remote host.", "err"); $("go").disabled = false; return; }
                 creds = cockpit.resolve({ username: ru, password: rpw });

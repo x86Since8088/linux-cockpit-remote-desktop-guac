@@ -25,6 +25,7 @@ do. Memory only points here.
   "live verification pending". An audible end-to-end check by the owner has never been recorded. See the pop-out autoplay item.
 
 ## Open code follow-ups
+- **First-run cleanup (1.11.11.20261205, this PR) left these author-specific items on purpose:** `docs/KNOWN_ISSUES.md`, `docs/AUDIO.md`, `docs/CVE.md`, `docs/COMPATIBILITY.md`, `patches/` and code comments are the project's own dev log and still name `edt1`; the `.orig-edt1` stock-backup file name is functional (install.sh, the Self Tests panel and patches/README.md must change together if it is ever renamed). The LICENSE copyright line uses the owner's GitHub handle because no holder is named anywhere; confirm or replace it.
 - **Clipboard page fixes (I70-I78, 1.11.6.20261127) are not deployed or live-verified in a real Cockpit session.** Owed: confirm
   `clipboard-encoding=UTF-8` reaches guacd for wayland-vnc through the relay allow-list (I82), tick/untick the Clipboard box per scenario and check it is
   remembered, and measure the live x11vnc keysym pool (17 assumed; 14 in the Alpine harness). Caps Lock compensation (I78) is

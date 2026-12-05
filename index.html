@@ -38,7 +38,7 @@
       </div>
       <div class="f" id="hostwrap" hidden>
         <label for="host">Remote host</label>
-        <input id="host" type="text" name="rdp-remote-host" placeholder="192.168.2.20"
+        <input id="host" type="text" name="rdp-remote-host" placeholder="192.0.2.20"
                autocomplete="off" autocapitalize="off" spellcheck="false" size="15">
       </div>
       <div class="f" id="portwrap" hidden>
@@ -254,7 +254,7 @@
         <ul class="arch-key">
           <li><span class="swatch ours"></span> Code in this plugin</li>
           <li><span class="swatch stock"></span> Not changed by this plugin: distro packages, guacd (a third-party build pinned by digest), and other people's servers</li>
-          <li><span class="swatch patch"></span> gnome-remote-desktop as rebuilt on edt1 with the handover patch (other hosts run the stock package)</li>
+          <li><span class="swatch patch"></span> gnome-remote-desktop as rebuilt with the handover patch (other hosts run the stock package)</li>
           <li><span class="swatch frame"></span> A group this plugin starts</li>
         </ul>
         <div class="arch-modes" role="radiogroup" aria-label="Which session to follow">
@@ -288,11 +288,11 @@
           Classes (CSS in guac-rdp.css, keyed off the radios above):
             n-ours    code this repository ships and runs
             n-stock   a program this plugin does not modify (distro package, the pinned guacd image, or somebody else's server)
-            n-patched gnome-remote-desktop on edt1 (patches/grd-handover-method-call.patch,
+            n-patched gnome-remote-desktop rebuilt with the handover patch (patches/grd-handover-method-call.patch,
                       apt hold). Not the distro binary, and not a file deploy.sh compiles.
                       The patch edits only the --system and --handover roles; the same file
                       also serves 3389 and --headless, where the patch is not used.
-                      The label is static text that names edt1 (patches/ is not shipped).
+                      The label is static text (patches/ is not shipped).
             lane-rdp  the FreeRDP bridge and the desktop it reaches
             lane-vnc  Wayland and remote VNC, which never start the bridge
             wire-common  always on the path (page through guacd)
@@ -311,7 +311,7 @@
           seq follows the key path (page to desktop), not the start-up order.
           -->
           <title id="arch-svg-title">How a Remote Desktop connection is built</title>
-          <desc id="arch-svg-desc">Solid boxes are code in this plugin. Dashed boxes are programs this plugin does not change: distro packages, one third-party guacd image pinned by digest, and other people's servers. The amber box is gnome-remote-desktop, which on edt1 is a locally rebuilt daemon carrying a handover patch; other hosts run the stock package. A pulse travels from this page through Cockpit, the relay, the firewall rule, and guacd. Login screen, console, virtual monitor, isolated, and remote RDP continue through the bridge. Wayland and remote VNC stop at guacd.</desc>
+          <desc id="arch-svg-desc">Solid boxes are code in this plugin. Dashed boxes are programs this plugin does not change: distro packages, one third-party guacd image pinned by digest, and other people's servers. The amber box is gnome-remote-desktop, which on a patched host is a locally rebuilt daemon carrying a handover patch; other hosts run the stock package. A pulse travels from this page through Cockpit, the relay, the firewall rule, and guacd. Login screen, console, virtual monitor, isolated, and remote RDP continue through the bridge. Wayland and remote VNC stop at guacd.</desc>
           <defs>
             <marker id="arch-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M 0 1 L 10 5 L 0 9 z" fill="context-stroke"/>
@@ -387,12 +387,12 @@
             <text x="32" y="276" class="sub">guacd dials x11vnc. xfreerdp3 dials gnome-remote-desktop.</text>
           </g>
 
-          <!-- seq-6. Local gnome-remote-desktop. PATCHED on edt1. Hidden for remote RDP. -->
+          <!-- seq-6. Local gnome-remote-desktop. PATCHED (handover patch). Hidden for remote RDP. -->
           <g id="arch-n-grd" class="n-patched lane-rdp seq seq-6">
             <rect x="536" y="146" width="280" height="68" rx="8"/>
             <text x="676" y="172" text-anchor="middle">gnome-remote-desktop</text>
-            <text x="676" y="194" text-anchor="middle" class="sub grd-sub grd-sub-greeter">edt1 patched build, used for the login screen</text>
-            <text x="676" y="194" text-anchor="middle" class="sub grd-sub grd-sub-other">edt1 build; patch not used on this path</text>
+            <text x="676" y="194" text-anchor="middle" class="sub grd-sub grd-sub-greeter">Patched build, used for the login screen</text>
+            <text x="676" y="194" text-anchor="middle" class="sub grd-sub grd-sub-other">Patched build; patch not used on this path</text>
           </g>
           <!-- Same slot, remote RDP only. Their server, not our patch. -->
           <g id="arch-n-remote-rdp" class="n-stock seq seq-6">
@@ -449,10 +449,10 @@
         </svg>
         </div>
         <div class="arch-caps" aria-live="polite" aria-atomic="true">
-          <p class="arch-cap cap-greeter">Login screen uses the whole RDP bridge. This page, the relay, the firewall rule, and the bridge script are this plugin. Cockpit, Xvfb, x11vnc, and xfreerdp3 are unmodified distro packages; guacd is a pinned third-party build (Janua, guacd built against FreeRDP 3). On edt1, gnome-remote-desktop is a locally rebuilt daemon that carries the handover patch, and the login screen is the path that needs it. After you sign in, gnome-remote-desktop moves the connection onto a desktop session of your own that has no seat, so it is not the physical screen. A later connection to port 3390 is handed back to that same session.</p>
-          <p class="arch-cap cap-console">Console uses the same bridge and lands on port 3389 as a mirror of the physical screen; this page sets that port's screen-share mode to mirror before it connects. It does not go through the greeter, except that this page opens the Login screen instead when nobody is signed in at the physical seat. Port 3389 is served by the signed-in user's own gnome-remote-desktop; on edt1 it is the same rebuilt file as the login-screen door, but the handover patch is not used on this path. The programs inside the bridge are unmodified distro packages.</p>
-          <p class="arch-cap cap-virtual">A virtual monitor uses the same bridge and asks port 3389 for an extra monitor inside your own session; this page sets that port's screen-share mode to extend before it connects, so switching between Console and Virtual monitor changes what the one per-user daemon delivers. Port 3389 is served by the signed-in user's own gnome-remote-desktop; on edt1 it is the same rebuilt file as the login-screen door, but the handover patch is not used on this path. The programs inside the bridge are unmodified distro packages.</p>
-          <p class="arch-cap cap-isolated">Isolated uses the same bridge to your own headless desktop, a second GNOME with its own gnome-remote-desktop, on port 33000 + (uid − 1000), for uids 1000 to 1999. It is refused while you are signed in at the machine's own screen. The relay starts it on demand through a starter that is this plugin and is not drawn here. Xvfb, x11vnc, and xfreerdp3 are unmodified distro packages; guacd is the pinned third-party build. On edt1 the headless gnome-remote-desktop is the same rebuilt file as on the login screen, but the handover patch is not used on this path.</p>
+          <p class="arch-cap cap-greeter">Login screen uses the whole RDP bridge. This page, the relay, the firewall rule, and the bridge script are this plugin. Cockpit, Xvfb, x11vnc, and xfreerdp3 are unmodified distro packages; guacd is a pinned third-party build (Janua, guacd built against FreeRDP 3). On a patched host, gnome-remote-desktop is a locally rebuilt daemon that carries the handover patch, and the login screen is the path that needs it. After you sign in, gnome-remote-desktop moves the connection onto a desktop session of your own that has no seat, so it is not the physical screen. A later connection to port 3390 is handed back to that same session.</p>
+          <p class="arch-cap cap-console">Console uses the same bridge and lands on port 3389 as a mirror of the physical screen; this page sets that port's screen-share mode to mirror before it connects. It does not go through the greeter, except that this page opens the Login screen instead when nobody is signed in at the physical seat. Port 3389 is served by the signed-in user's own gnome-remote-desktop; on a patched host it is the same rebuilt file as the login-screen door, but the handover patch is not used on this path. The programs inside the bridge are unmodified distro packages.</p>
+          <p class="arch-cap cap-virtual">A virtual monitor uses the same bridge and asks port 3389 for an extra monitor inside your own session; this page sets that port's screen-share mode to extend before it connects, so switching between Console and Virtual monitor changes what the one per-user daemon delivers. Port 3389 is served by the signed-in user's own gnome-remote-desktop; on a patched host it is the same rebuilt file as the login-screen door, but the handover patch is not used on this path. The programs inside the bridge are unmodified distro packages.</p>
+          <p class="arch-cap cap-isolated">Isolated uses the same bridge to your own headless desktop, a second GNOME with its own gnome-remote-desktop, on port 33000 + (uid − 1000), for uids 1000 to 1999. It is refused while you are signed in at the machine's own screen. The relay starts it on demand through a starter that is this plugin and is not drawn here. Xvfb, x11vnc, and xfreerdp3 are unmodified distro packages; guacd is the pinned third-party build. On a patched host the headless gnome-remote-desktop is the same rebuilt file as on the login screen, but the handover patch is not used on this path.</p>
           <p class="arch-cap cap-wayland">Wayland stops at guacd. guacd speaks VNC, so the bridge stays dark. The relay starts the desktop through the Wayland starter, which is this plugin. sway and wayvnc are unmodified, on port 34000 + (uid − 1000). wayvnc listens on loopback with no password, and no firewall rule covers its port, so any local user on this host can connect to it directly; the relay only decides who is told the port.</p>
           <p class="arch-cap cap-rrdp">Remote RDP still uses the bridge. Unmodified xfreerdp3 dials the address you typed. The relay, which is this plugin, checks that address and port against the allow-list before anything is started. Their RDP server is whatever runs there; it is not our patched gnome-remote-desktop.</p>
           <p class="arch-cap cap-vnc">Remote VNC stops at guacd, the same way Wayland does. guacd dials their VNC server. The bridge is not started. The relay checks the address and port against the allow-list; an entry with no port means 3389, so a VNC server on 5900 needs :5900 or :*.</p>
@@ -521,7 +521,7 @@
         <li>An isolated session and a Wayland desktop are started for the uid the kernel reported (SO_PEERCRED). The page cannot aim them at another user.</li>
         <li>A remote host must match an entry in <code>EDY_RDP_REMOTE_ALLOW</code>: an IPv4 address or range, with an optional port (no port means 3389, <code>:*</code> means any port). An empty list denies every remote target.</li>
         <li>guacd listens only on the host's loopback address (<code>127.0.0.1:4822</code>); it is not published to the network, and the firewall rule lets only the relay's user and root connect to it.</li>
-        <li>That firewall rule covers only guacd's port and the isolated-session ports <code>33000-33999</code>. This plugin installs no firewall rule for gnome-remote-desktop's ports <code>3389</code> and <code>3390</code> (they listen on every interface on edt1; NLA protects them, KNOWN_ISSUES I7) or for the Wayland ports <code>34000-34999</code>, which also have no password.</li>
+        <li>That firewall rule covers only guacd's port and the isolated-session ports <code>33000-33999</code>. This plugin installs no firewall rule for gnome-remote-desktop's ports <code>3389</code> and <code>3390</code> (they listen on every interface of this host; NLA protects them, KNOWN_ISSUES I7) or for the Wayland ports <code>34000-34999</code>, which also have no password.</li>
       </ul>
     </div>
   </section>

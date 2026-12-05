@@ -75,8 +75,8 @@ EDY_RDP_ALLOW_ARGS=--allow-target 127.0.0.1:3389 --allow-target 127.0.0.1:3390 -
 # Comma/space separated IPv4 or CIDR, each optionally :port (default 3389,
 # :* = any port). The literal 'any' allows any host - understand what that means
 # before you type it. IPv4 only. Examples:
-#   EDY_RDP_REMOTE_ALLOW=192.168.2.0/24            that subnet, port 3389
-#   EDY_RDP_REMOTE_ALLOW=192.168.2.20:3389,10.0.0.5:3390
+#   EDY_RDP_REMOTE_ALLOW=192.0.2.0/24            that subnet, port 3389
+#   EDY_RDP_REMOTE_ALLOW=192.0.2.20:3389,10.0.0.5:3390
 #   EDY_RDP_REMOTE_ALLOW=any:*                     anywhere, any port: SSRF-open
 EDY_RDP_REMOTE_ALLOW=
 
