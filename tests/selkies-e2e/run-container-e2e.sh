@@ -20,6 +20,14 @@ x() { podman exec "$C" bash -c "$1"; }
 x 'apt-get update >/dev/null 2>&1; apt-get install -y xterm xfonts-base fonts-dejavu-core >/dev/null 2>&1; for u in alice bob; do id $u >/dev/null 2>&1 || { useradd -m -s /bin/bash $u; echo "$u:DemoPass-2024" | chpasswd; }; done'
 podman cp "$SRC" "$C:/root/src"
 [[ -n "$DEB" ]] && podman cp "$DEB" "$C:/root/selkies.deb"
+# 1. a package whose SHA-256 is not the pinned one must be REFUSED, and nothing may be installed
+x 'head -c 4096 /dev/urandom > /root/tampered.deb'
+if x "cd /root/src && ./deploy.sh --with-users --with-selkies --selkies-pkg /root/tampered.deb" > /tmp/guacsel-mismatch.log 2>&1; then
+    echo "FAIL a tampered Selkies package was accepted"; exit 1; fi
+grep -q 'SHA-256 MISMATCH' /tmp/guacsel-mismatch.log && ! x 'test -e /opt/selkies/bin/selkies' \
+    && echo "PASS deploy.sh --with-selkies refuses a package that does not match the pinned SHA-256 (nothing installed)" \
+    || { echo "FAIL mismatch handling"; tail -5 /tmp/guacsel-mismatch.log; exit 1; }
+# 2. the real thing: download from the official release (or --deb), verify, install, enable the broker
 x "cd /root/src && ./deploy.sh --with-users --with-selkies ${DEB:+--selkies-pkg /root/selkies.deb} 2>&1 | tail -8"
 # Nested rootless-podman systemd cannot install seccomp filters for a User= unit: neutralise ONLY those
 # three directives here (they are exercised on a real host, not in this container).
