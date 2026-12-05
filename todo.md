@@ -25,6 +25,15 @@ do. Memory only points here.
   "live verification pending". An audible end-to-end check by the owner has never been recorded. See the pop-out autoplay item.
 
 ## Open code follow-ups
+- **Selkies streaming (1.12.0.20261205, optional, `docs/SELKIES.md`) is built and container-tested, NOT deployed anywhere.** Owed / open:
+  (a) the seccomp directives of `edy-rdp-selkies@.service` (`RestrictSUIDSGID`, `LockPersonality`, `RestrictAddressFamilies`) and the broker's `CapabilityBoundingSet` could not be exercised in the nested rootless-podman test container (its systemd refuses seccomp for `User=` units; the e2e runner neutralises exactly those three) - verify on a real host before relying on them;
+  (b) a live-host install (`deploy.sh --with-users --with-selkies`) and a click-test in the owner's real Cockpit have not been done;
+  (c) the Selkies session is not listed in the Active Sessions tab and has no Terminate row (the broker has `list`/`stop` by public handle for it; no UI yet);
+  (d) unproven: GPU/NVENC, audio (deliberately off), mobile browsers, Firefox/Safari clipboard prompts, many concurrent sessions per host, long runs, a slow link; the desktop is ephemeral (lives in the unit);
+  (e) file transfer, the Apps panel and sharing are off; turning any on needs the `/api/*` fetch shim over `http-stream2` channels (not built);
+  (f) Xvfb also listens on an abstract X socket reachable by other local users; the per-session Xauthority cookie in the user's 0700 runtime dir is what protects it (Selkies' own `-nolisten tcp -auth`), not the network namespace;
+  (g) refreshing `selkies-web/` when the pin moves is manual (`selkies/edy-rdp-selkies-client-refresh.py`), and the shipped 1.8 MB client is MPL-2.0 third-party content;
+  (h) found on the way, not fixed: `hardening/org.gnome.RemoteDesktop.handover.conf` has `--` inside an XML comment (line 13), which is not well-formed XML; Selkies' bundled dbus-daemon logs a parse error for it from `/etc/dbus-1/system.d` and the system dbus may reject the file too (pre-existing; worth a one-line fix in its own PR).
 - **First-run cleanup (1.11.11.20261205, this PR) left these author-specific items on purpose:** `docs/KNOWN_ISSUES.md`, `docs/AUDIO.md`, `docs/CVE.md`, `docs/COMPATIBILITY.md`, `patches/` and code comments are the project's own dev log and still name `edt1`; the `.orig-edt1` stock-backup file name is functional (install.sh, the Self Tests panel and patches/README.md must change together if it is ever renamed). The LICENSE copyright line uses the owner's GitHub handle because no holder is named anywhere; confirm or replace it.
 - **Clipboard page fixes (I70-I78, 1.11.6.20261127) are not deployed or live-verified in a real Cockpit session.** Owed: confirm
   `clipboard-encoding=UTF-8` reaches guacd for wayland-vnc through the relay allow-list (I82), tick/untick the Clipboard box per scenario and check it is

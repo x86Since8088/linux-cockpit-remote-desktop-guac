@@ -29,6 +29,12 @@ Just the rendered display (a fresh GNOME Activities overview):
 
 ![Isolated desktop display](../img/scenario-isolated-desktop.png)
 
+### Streaming: Guacamole or Selkies
+
+When Selkies is installed (`deploy.sh --with-selkies`) the Session modal offers **Streaming: Guacamole (default) /
+Selkies** for the Isolated desktop only. Selkies shows a separate lightweight private desktop (not GNOME) over the
+same Cockpit HTTPS connection. See [SELKIES.md](SELKIES.md).
+
 ## Console (mirror of the physical screen) — admin only
 
 ![Console gate refuses a non-admin](../img/console-gate-refused.png)
