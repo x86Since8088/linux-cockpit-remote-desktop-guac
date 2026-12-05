@@ -109,7 +109,7 @@ const decodeFrames = (frames) => frames.map((f) => {
                  parentDoc: t(() => window.parent.document), ownCockpit: typeof window.cockpit, ownGuac: typeof window.GuacSelkies,
                  topLoc: t(() => window.top.location.href), cookie: t(() => document.cookie), keysOnWindow: Object.keys(window).filter((k) => /key|handle|session|broker/i.test(k) && k !== "sessionStorage") };
     });
-    check("inside the frame: window.origin is opaque ("null")", iso.origin === "null", iso.origin);
+    check("inside the frame: window.origin is opaque (null)", iso.origin === "null", iso.origin);
     check("inside the frame: parent.cockpit throws", iso.parentCockpit === "SecurityError", iso.parentCockpit);
     check("inside the frame: window.top.cockpit throws", iso.topCockpit === "SecurityError", iso.topCockpit);
     check("inside the frame: parent.document and top.location throw", iso.parentDoc === "SecurityError" && iso.topLoc === "SecurityError", iso.parentDoc + "/" + iso.topLoc);
