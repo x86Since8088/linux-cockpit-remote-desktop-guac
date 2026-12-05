@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Container end-to-end for "Streaming: Selkies" (see run-container-e2e.sh, which builds the
+// throwaway container, deploys with --with-selkies and calls this). Playwright drives a real
+// Cockpit login as an ordinary user, the Session modal, a real Selkies desktop, and attacks the
+// broker as a second user. Exit code 0 only if every check passes.
+//
+//   env: CONTAINER (default guacsel-e2e)  PORT (19888)  OUT (screenshot dir)  PW_MODULE (playwright path)
+"use strict";
+const { execFileSync } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const { chromium } = require(process.env.PW_MODULE || "playwright");
+const C = process.env.CONTAINER || "guacsel-e2e";
+const URL = "https://127.0.0.1:" + (process.env.PORT || "19888");
+const OUT = process.env.OUT || path.join(__dirname, "shots");
+fs.mkdirSync(OUT, { recursive: true });
+const PASS = "DemoPass-2024";
+const sh = (cmd, user) => execFileSync("podman", ["exec"].concat(user ? ["-u", user] : [], [C, "bash", "-c", cmd]), { encoding: "utf8" });
+let failed = 0;
+function check(name, ok, detail) {
+    console.log((ok ? "PASS " : "FAIL ") + name + (detail ? "  [" + detail + "]" : ""));
+    if (!ok) failed++;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function login(browser, user) {
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1360, height: 900 } });
+    const page = await ctx.newPage();
+    const frames = [], reqs = [], logs = [];
+    const cdp = await ctx.newCDPSession(page);
+    await cdp.send("Network.enable");
+    cdp.on("Network.webSocketFrameReceived", (e) => frames.push(e.response.payloadData));
+    cdp.on("Network.webSocketFrameSent", (e) => frames.push(e.response.payloadData));
+    page.on("request", (r) => reqs.push(r.url() + " " + JSON.stringify(r.headers())));
+    page.on("console", (m) => logs.push(m.text()));
+    page.on("pageerror", (e) => logs.push("PAGEERROR " + e.message));
+    await page.goto(URL + "/");
+    await page.fill("#login-user-input", user);
+    await page.fill("#login-password-input", PASS);
+    await page.click("#login-button");
+    await page.waitForTimeout(3000);
+    return { ctx, page, frames, reqs, logs, user };
+}
+const PLUGIN = URL + "/cockpit/@localhost/guac-rdp/index.html";
+const decodeFrames = (frames) => frames.map((f) => {
+    let d = ""; try { d = Buffer.from(f, "base64").toString("latin1"); } catch (e) { /* text frame */ }
+    return f + "\n" + d;
+}).join("\n");
+
+(async () => {
+    const browser = await chromium.launch({ args: ["--ignore-certificate-errors"] });
+    const A = await login(browser, "alice");
+    await A.page.goto(PLUGIN);
+    await A.page.waitForSelector("#sessionbtn", { timeout: 20000 });
+
+    // ---- 1. the Session modal offers Streaming only for the Isolated desktop ----
+    await A.page.click("#sessionbtn");
+    await A.page.waitForSelector("#sessioncard[open]");
+    await A.page.waitForFunction(() => !document.getElementById("streamwrap").hidden, null, { timeout: 15000 });
+    check("Streaming field visible (Selkies installed, broker reachable)", await A.page.isVisible("#streamwrap"));
+    const opts = await A.page.$$eval("#streaming option", (o) => o.map((x) => x.textContent));
+    check("options are Guacamole (default) / Selkies", JSON.stringify(opts) === JSON.stringify(["Guacamole (default)", "Selkies"]), opts.join(" | "));
+    check("default is Guacamole", (await A.page.inputValue("#streaming")) === "guac");
+    await A.page.selectOption("#target", "virtual");
+    check("other scenarios: Streaming disabled with a one-line reason",
+        (await A.page.isDisabled("#streaming")) && /only offered for the Isolated desktop/.test(await A.page.textContent("#streamnote")),
+        await A.page.textContent("#streamnote"));
+    await A.page.selectOption("#target", "isolated");
+    check("Isolated: Streaming enabled again", !(await A.page.isDisabled("#streaming")));
+    await A.page.screenshot({ path: path.join(OUT, "01-session-modal-streaming-choice.png") });
+    await A.page.selectOption("#streaming", "selkies");
+    await A.page.click("#sessionclose");
+
+    // ---- 2. the choice persists per session (reload) ----
+    await A.page.reload();
+    await A.page.waitForSelector("#sessionbtn");
+    await A.page.click("#sessionbtn");
+    await A.page.waitForFunction(() => !document.getElementById("streamwrap").hidden, null, { timeout: 15000 });
+    check("choice persists across a reload", (await A.page.inputValue("#streaming")) === "selkies");
+
+    // ---- 3. connect: a real desktop ----
+    await A.page.click("#go");
+    await A.page.waitForSelector("#selkies-frame", { timeout: 90000 });
+    const frame = A.page.frameLocator("#selkies-frame");
+    await A.page.waitForFunction(() => (window.GuacSelkiesUI._state() || {}).phase === "ready", null, { timeout: 30000 });
+    await frame.locator("canvas:visible").first().waitFor({ timeout: 60000 });
+    await sleep(4000);
+    await A.page.screenshot({ path: path.join(OUT, "02-selkies-desktop-connected.png") });
+    const cv = await A.page.frames().find((f) => f.url().includes("guac-rdp-selkies")).evaluate(() => {
+        const c = [...document.querySelectorAll("canvas")].find((x) => x.offsetParent !== null); return c ? [c.width, c.height] : null; });
+    check("Selkies client canvas is live in the iframe", !!cv && cv[0] > 100 && cv[1] > 100, JSON.stringify(cv));
+    check("toolbar shows connected + key renewal info", /Connected\. Session key renews in/.test(await A.page.textContent("#selkies-state")), await A.page.textContent("#selkies-state"));
+    const listeners = sh("ss -H -tulnp | grep -v ':9090 ' || true").trim();
+    check("no extra TCP/UDP listener (only Cockpit's 9090; Selkies is a unix socket)", listeners === "", listeners);
+    check("Selkies socket is 0700 user-owned dir + 0600 socket",
+        /drwx------ .* alice alice/.test(sh("ls -ld /run/edy-rdp-selkies/1002")) && /^srwx------ 1 alice/.test(sh("ls -l /run/edy-rdp-selkies/1002/selkies.sock")));
+    const pwStat = sh("stat -c '%U:%G %a' /run/edy-rdp-selkies-secret/1002.pw").trim();
+    check("upstream password file is root:alice 0440", pwStat === "root:alice 440", pwStat);
+
+    // ---- 4. typing reaches the remote desktop ----
+    const marker = "typed-" + Date.now();
+    const box = await A.page.locator("#selkies-frame").boundingBox();
+    await A.page.mouse.click(box.x + 200, box.y + 150);
+    await A.page.keyboard.type("touch ~/" + marker + "; echo OK" + marker, { delay: 25 });
+    await A.page.keyboard.press("Enter");
+    await sleep(2500);
+    await A.page.screenshot({ path: path.join(OUT, "03-typed-into-remote.png") });
+    check("keystrokes reached the remote session (file created by the typed command)",
+        sh("test -f /home/alice/" + marker + " && echo yes || echo no").trim() === "yes");
+
+    // ---- 5. TTL renewal ----
+    const ttl = sh("grep -E '^EDY_RDP_SELKIES_AUTH_TTL=' /opt/cockpit-guac-rdp/.env | tail -1").trim();
+    const s0 = await A.page.evaluate(() => window.GuacSelkiesUI._state());
+    await sleep(Number(process.env.RENEW_WAIT_MS || 45000));
+    const s1 = await A.page.evaluate(() => window.GuacSelkiesUI._state());
+    check("key renewed at half the TTL (" + ttl + "): renewals " + s0.renewals + " -> " + s1.renewals, s1.renewals >= s0.renewals + 1);
+    const m2 = "after-ttl-" + Date.now();
+    await A.page.mouse.click(box.x + 200, box.y + 150);
+    await A.page.keyboard.type("touch ~/" + m2, { delay: 25 }); await A.page.keyboard.press("Enter");
+    await sleep(2000);
+    check("the stream is still alive and accepts input after more than one key lifetime",
+        sh("test -f /home/alice/" + m2 + " && echo yes || echo no").trim() === "yes");
+    await A.page.screenshot({ path: path.join(OUT, "04-after-ttl-renewals.png") });
+
+    // ---- 6. a second user is denied ----
+    const all = decodeFrames(A.frames);
+    const keyM = [...all.matchAll(/"key":\s*"([A-Za-z0-9_-]{43})"/g)].map((m) => m[1]);
+    const hM = all.match(/"session":\s*"([A-Za-z0-9_-]{43})"/);
+    check("(setup) captured alice's key and session handle from the wire to attack with", keyM.length > 0 && !!hM, keyM.length + " keys");
+    const pyAttempt = (user, req) => sh("python3 /tmp/bclient.py '" + JSON.stringify(req) + "'", user).trim();
+    const lastKey = keyM[keyM.length - 1], handle = hM && hM[1];
+    // the python client keeps the connection per call; attach needs a stream so treat any reply other than ok:true as denial
+    const bobAttach = pyAttempt("bob", { op: "attach", key: lastKey, path: "/api/websockets" });
+    check("bob + alice's stolen key: attach -> denied", /"error":\s*"denied"/.test(bobAttach), bobAttach);
+    const bobIssue = pyAttempt("bob", { op: "issue", session: handle });
+    check("bob + alice's session handle: issue -> denied", /"error":\s*"denied"/.test(bobIssue), bobIssue);
+    const bobStop = pyAttempt("bob", { op: "stop", session: handle });
+    check("bob + alice's session handle: stop -> denied", /"error":\s*"denied"/.test(bobStop), bobStop);
+    const bobRenew = pyAttempt("bob", { op: "renew", key: lastKey });
+    check("bob + alice's key: renew -> denied", /"error":\s*"denied"/.test(bobRenew), bobRenew);
+    // alice herself, from a SECOND Cockpit login (a different bridge process): the key is pinned to the first
+    const A2 = await login(browser, "alice");
+    await A2.page.goto(PLUGIN); await A2.page.waitForSelector("#sessionbtn");
+    const stolen = await A2.page.evaluate(async (k) => {
+        const lib = window.GuacSelkiesLib; const enc = new TextEncoder(), dec = new TextDecoder();
+        return await new Promise((res) => {
+            const ch = cockpit.channel({ payload: "stream", unix: "/run/edy-rdp/selkies.sock", binary: true });
+            ch.addEventListener("message", (e, d) => { res(dec.decode(d.subarray(5))); ch.close(); });
+            ch.addEventListener("close", () => res("closed"));
+            ch.send(lib.ctrlFrame({ op: "attach", key: k, path: "/api/websockets" }));
+        });
+    }, lastKey);
+    check("alice's own key from a second Cockpit login (other bridge): attach -> denied", /"error":\s*"denied"/.test(stolen), stolen);
+    // a user outside the cockpit-guac-rdp group cannot even reach the broker: no Streaming choice
+    sh("id carol >/dev/null 2>&1 || (useradd -m -s /bin/bash carol && echo 'carol:" + PASS + "' | chpasswd)");
+    const K = await login(browser, "carol");
+    await K.page.goto(PLUGIN); await K.page.waitForSelector("#sessionbtn"); await sleep(2500);
+    await K.page.click("#sessionbtn");
+    check("a user outside the group does not see the Streaming choice", await K.page.isHidden("#streamwrap"));
+    await K.ctx.close();
+    // bob signs in through the UI: he gets his OWN desktop, never alice's
+    const B = await login(browser, "bob");
+    await B.page.goto(PLUGIN); await B.page.waitForSelector("#sessionbtn");
+    await B.page.click("#sessionbtn");
+    await B.page.waitForFunction(() => !document.getElementById("streamwrap").hidden, null, { timeout: 15000 });
+    await B.page.selectOption("#streaming", "selkies"); await B.page.click("#go");
+    await B.page.waitForSelector("#selkies-frame", { timeout: 90000 });
+    await B.page.frameLocator("#selkies-frame").locator("canvas:visible").first().waitFor({ timeout: 60000 });
+    await sleep(3000);
+    const bm = "bob-" + Date.now();
+    const bbox = await B.page.locator("#selkies-frame").boundingBox();
+    await B.page.mouse.click(bbox.x + 200, bbox.y + 150);
+    await B.page.keyboard.type("touch ~/" + bm, { delay: 25 }); await B.page.keyboard.press("Enter");
+    await sleep(2000);
+    await B.page.screenshot({ path: path.join(OUT, "05-second-user-own-desktop.png") });
+    check("bob's desktop is his own (marker in bob's home, not alice's)",
+        sh("test -f /home/bob/" + bm + " && echo yes || echo no").trim() === "yes" && sh("test -f /home/alice/" + bm + " && echo yes || echo no").trim() === "no");
+    check("two separate Selkies units, two separate sockets",
+        /active/.test(sh("systemctl is-active edy-rdp-selkies@1002 edy-rdp-selkies@1003")) &&
+        sh("ls /run/edy-rdp-selkies/1002/selkies.sock /run/edy-rdp-selkies/1003/selkies.sock | wc -l").trim() === "2");
+    const audit = sh("journalctl -u edy-rdp-selkies-broker --no-pager | grep -c 'result=denied' || true").trim();
+    check("denials were audited", Number(audit) >= 3, audit + " lines");
+
+    // ---- 7. leak scan: storage, cookies, frames, URLs, console ----
+    const upstream = sh("cat /run/edy-rdp-selkies-secret/1002.pw").trim();
+    const basic = Buffer.from("edy:" + upstream).toString("base64");
+    const store = await A.page.evaluate(() => JSON.stringify({ ls: Object.entries(localStorage), ss: Object.entries(sessionStorage), ck: document.cookie }));
+    const innerStore = await A.page.frames().find((f) => f.url().includes("guac-rdp-selkies")).evaluate(
+        () => JSON.stringify({ ls: Object.entries(localStorage), ss: Object.entries(sessionStorage), ck: document.cookie }));
+    const jar = JSON.stringify(await A.ctx.cookies());
+    const allSecrets = keyM.concat(handle ? [handle] : []);
+    const leaks = [];
+    for (const [where, text] of [["localStorage/sessionStorage/document.cookie", store + innerStore], ["cookie jar", jar],
+            ["request URLs+headers", A.reqs.join("\n")], ["console", A.logs.join("\n")], ["page url", A.page.url()]]) {
+        for (const s of allSecrets) if (text.includes(s)) leaks.push("key/handle in " + where);
+        if (text.includes(upstream) || text.includes(basic)) leaks.push("upstream password in " + where);
+    }
+    const wire = decodeFrames(A.frames);
+    if (wire.includes(upstream) || wire.includes(basic)) leaks.push("upstream password in WebSocket frames");
+    check("leak scan: no key/handle in storage, cookies, URLs, headers or console; no upstream password anywhere (" + A.frames.length + " frames scanned)", leaks.length === 0, leaks.join("; "));
+    const names = JSON.parse(jar).map((c) => c.name + "(httpOnly=" + c.httpOnly + ")");
+    check("only Cockpit's own HttpOnly cookie exists", names.length === 1 && /^cockpit/.test(names[0]) && /httpOnly=true/.test(names[0]), names.join(","));
+    const gs = await A.page.evaluate(() => ({ keys: Object.keys(window.GuacSelkies), ui: Object.keys(window.GuacSelkiesUI).filter((k) => k !== "_state") }));
+    check("the iframe-facing API exposes only openStream", JSON.stringify(gs.keys) === '["openStream"]', JSON.stringify(gs.keys));
+
+    // ---- 8. dependency tab ----
+    await A.page.click("#tab-deps");
+    await A.page.waitForFunction(() => /installed 2\./.test(document.getElementById("deps-selkies-body").textContent), null, { timeout: 20000 });
+    await A.page.screenshot({ path: path.join(OUT, "06-dependencies-tab-selkies-row.png") });
+    check("Dependencies tab lists Selkies (installed, pinned, client version)", /Pinned release[\s\S]*2\.3\.0/.test(await A.page.textContent("#deps-selkies-body")));
+    await A.page.click("#tab-connect");
+
+    // ---- 9. disconnect keeps the desktop; end session stops it and revokes ----
+    await A.page.click("#selkies-disconnect");
+    await sleep(1500);
+    check("Disconnect removes the frame and leaves the desktop running", (await A.page.$("#selkies-frame")) === null && /active/.test(sh("systemctl is-active edy-rdp-selkies@1002")));
+    await A.page.click("#sessionbtn"); await A.page.click("#go");
+    check("the Session modal closes itself when Selkies connects", await A.page.isHidden("#sessioncard"));
+    await A.page.waitForSelector("#selkies-frame", { timeout: 60000 });
+    await A.page.frameLocator("#selkies-frame").locator("canvas:visible").first().waitFor({ timeout: 60000 });
+    check("reconnect lands on the same running desktop (marker file still there)", sh("test -f /home/alice/" + marker + " && echo yes || echo no").trim() === "yes");
+    await A.page.click("#selkies-end");
+    await sleep(4000);
+    check("End session stops the unit and removes the socket and password file",
+        /inactive|failed/.test(sh("systemctl is-active edy-rdp-selkies@1002 || true")) &&
+        sh("ls /run/edy-rdp-selkies/1002 /run/edy-rdp-selkies-secret/1002.pw 2>&1 | grep -c 'No such' || true").trim() === "2");
+    await A.page.screenshot({ path: path.join(OUT, "07-after-end-session.png") });
+
+    await browser.close();
+    console.log(failed ? "\nE2E FAILED: " + failed + " check(s)" : "\nE2E OK");
+    process.exit(failed ? 1 : 0);
+})().catch((e) => { console.log("E2E ERROR", e); process.exit(2); });
