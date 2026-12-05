@@ -9,6 +9,7 @@ import logging
 import os
 import socket
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,6 +22,15 @@ OTHER = ME + 1             # "a second user": the core takes the peer as an argu
 BR1 = (1111, "100")        # cockpit-bridge pid + start time of alice's first login
 BR2 = (2222, "200")        # alice's second login
 BR3 = (3333, "300")        # bob's bridge
+
+
+class _Pw:
+    def __init__(self, shell="/bin/bash"):
+        self.pw_shell = shell
+
+
+def fake_pw(uid):
+    return _Pw()
 
 
 class FakeSysd:
@@ -64,7 +74,8 @@ def make(web_version="2.3.0", **cfg):
     d = tempfile.mkdtemp()
     with open(os.path.join(d, "VERSION"), "w") as fh:
         fh.write(web_version + "\n")
-    opts = dict(web_dir=d, key_ttl=600.0, idle_ttl=900.0)
+    opts = dict(web_dir=d, key_ttl=600.0, idle_ttl=900.0, probe_cache=0.0, start_interval=0.0,
+                uid_min=1, uid_max=2 ** 31, relay_uid=None, getpwuid=fake_pw)
     opts.update(cfg)
     c = B.Config(**opts)
     sysd = FakeSysd()
@@ -74,6 +85,22 @@ def make(web_version="2.3.0", **cfg):
                  audit_fn=lines.append)
     b._wait_ready = lambda uid: True
     return b, sysd, clock, lines, alive
+
+
+def attach(b, uid, bridge, key, path, protocols):
+    """(session, denied) view of check_attach; the reserved stream is returned as .st for tests that need it."""
+    sess, st, denied = b.check_attach(uid, bridge, key, path, protocols)
+    attach.st = st
+    return sess, denied
+
+
+def live(b, closer):
+    """Turn the stream slot the last attach() reserved into a live stream (what Server._attach does:
+    bind the closer after the upstream connect, then activate)."""
+    st = attach.st
+    st.bind(closer)
+    assert b.activate_stream(st)
+    return st
 
 
 def started(b, alive, uid=ME, bridge=BR1):
@@ -115,14 +142,14 @@ class Policy(unittest.TestCase):
         self.assertTrue(r["ok"]); key = r["key"]
         self.assertGreaterEqual(len(key), 43)                       # 32 random bytes, urlsafe
         self.assertEqual(r["ttl"], 600)
-        sess, denied = b.check_attach(ME, BR1, key, "/api/websockets", "selkies")
+        sess, denied = attach(b, ME, BR1, key, "/api/websockets", "selkies")
         self.assertIsNone(denied); self.assertEqual(sess.uid, ME)
         clock.t += 300                                              # half the TTL: the page renews
         r2 = b.renew(ME, BR1, key)
         self.assertTrue(r2["ok"]); self.assertNotEqual(r2["key"], key)
-        _, d = b.check_attach(ME, BR1, key, "/api/websockets", "")   # the OLD key is revoked
+        _, d = attach(b, ME, BR1, key, "/api/websockets", "")   # the OLD key is revoked
         self.assertEqual(d, B.DENIED)
-        _, d = b.check_attach(ME, BR1, r2["key"], "/api/websockets?socket_worker=false", "")
+        _, d = attach(b, ME, BR1, r2["key"], "/api/websockets?socket_worker=false", "")
         self.assertIsNone(d)
 
     def test_only_hmacs_are_stored(self):
@@ -143,17 +170,17 @@ class Policy(unittest.TestCase):
         alive.update({BR2, BR3})
         key = b.issue(ME, BR1, h)["key"]
         cases = {
-            "wrong key": lambda: b.check_attach(ME, BR1, "A" * 43, "/api/websockets", "")[1],
-            "empty key": lambda: b.check_attach(ME, BR1, "", "/api/websockets", "")[1],
-            "non-string key": lambda: b.check_attach(ME, BR1, 12345, "/api/websockets", "")[1],
-            "second login same user": lambda: b.check_attach(ME, BR2, key, "/api/websockets", "")[1],
-            "other user same bridge": lambda: b.check_attach(OTHER, BR1, key, "/api/websockets", "")[1],
-            "other user stolen key": lambda: b.check_attach(OTHER, BR3, key, "/api/websockets", "")[1],
-            "bridge pid recycled": lambda: b.check_attach(ME, (BR1[0], "999"), key, "/api/websockets", "")[1],
-            "bad path": lambda: b.check_attach(ME, BR1, key, "/api/other", "")[1],
-            "path newline": lambda: b.check_attach(ME, BR1, key, "/api/websockets\n", "")[1],
-            "path injection": lambda: b.check_attach(ME, BR1, key, "/api/websockets?a=b HTTP/1.1\r\nX: y", "")[1],
-            "protocols injection": lambda: b.check_attach(ME, BR1, key, "/api/websockets", "a\r\nX-Evil: 1")[1],
+            "wrong key": lambda: attach(b, ME, BR1, "A" * 43, "/api/websockets", "")[1],
+            "empty key": lambda: attach(b, ME, BR1, "", "/api/websockets", "")[1],
+            "non-string key": lambda: attach(b, ME, BR1, 12345, "/api/websockets", "")[1],
+            "second login same user": lambda: attach(b, ME, BR2, key, "/api/websockets", "")[1],
+            "other user same bridge": lambda: attach(b, OTHER, BR1, key, "/api/websockets", "")[1],
+            "other user stolen key": lambda: attach(b, OTHER, BR3, key, "/api/websockets", "")[1],
+            "bridge pid recycled": lambda: attach(b, ME, (BR1[0], "999"), key, "/api/websockets", "")[1],
+            "bad path": lambda: attach(b, ME, BR1, key, "/api/other", "")[1],
+            "path newline": lambda: attach(b, ME, BR1, key, "/api/websockets\n", "")[1],
+            "path injection": lambda: attach(b, ME, BR1, key, "/api/websockets?a=b HTTP/1.1\r\nX: y", "")[1],
+            "protocols injection": lambda: attach(b, ME, BR1, key, "/api/websockets", "a\r\nX-Evil: 1")[1],
             "issue other user's handle": lambda: b.issue(OTHER, BR3, h),
             "issue unknown handle": lambda: b.issue(ME, BR1, "nope"),
             "issue non-string handle": lambda: b.issue(ME, BR1, None),
@@ -166,7 +193,7 @@ class Policy(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(f(), {"ok": False, "error": "denied"})
         clock.t += 601                                               # expiry
-        self.assertEqual(b.check_attach(ME, BR1, key, "/api/websockets", "")[1], B.DENIED)
+        self.assertEqual(attach(b, ME, BR1, key, "/api/websockets", "")[1], B.DENIED)
         self.assertEqual(b.renew(ME, BR1, key), B.DENIED)
         fresh = b.issue(ME, BR1, h)                                  # a fresh key from the handle still works
         self.assertTrue(fresh["ok"])
@@ -176,9 +203,8 @@ class Policy(unittest.TestCase):
         h = started(b, alive)
         key = b.issue(ME, BR1, h)["key"]
         closed = []
-        sess, _ = b.check_attach(ME, BR1, key, "/api/websockets", "")
-        st = B.Stream(ME, sess.gen, BR1, lambda: closed.append(1))
-        b.add_stream(st)
+        sess, _ = attach(b, ME, BR1, key, "/api/websockets", "")
+        st = live(b, lambda: closed.append(1))
         clock.t += 3600                                              # the key is long expired ...
         b.sweep()
         self.assertEqual(closed, [])                                 # ... the live stream is untouched
@@ -189,16 +215,16 @@ class Policy(unittest.TestCase):
         h = started(b, alive)
         key = b.issue(ME, BR1, h)["key"]
         for _ in range(3):
-            self.assertEqual(b.check_attach(ME, BR1, "A" * 43, "/api/websockets", "")[1], B.DENIED)
+            self.assertEqual(attach(b, ME, BR1, "A" * 43, "/api/websockets", "")[1], B.DENIED)
         # locked: even the REAL key is refused, and with the same word
-        self.assertEqual(b.check_attach(ME, BR1, key, "/api/websockets", "")[1], B.DENIED)
+        self.assertEqual(attach(b, ME, BR1, key, "/api/websockets", "")[1], B.DENIED)
         self.assertEqual(b.issue(ME, BR1, h), B.DENIED)
         # another uid is unaffected
-        self.assertEqual(b.check_attach(OTHER, BR3, "A" * 43, "/api/websockets", "")[1], B.DENIED)
+        self.assertEqual(attach(b, OTHER, BR3, "A" * 43, "/api/websockets", "")[1], B.DENIED)
         self.assertFalse(b._locked(OTHER))
         self.assertTrue(any("event=lockout uid=%d" % ME in l for l in lines))
         clock.t += 31
-        self.assertIsNone(b.check_attach(ME, BR1, key, "/api/websockets", "")[1])
+        self.assertIsNone(attach(b, ME, BR1, key, "/api/websockets", "")[1])
 
     def test_failures_age_out_of_the_window(self):
         b, _, clock, _, alive = make(fail_max=3, fail_window=60.0, lockout=30.0)
@@ -215,31 +241,30 @@ class Policy(unittest.TestCase):
         h = started(b, alive)
         key = b.issue(ME, BR1, h)["key"]
         for _ in range(2):
-            sess, d = b.check_attach(ME, BR1, key, "/api/websockets", "")
-            self.assertIsNone(d)
-            b.add_stream(B.Stream(ME, sess.gen, BR1, lambda: None))
-        self.assertEqual(b.check_attach(ME, BR1, key, "/api/websockets", "")[1], B.DENIED)
+            sess, d = attach(b, ME, BR1, key, "/api/websockets", "")
+            self.assertIsNone(d)                                     # each success RESERVES a slot
+        self.assertEqual(attach(b, ME, BR1, key, "/api/websockets", "")[1], B.DENIED)
 
     def test_stop_revokes_keys_handles_and_drops_streams(self):
         b, sysd, _, _, alive = make()
         h = started(b, alive)
         key = b.issue(ME, BR1, h)["key"]
-        sess, _ = b.check_attach(ME, BR1, key, "/api/websockets", "")
+        sess, _ = attach(b, ME, BR1, key, "/api/websockets", "")
         closed = []
-        b.add_stream(B.Stream(ME, sess.gen, BR1, lambda: closed.append(1)))
+        live(b, lambda: closed.append(1))
         self.assertEqual(b.stop(ME, session=h), {"ok": True})
         self.assertEqual(closed, [1]); self.assertEqual(sysd.stopped, [ME])
         self.assertEqual((b.keys, b.handles, b.sessions), ({}, {}, {}))
         self.assertEqual(b.issue(ME, BR1, h), B.DENIED)
-        self.assertEqual(b.check_attach(ME, BR1, key, "/api/websockets", "")[1], B.DENIED)
+        self.assertEqual(attach(b, ME, BR1, key, "/api/websockets", "")[1], B.DENIED)
 
     def test_unit_gone_revokes_everything(self):
         b, sysd, _, lines, alive = make()
         h = started(b, alive)
         key = b.issue(ME, BR1, h)["key"]
-        sess, _ = b.check_attach(ME, BR1, key, "/api/websockets", "")
+        sess, _ = attach(b, ME, BR1, key, "/api/websockets", "")
         closed = []
-        b.add_stream(B.Stream(ME, sess.gen, BR1, lambda: closed.append(1)))
+        live(b, lambda: closed.append(1))
         sysd.active[ME] = False                                      # the unit died
         b.sweep()
         self.assertEqual(closed, [1]); self.assertEqual((b.keys, b.handles, b.sessions), ({}, {}, {}))
@@ -259,24 +284,24 @@ class Policy(unittest.TestCase):
         alive.add(BR2)
         k1 = b.issue(ME, BR1, h)["key"]
         k2 = b.issue(ME, BR2, h)["key"]
-        sess, _ = b.check_attach(ME, BR1, k1, "/api/websockets", "")
+        sess, _ = attach(b, ME, BR1, k1, "/api/websockets", "")
         c1, c2 = [], []
-        b.add_stream(B.Stream(ME, sess.gen, BR1, lambda: c1.append(1)))
-        b.add_stream(B.Stream(ME, sess.gen, BR2, lambda: c2.append(1)))
+        live(b, lambda: c1.append(1))
+        attach(b, ME, BR2, k2, "/api/websockets", "")
+        live(b, lambda: c2.append(1))
         alive.discard(BR1)                                           # the first cockpit login ended
         b.sweep()
         self.assertEqual((c1, c2), ([1], []))
-        self.assertEqual(b.check_attach(ME, BR1, k1, "/api/websockets", "")[1], B.DENIED)
-        self.assertIsNone(b.check_attach(ME, BR2, k2, "/api/websockets", "")[1])
+        self.assertEqual(attach(b, ME, BR1, k1, "/api/websockets", "")[1], B.DENIED)
+        self.assertIsNone(attach(b, ME, BR2, k2, "/api/websockets", "")[1])
         self.assertIn(sess.gen, b.sessions)                          # the desktop itself keeps running
 
     def test_idle_session_is_reaped_but_busy_one_is_not(self):
         b, sysd, clock, _, alive = make(idle_ttl=900.0)
         h = started(b, alive)
         key = b.issue(ME, BR1, h)["key"]
-        sess, _ = b.check_attach(ME, BR1, key, "/api/websockets", "")
-        st = B.Stream(ME, sess.gen, BR1, lambda: None)
-        b.add_stream(st)
+        sess, _ = attach(b, ME, BR1, key, "/api/websockets", "")
+        st = live(b, lambda: None)
         clock.t += 5000; b.sweep()
         self.assertIn(sess.gen, b.sessions)                          # a stream is attached: not idle
         b.stream_ended(st)
@@ -317,11 +342,11 @@ class NoSecretsInLogs(unittest.TestCase):
             hdl = started(b, alive)
             key = b.issue(ME, BR1, hdl)["key"]
             key2 = b.renew(ME, BR1, key)["key"]
-            b.check_attach(ME, BR1, key, "/api/websockets", "")        # denied (revoked)
-            sess, _ = b.check_attach(ME, BR1, key2, "/api/websockets", "x")
+            attach(b, ME, BR1, key, "/api/websockets", "")        # denied (revoked)
             b.issue(ME, BR1, "wrong-handle-value")
-            b.check_attach(OTHER, BR3, key2, "/api/websockets", "")
-            b.add_stream(B.Stream(ME, sess.gen, BR1, lambda: None))
+            attach(b, OTHER, BR3, key2, "/api/websockets", "")
+            sess, _ = attach(b, ME, BR1, key2, "/api/websockets", "x")
+            live(b, lambda: None)
             b.stop(ME, session=hdl)
             logs = "\n".join(lines) + stream.getvalue()
             self.assertGreater(len(lines), 5)
@@ -467,7 +492,7 @@ class Transport(unittest.TestCase):
             self.assertEqual(json.loads(fr[1]), {"ok": False, "error": "denied"}, raw)
             s.close()
         s = self.conn()                                              # an oversize length is dropped, not allocated
-        s.sendall(struct.pack(">IB", B.MAX_FRAME + 10, 0))
+        s.sendall(struct.pack(">IB", B.MAX_DATA_FRAME + 10, 0))
         try:
             self.assertIsNone(B.read_frame(s))
         except ConnectionResetError:
@@ -534,6 +559,366 @@ class Misc(unittest.TestCase):
         u = open(os.path.join(here, "..", "systemd", "edy-rdp-selkies@.service.in")).read()
         for need in ("UMask=0077", "User=%i", "CPUQuota=", "MemoryMax=", "RuntimeDirectoryMode=0700"):
             self.assertIn(need, u)
+
+
+# ------------------------------------------------------------------ review round: new rules
+
+def wsf(op, payload=b"", fin=True, masked=False, rsv=0):
+    """A server-side WebSocket frame (unmasked unless told otherwise)."""
+    b0 = (0x80 if fin else 0) | rsv | op
+    n = len(payload)
+    hdr = bytes([b0, (0x80 if masked else 0) | n]) if n < 126 else bytes([b0, (0x80 if masked else 0) | 126]) + struct.pack(">H", n)
+    return hdr + (b"\0\0\0\0" if masked else b"") + payload
+
+
+def reader_for(*frames):
+    a, b = socket.socketpair()
+    for f in frames:
+        a.sendall(f)
+    a.close()
+    return B.WsReader(b)
+
+
+class UidPolicy(unittest.TestCase):
+    def table(self):
+        shells = {1000: "/bin/bash", 1001: "/usr/sbin/nologin", 1002: "/bin/false", 1003: "/sbin/nologin",
+                  1004: "", 999: "/bin/bash", 0: "/bin/bash", 994: "/bin/bash", 60001: "/bin/bash", 1500: "/bin/sh"}
+
+        def getpwuid(uid):
+            if uid not in shells:
+                raise KeyError(uid)
+            return _Pw(shells[uid])
+        return getpwuid
+
+    def test_matrix(self):
+        gp = self.table()
+        ok = lambda uid: B.uid_ok(uid, 1000, 60000, 1500, gp)           # 1500 is "the relay account" here
+        expect = {0: False, 999: False, 994: False, 60001: False, 1500: False, 4242: False,   # root, system, system, > UID_MAX, relay, unknown
+                  1001: False, 1002: False, 1003: False,                                         # nologin / false shells
+                  1000: True, 1004: True}                                                        # real login; empty shell = /bin/sh
+        for uid, want in expect.items():
+            with self.subTest(uid=uid):
+                self.assertEqual(ok(uid), want)
+        self.assertFalse(B.uid_ok("1000", 1000, 60000, None, gp))        # not an int
+
+    def test_broker_refuses_every_bad_uid_with_the_uniform_denied(self):
+        b, sysd, _, lines, alive = make(uid_min=1000, uid_max=60000, relay_uid=1500, getpwuid=self.table())
+        for uid in (0, 999, 60001, 1500, 1001, 1002, 4242):
+            with self.subTest(uid=uid):
+                self.assertEqual(b.start(uid), B.DENIED)
+                self.assertEqual(b.probe(uid), B.DENIED)
+                b._locked_until.clear()
+        self.assertEqual(sysd.n, 0)                                      # no unit was ever started
+        self.assertTrue(b.start(1000)["ok"])
+
+    def test_login_defs_parser(self):
+        d = tempfile.mkdtemp(); p = os.path.join(d, "login.defs")
+        open(p, "w").write("# c\nUID_MIN\t\t 500\nUID_MAX 40000\nSYS_UID_MAX 499\n")
+        self.assertEqual(B.login_defs_range(p), (500, 40000))
+        self.assertEqual(B.login_defs_range(os.path.join(d, "nope")), (1000, 60000))
+
+    def test_start_script_prepare_refuses_root_system_nologin_uids(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "edy-rdp-selkies-start.sh")
+        d = tempfile.mkdtemp()
+        for uid in ("0", "1", "65534"):                                  # root, daemon (system), nobody (> UID_MAX, nologin)
+            with self.subTest(uid=uid):
+                env = dict(os.environ, EDY_RDP_SELKIES_SECRET_DIR=d)
+                r = subprocess.run(["bash", script, "prepare", uid], capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(os.listdir(d), [])                      # nothing was written
+                self.assertIn("denied", r.stderr)
+
+
+class WsFragments(unittest.TestCase):
+    def test_ping_between_fragments_does_not_drop_the_message(self):
+        r = reader_for(wsf(1, b"hel", fin=False), wsf(9, b"p"), wsf(0, b"lo", fin=True))
+        self.assertEqual(r.read(), (9, b"p"))                            # the control frame is delivered ...
+        self.assertEqual(r.read(), (1, b"hello"))                        # ... and the fragments survived it
+
+    def test_many_interleaved_controls(self):
+        r = reader_for(wsf(2, b"\x01", fin=False), wsf(9, b"a"), wsf(10, b"b"), wsf(0, b"\x02", fin=False),
+                       wsf(9, b"c"), wsf(0, b"\x03", fin=True))
+        got = [r.read() for _ in range(4)]
+        self.assertEqual(got, [(9, b"a"), (10, b"b"), (9, b"c"), (2, b"\x01\x02\x03")])
+
+    def test_protocol_violations_raise_instead_of_corrupting(self):
+        for name, frames in {
+            "masked server frame": [wsf(1, b"x", masked=True)],
+            "reserved bits": [wsf(1, b"x", rsv=0x40)],
+            "continuation with nothing to continue": [wsf(0, b"x")],
+            "new data frame inside a fragmented message": [wsf(1, b"a", fin=False), wsf(1, b"b")],
+            "fragmented control frame": [wsf(9, b"x", fin=False)],
+            "oversize control frame": [wsf(9, b"x" * 126)],
+            "unknown opcode": [wsf(3, b"x")],
+        }.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    reader_for(*frames).read()
+
+    def test_message_size_cap(self):
+        a, b = socket.socketpair()
+        r = B.WsReader(b, limit=100)
+        a.sendall(wsf(1, b"x" * 60, fin=False) + wsf(0, b"y" * 60))
+        with self.assertRaises(ValueError):
+            r.read()
+
+    def test_eof_returns_none(self):
+        self.assertIsNone(reader_for().read())
+
+
+class Races(unittest.TestCase):
+    def test_session_ending_between_reserve_and_activate_is_refused(self):
+        b, _, _, _, alive = make()
+        h = started(b, alive)
+        key = b.issue(ME, BR1, h)["key"]
+        sess, _ = attach(b, ME, BR1, key, "/api/websockets", "")
+        st = attach.st
+        fired = []
+        b.stop(ME, session=h)                                            # the session ends while the upstream is connecting
+        self.assertTrue(st.closed)                                       # the reservation was closed WITH the session
+        st.bind(lambda: fired.append(1))                                 # binding afterwards fires the closer at once
+        self.assertEqual(fired, [1])
+        self.assertFalse(b.activate_stream(st))
+        self.assertEqual(b.streams, [])
+
+    def test_a_restarted_session_cannot_adopt_an_old_reservation(self):
+        b, sysd, _, _, alive = make()
+        h = started(b, alive)
+        key = b.issue(ME, BR1, h)["key"]
+        attach(b, ME, BR1, key, "/api/websockets", "")
+        st = attach.st
+        sysd.inv[ME] = "new-invocation"
+        b.start(ME)                                                      # restarts the session record: the old gen is gone
+        self.assertFalse(b.activate_stream(st))
+
+    def test_the_stream_cap_holds_under_concurrency(self):
+        b, _, _, _, alive = make(max_streams_per_uid=3)
+        h = started(b, alive)
+        key = b.issue(ME, BR1, h)["key"]
+        results = []
+        def go():
+            s, st, d = b.check_attach(ME, BR1, key, "/api/websockets", "")
+            results.append(d is None)
+        ts = [threading.Thread(target=go) for _ in range(40)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        self.assertEqual(sum(results), 3)
+
+    def test_sweep_does_not_stop_a_unit_a_concurrent_start_just_handed_out(self):
+        b, sysd, clock, _, alive = make(idle_ttl=900.0)
+        h = started(b, alive)
+        sess = list(b.sessions.values())[0]
+        clock.t += 5000                                                  # idle by the clock
+        gate, release = threading.Event(), threading.Event()
+        def a_start_in_progress():
+            with b._start_locks[ME]:                                     # what start() holds while it works
+                gate.set(); release.wait(5)
+                with b._lock:
+                    sess.last_active = clock.t                           # ... and what it does when it mints a handle
+        ta = threading.Thread(target=a_start_in_progress); ta.start(); gate.wait(5)
+        tb = threading.Thread(target=b.sweep); tb.start()
+        time.sleep(0.2)
+        self.assertTrue(tb.is_alive())                                   # the sweep is WAITING for the uid's start lock
+        release.set(); ta.join(); tb.join(5)
+        self.assertEqual(sysd.stopped, [])
+        self.assertIn(sess.gen, b.sessions)
+
+
+class Small(unittest.TestCase):
+    def test_stop_with_non_string_session_is_denied_not_a_typeerror(self):
+        b, _, _, _, alive = make()
+        started(b, alive)
+        for bad in (None, 5, ["x"], {"a": 1}, b"bytes"):
+            with self.subTest(bad=bad):
+                self.assertEqual(b.stop(ME, session=bad), B.DENIED)
+                self.assertEqual(b.stop(ME, public=bad), B.DENIED)
+
+    def test_failed_stops_never_lock_the_caller_out_of_issue(self):
+        b, _, _, _, alive = make(fail_max=3)
+        h = started(b, alive)
+        for _ in range(20):
+            self.assertEqual(b.stop(ME, session="wrong"), B.DENIED)
+        self.assertFalse(b._locked(ME))
+        self.assertTrue(b.issue(ME, BR1, h)["ok"])
+
+    def test_stop_honours_an_existing_lockout(self):
+        b, _, _, _, alive = make(fail_max=2, lockout=30.0)
+        h = started(b, alive)
+        b.issue(ME, BR1, "bad"); b.issue(ME, BR1, "bad")                 # locked out
+        self.assertEqual(b.stop(ME, session=h), B.DENIED)                # even with the right handle
+        self.assertIn(list(b.sessions)[0], b.sessions)
+
+    def test_revoke_drops_only_that_key(self):
+        b, _, _, _, alive = make()
+        h = started(b, alive)
+        k1 = b.issue(ME, BR1, h)["key"]; k2 = b.issue(ME, BR1, h)["key"]
+        self.assertEqual(b.revoke(ME, BR1, k1), {"ok": True})
+        self.assertEqual(b.revoke(ME, BR1, k1), B.DENIED)                # already gone
+        self.assertEqual(b.revoke(OTHER, BR3, k2), B.DENIED)             # not yours
+        self.assertEqual(b.revoke(ME, BR2, k2), B.DENIED)                # not this bridge
+        self.assertEqual(attach(b, ME, BR1, k1, "/api/websockets", "")[1], B.DENIED)
+        self.assertIsNone(attach(b, ME, BR1, k2, "/api/websockets", "")[1])
+
+    def test_successful_issue_and_renew_are_rate_limited_too(self):
+        b, _, clock, _, alive = make(issue_max=5, issue_window=60.0)
+        h = started(b, alive)
+        key = b.issue(ME, BR1, h)["key"]
+        for _ in range(4):
+            key = b.renew(ME, BR1, key)["key"]                           # 5 successes so far
+        self.assertEqual(b.issue(ME, BR1, h), B.DENIED)
+        self.assertEqual(b.renew(ME, BR1, key), B.DENIED)
+        self.assertFalse(b._locked(ME))                                  # throttled, not locked out
+        clock.t += 61
+        self.assertTrue(b.renew(ME, BR1, key)["ok"])
+
+    def test_start_is_throttled_per_uid(self):
+        b, _, clock, _, alive = make(start_interval=2.0)
+        alive.add(BR1)
+        self.assertTrue(b.start(ME)["ok"])
+        r = b.start(ME)
+        self.assertEqual((r["error"], r["reason"]), ("unavailable", "throttled"))
+        clock.t += 2.1
+        self.assertTrue(b.start(ME)["ok"])
+
+    def test_probe_is_cached(self):
+        b, sysd, clock, _, _ = make(probe_cache=5.0)
+        calls = []
+        orig = sysd.installed_version
+        sysd.installed_version = lambda: (calls.append(1), orig())[1]
+        for _ in range(50):
+            b.probe(ME)
+        self.assertEqual(len(calls), 1)
+        clock.t += 6; b.probe(ME)
+        self.assertEqual(len(calls), 2)
+
+    def test_pagehide_revoke_and_the_other_ops_are_dispatched(self):
+        b, *_ = make()
+        srv = B.Server(b, socket.socket(socket.AF_UNIX))
+        self.assertEqual(srv._dispatch("revoke", ME, BR1, {"key": "nope"}), B.DENIED)
+        self.assertEqual(srv._dispatch("unknown", ME, BR1, {}), B.DENIED)
+
+
+class Resources(unittest.TestCase):
+    def serve(self, **cfg):
+        tmp = tempfile.mkdtemp()
+        opts = dict(uid_min=1, uid_max=2 ** 31, relay_uid=None, getpwuid=fake_pw, probe_cache=0.0)
+        opts.update(cfg)
+        c = B.Config(**opts)
+        b = B.Broker(c, sysd=FakeSysd(), alive=lambda br: True, audit_fn=lambda l: None)
+        path = os.path.join(tmp, "b.sock")
+        lsn = socket.socket(socket.AF_UNIX); lsn.bind(path); lsn.listen(64)
+        srv = B.Server(b, lsn)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lsn.close)
+        return srv, path
+
+    def connect(self, path):
+        s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(path); self.addCleanup(s.close); return s
+
+    def closed_by_peer(self, s, within=3.0):
+        s.settimeout(within)
+        try:
+            return s.recv(1) == b""
+        except (ConnectionResetError, BrokenPipeError):
+            return True
+        except socket.timeout:
+            return False
+
+    def test_per_uid_connection_cap(self):
+        srv, path = self.serve(max_conns_per_uid=3, first_byte_timeout=30.0)
+        held = [self.connect(path) for _ in range(3)]
+        time.sleep(0.3)
+        over = self.connect(path)
+        self.assertTrue(self.closed_by_peer(over))                       # the 4th is refused at once
+        self.assertFalse(self.closed_by_peer(held[0], within=0.3))       # the first three are untouched
+        held[0].close(); time.sleep(0.3)                                 # freeing one admits another
+        again = self.connect(path)
+        B.ctrl(again, {"op": "nope"})
+        self.assertEqual(json.loads(B.read_frame(again)[1]), B.DENIED)
+
+    def test_global_connection_cap(self):
+        srv, path = self.serve(max_conns_total=2, max_conns_per_uid=50)
+        a, b2 = self.connect(path), self.connect(path)
+        time.sleep(0.3)
+        self.assertTrue(self.closed_by_peer(self.connect(path)))
+
+    def test_slowloris_header_dribble_is_cut_off(self):
+        srv, path = self.serve(first_byte_timeout=30.0, frame_deadline=0.6)
+        s = self.connect(path)
+        s.sendall(b"\x00\x00")                                           # two header bytes, then silence
+        t0 = time.monotonic()
+        self.assertTrue(self.closed_by_peer(s, within=4.0))
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+    def test_slowloris_body_dribble_is_cut_off(self):
+        srv, path = self.serve(first_byte_timeout=30.0, frame_deadline=0.8)
+        s = self.connect(path)
+        s.sendall(struct.pack(">IB", 100, 0) + b"{")                     # promises 99 bytes, sends 1 ... then 1 per 0.3 s
+        for _ in range(6):
+            time.sleep(0.3)
+            try:
+                s.sendall(b" ")
+            except OSError:
+                break
+        self.assertTrue(self.closed_by_peer(s, within=3.0))              # the ABSOLUTE deadline beats a steady dribble
+
+    def test_idle_connection_is_dropped_after_the_first_byte_timeout(self):
+        srv, path = self.serve(first_byte_timeout=0.6)
+        self.assertTrue(self.closed_by_peer(self.connect(path), within=4.0))
+
+    def test_declared_size_is_capped_before_allocation(self):
+        a, b = socket.socketpair()
+        a.sendall(struct.pack(">IB", 0xFFFFFFF0, 2))                     # 4 GiB claimed
+        self.assertIsNone(B.read_frame(b))
+        a2, b2 = socket.socketpair()
+        a2.sendall(struct.pack(">IB", B.MAX_CTRL_FRAME + 2, 0))          # a control frame over 64 KiB
+        self.assertIsNone(B.read_frame(b2))
+        a3, b3 = socket.socketpair()
+        a3.sendall(struct.pack(">IB", 6, 2) + b"12345")                  # a small data frame is fine
+        self.assertEqual(B.read_frame(b3), (2, b"12345"))
+
+    def test_one_connection_serves_a_bounded_number_of_requests(self):
+        srv, path = self.serve(max_requests_per_conn=3)
+        s = self.connect(path)
+        for _ in range(3):
+            B.ctrl(s, {"op": "nope"}); B.read_frame(s)
+        try:
+            B.ctrl(s, {"op": "nope"})                                    # the 4th request: the server has already hung up
+        except OSError:
+            pass
+        self.assertTrue(self.closed_by_peer(s))
+
+
+class SwappedUpstream(unittest.TestCase):
+    def test_upstream_whose_listener_is_another_uid_never_receives_the_password(self):
+        tmp = tempfile.mkdtemp()
+        sockdir, secdir = os.path.join(tmp, "run"), os.path.join(tmp, "sec")
+        os.makedirs(os.path.join(sockdir, str(OTHER)), mode=0o700); os.makedirs(secdir)
+        pwf = os.path.join(secdir, "%d.pw" % OTHER)
+        open(pwf, "w").write("SECRET-UPSTREAM-PW"); os.chmod(pwf, 0o440)
+        fake = FakeSelkies(os.path.join(sockdir, str(OTHER), "selkies.sock"), B.BASIC_USER, "SECRET-UPSTREAM-PW")
+        fake.start()                                                     # a listener owned by ME, not by OTHER
+        c = B.Config(sock_dir=sockdir, secret_dir=secdir, secret_uid=ME)
+        srv = B.Server(B.Broker(c, sysd=FakeSysd()), socket.socket(socket.AF_UNIX))
+        sess = B.Session(OTHER, "g", "i", 0, "p")
+        with self.assertRaises(ValueError) as cm:
+            srv._upstream(sess, "/api/websockets", "")
+        self.assertIn("uid mismatch", str(cm.exception))
+        time.sleep(0.2)
+        self.assertIsNone(fake.request)                                  # not one byte was sent to it
+        fake.srv.close()
+
+    def test_wait_ready_applies_the_same_rule(self):
+        tmp = tempfile.mkdtemp()
+        os.makedirs(os.path.join(tmp, str(OTHER)), mode=0o700)
+        fake = FakeSelkies(os.path.join(tmp, str(OTHER), "selkies.sock"), "u", "p"); fake.start()
+        c = B.Config(sock_dir=tmp, start_timeout=1.0)
+        b = B.Broker(c, sysd=FakeSysd())
+        self.assertFalse(b._wait_ready(OTHER))
+        os.makedirs(os.path.join(tmp, str(ME)), mode=0o700)
+        fake2 = FakeSelkies(os.path.join(tmp, str(ME), "selkies.sock"), "u", "p"); fake2.start()
+        self.assertTrue(b._wait_ready(ME))
+        fake.srv.close(); fake2.srv.close()
 
 
 if __name__ == "__main__":

@@ -10,30 +10,40 @@
 # here, by a process that knows WHO is asking: SO_PEERCRED gives the uid and pid of the
 # connecting cockpit-bridge, the kernel guarantees both.
 #
-# What it enforces (docs/SELKIES.md has the longer version):
+# What the key binding protects against, and what it does not (docs/SELKIES.md): it keeps
+# OTHER UIDS and callers that are not this user's Cockpit bridge out of a session. It does
+# NOT separate code running as the SAME uid: any process of that user (and any script in the
+# same Cockpit page) can ask for its own session, because it IS that user's own desktop.
+#
+# What it enforces:
+#   * start   -- only a real login uid (see uid_ok): not root, not a system uid, not the
+#                relay account, not a nologin/false shell. Same uniform `denied`.
 #   * issue   -- authenticated by SO_PEERCRED uid against the session table. The key is
 #                secrets.token_urlsafe(32); ONLY HMAC-SHA256(secret, key) is stored,
 #                bound to uid + HMAC(session handle) + bridge (pid, starttime) + exp.
-#   * renew   -- the old key plus the same bridge; the old key is revoked.
+#   * renew   -- the old key plus the same bridge; the old key is revoked. issue and renew
+#                are rate limited even when they succeed.
 #   * attach  -- the key is checked HERE and only here (an expired key never drops a
 #                live stream). Comparisons are constant time. EVERY failure answers the
 #                one uniform {"ok": false, "error": "denied"}; failures are rate limited
-#                per uid, and the lockout answers the same word.
+#                per uid, and the lockout answers the same word. The stream slot is
+#                reserved under the lock before the upstream connect and re-validated after.
 #   * session handles are returned once and stored only as HMAC(secret, handle); the
 #     admin surface (list/stop) speaks PUBLIC handles, never the secret one.
 #   * the upstream Selkies basic-auth password is read from a root-owned file written at
 #     each unit start; it is injected into the upstream handshake and never reaches the
-#     browser. The HMAC secret is random and in memory: a restart invalidates every key
-#     and drops every stream.
-#   * keys and streams are revoked when the session ends (unit stopped / idle reaped /
-#     explicit stop) or when the bridge pid that owns them exits.
-#   * audit log lines never contain a key, a handle or a password.
+#     browser. The upstream socket's SO_PEERCRED uid must be the session uid (a user cannot
+#     swap a socket of another uid into their runtime directory and receive the password).
+#   * resources are bounded: per-uid and global connection caps, an absolute deadline for
+#     every frame, a size cap per frame, a probe cache and a start throttle.
+#   * the HMAC secret is random and in memory: a restart invalidates every key and drops
+#     every stream. Audit lines never contain a key, a handle or a password.
 #
-# Wire format (the plugin shim speaks it over a Cockpit `stream` channel to this unix
+# Wire format (the plugin page speaks it over a Cockpit `stream` channel to this unix
 # socket): frames of  uint32 BE length(type+payload) | uint8 type | payload.
 #   type 0 = JSON control message, 1 = WebSocket text message, 2 = WebSocket binary.
-# One short connection per issue/renew/start/stop/probe/list call; one long connection
-# per attach (after {"ok": true} the connection carries the WebSocket messages).
+# One short connection per issue/renew/start/stop/probe/revoke/list call; one long
+# connection per attach (after {"ok": true} the connection carries the WebSocket messages).
 
 import base64
 import collections
@@ -42,9 +52,9 @@ import hmac
 import json
 import logging
 import os
+import pwd
 import re
 import secrets
-import select
 import socket
 import stat
 import struct
@@ -57,14 +67,55 @@ log = logging.getLogger("edy-rdp-selkies-broker")
 
 DENIED = {"ok": False, "error": "denied"}
 PINNED_VERSION = "2.3.0"            # the Selkies release deploy.sh --with-selkies installs
-MAX_FRAME = 16 * 1024 * 1024
+MAX_CTRL_FRAME = 64 * 1024          # a JSON request is tiny
+MAX_DATA_FRAME = 8 * 1024 * 1024    # clipboard text is the biggest legitimate message
 SOCK_DIR = "/run/edy-rdp-selkies"          # <uid>/selkies.sock lives here (user-owned 0700)
 SECRET_DIR = "/run/edy-rdp-selkies-secret"  # <uid>.pw lives here (root-owned dir)
 UNIT_FMT = "edy-rdp-selkies@%d.service"
 BASIC_USER = "edy"
+RELAY_USER = "edy-relay"
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
 _PROTO_RE = re.compile(r"^[A-Za-z0-9_.=+/, -]{0,512}\Z")      # no CR, LF or other control bytes
 _VER_RE = re.compile(r"^selkies (\d+\.\d+\.\d+)")
+_BAD_SHELLS = ("nologin", "false")
+
+
+def login_defs_range(path="/etc/login.defs"):
+    """(UID_MIN, UID_MAX) of this host's ordinary users; the shadow-utils defaults when absent."""
+    lo, hi = 1000, 60000
+    try:
+        with open(path) as fh:
+            for line in fh:
+                p = line.split()
+                if len(p) >= 2 and p[0] == "UID_MIN" and p[1].isdigit():
+                    lo = int(p[1])
+                elif len(p) >= 2 and p[0] == "UID_MAX" and p[1].isdigit():
+                    hi = int(p[1])
+    except OSError:
+        pass
+    return lo, hi
+
+
+def relay_uid(name=RELAY_USER):
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
+
+
+def uid_ok(uid, uid_min, uid_max, relay=None, getpwuid=pwd.getpwuid):
+    """The uid policy: a real login account only. Not root, not below UID_MIN or above UID_MAX,
+    not the relay account (its primary group is the socket group), no nologin/false shell."""
+    if not isinstance(uid, int) or uid == 0 or uid < uid_min or uid > uid_max:
+        return False
+    if relay is not None and uid == relay:
+        return False
+    try:
+        shell = getpwuid(uid).pw_shell or ""
+    except KeyError:
+        return False
+    base = shell.rsplit("/", 1)[-1]
+    return base not in _BAD_SHELLS
 
 
 class Config:
@@ -75,9 +126,18 @@ class Config:
         self.fail_max = 8               # denied attempts per uid ...
         self.fail_window = 60.0         # ... in this window ...
         self.lockout = 60.0             # ... lock the uid out for this long
+        self.issue_max = 30             # SUCCESSFUL issue+renew per uid ...
+        self.issue_window = 60.0        # ... in this window
+        self.start_interval = 2.0       # minimum seconds between start requests of one uid
+        self.probe_cache = 5.0          # seconds installed_version() is cached
         self.max_streams_per_uid = 4
         self.max_handles_per_uid = 16
         self.max_keys_per_handle = 4
+        self.max_conns_per_uid = 16     # open connections (short requests + streams) per uid
+        self.max_conns_total = 128
+        self.first_byte_timeout = 30.0  # idle wait for the next request on a short connection
+        self.frame_deadline = 15.0      # absolute time to receive ONE frame once its first byte arrived
+        self.max_requests_per_conn = 8
         self.selkies_bin = "/opt/selkies/bin/selkies"
         self.web_dir = None             # the shipped client; its VERSION must match the server
         self.cpu_quota = "150%"
@@ -86,7 +146,13 @@ class Config:
         self.sock_dir = SOCK_DIR
         self.secret_dir = SECRET_DIR
         self.secret_uid = 0             # the password file must be owned by this uid (root); tests override
+        self.uid_min, self.uid_max = login_defs_range()
+        self.relay_uid = relay_uid()
+        self.getpwuid = pwd.getpwuid
         self.__dict__.update(kw)
+
+    def uid_ok(self, uid):
+        return uid_ok(uid, self.uid_min, self.uid_max, self.relay_uid, self.getpwuid)
 
     @classmethod
     def from_env(cls, env=os.environ):
@@ -117,10 +183,30 @@ def bridge_identity(pid):
         return (pid, None)
 
 
-def peer_of(conn):
-    pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+def peercred(sock):
+    """(pid, uid) of the process at the OTHER end of a connected AF_UNIX socket."""
+    pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
                                                           struct.calcsize("3i")))
+    return pid, uid
+
+
+def peer_of(conn):
+    pid, uid = peercred(conn)
     return uid, bridge_identity(pid)
+
+
+def verify_upstream_peer(sock, uid):
+    """The socket we just connected to must be served by `uid` (SO_PEERCRED of the listener) and
+    its pid must belong to that uid. Otherwise a user could swap in a socket owned by someone
+    else (or by root) inside their own runtime directory and be handed the upstream password."""
+    pid, puid = peercred(sock)
+    if puid != uid:
+        raise ValueError("upstream peer uid mismatch")
+    try:
+        if os.stat("/proc/%d" % pid).st_uid != uid:
+            raise ValueError("upstream peer pid not owned by the session uid")
+    except OSError:
+        raise ValueError("upstream peer pid gone")
 
 
 def _ct_eq(a, b):
@@ -130,7 +216,6 @@ def _ct_eq(a, b):
 
 def in_group(uid, group):
     import grp
-    import pwd
     try:
         pw = pwd.getpwuid(uid)
         g = grp.getgrnam(group)
@@ -196,18 +281,39 @@ class Session:
 
 
 class Stream:
-    """A live attach. close() must be safe to call from any thread, repeatedly."""
-    def __init__(self, uid, gen, bridge, closer):
-        self.uid, self.gen, self.bridge, self._closer = uid, gen, bridge, closer
+    """A stream slot: reserved by check_attach, bound to its closer once the upstream is connected,
+    activated after re-validation. close() is safe from any thread, repeatedly; a close that happens
+    BEFORE bind() fires the closer as soon as it is bound."""
+
+    def __init__(self, uid, gen, bridge, closer=None):
+        self.uid, self.gen, self.bridge = uid, gen, bridge
+        self._closer = closer
         self.closed = False
+        self.active = closer is not None
+        self._lock = threading.Lock()
+
+    def bind(self, closer):
+        with self._lock:
+            self._closer = closer
+            fire = self.closed
+        if fire:
+            self._fire(closer)
 
     def close(self):
-        if not self.closed:
+        with self._lock:
+            if self.closed:
+                return
             self.closed = True
-            try:
-                self._closer()
-            except Exception:           # noqa: BLE001 -- teardown must never raise
-                pass
+            closer = self._closer
+        if closer is not None:
+            self._fire(closer)
+
+    @staticmethod
+    def _fire(closer):
+        try:
+            closer()
+        except Exception:               # noqa: BLE001 -- teardown must never raise
+            pass
 
 
 # --------------------------------------------------------------------------- the core
@@ -229,9 +335,12 @@ class Broker:
         self.by_uid = {}        # uid -> gen
         self.handles = {}       # HMAC(handle) -> {"uid", "gen"}
         self.keys = {}          # HMAC(key)    -> {"uid", "hsh", "gen", "bridge", "exp"}
-        self.streams = []       # live Stream objects
+        self.streams = []       # reserved + live Stream objects
         self._fails = collections.defaultdict(collections.deque)
         self._locked_until = {}
+        self._issues = collections.defaultdict(collections.deque)
+        self._last_start = {}
+        self._probe_cache = None
 
     # -- primitives ----------------------------------------------------------
     def H(self, value):
@@ -256,19 +365,33 @@ class Broker:
         self._locked_until.pop(uid, None)
         return False
 
-    def _fail(self, uid, event, **kw):
-        with self._lock:
-            now = self.now()
-            dq = self._fails[uid]
-            dq.append(now)
-            while dq and dq[0] < now - self.cfg.fail_window:
-                dq.popleft()
-            if len(dq) >= self.cfg.fail_max:
-                self._locked_until[uid] = now + self.cfg.lockout
-                dq.clear()
-                self.audit("lockout", uid, "locked", seconds=int(self.cfg.lockout))
+    def _fail(self, uid, event, count=True, **kw):
+        """One denial. count=False audits it without feeding the lockout (a failed stop must not
+        lock the user out of issue/attach)."""
+        if count:
+            with self._lock:
+                now = self.now()
+                dq = self._fails[uid]
+                dq.append(now)
+                while dq and dq[0] < now - self.cfg.fail_window:
+                    dq.popleft()
+                if len(dq) >= self.cfg.fail_max:
+                    self._locked_until[uid] = now + self.cfg.lockout
+                    dq.clear()
+                    self.audit("lockout", uid, "locked", seconds=int(self.cfg.lockout))
         self.audit(event, uid, "denied", **kw)
         return dict(DENIED)
+
+    def _issue_rate_ok(self, uid):
+        """Sliding window over SUCCESSFUL issue/renew. Caller holds self._lock."""
+        now = self.now()
+        dq = self._issues[uid]
+        while dq and dq[0] < now - self.cfg.issue_window:
+            dq.popleft()
+        if len(dq) >= self.cfg.issue_max:
+            return False
+        dq.append(now)
+        return True
 
     # -- probe ---------------------------------------------------------------
     def client_version(self):
@@ -280,9 +403,22 @@ class Broker:
         except OSError:
             return None
 
+    def _versions(self):
+        """(installed, client), cached for cfg.probe_cache seconds: probe is the one request any
+        group member can make for free, and it forks `selkies --version`."""
+        now = self.now()
+        c = self._probe_cache
+        if c and now - c[0] < self.cfg.probe_cache:
+            return c[1], c[2]
+        ver, cver = self.sysd.installed_version(), self.client_version()
+        self._probe_cache = (now, ver, cver)
+        return ver, cver
+
     def probe(self, uid):
-        ver = self.sysd.installed_version()
-        cver = self.client_version()
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "probe", count=False)
+        with self._lock:
+            ver, cver = self._versions()
         reason = None
         if ver is None:
             reason = "not-installed"
@@ -300,10 +436,20 @@ class Broker:
     # -- session lifecycle ---------------------------------------------------
     def start(self, uid):
         """Start (idempotently) the caller's own Selkies unit and mint a session handle."""
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "start", why="uid-policy")
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+            last = self._last_start.get(uid)
+            if last is not None and self.now() - last < self.cfg.start_interval:
+                self.audit("start", uid, "unavailable", reason="throttled")
+                return {"ok": False, "error": "unavailable", "reason": "throttled"}
+            self._last_start[uid] = self.now()
         pr = self.probe(uid)
-        if not pr["usable"]:
-            self.audit("start", uid, "unavailable", reason=pr["reason"])
-            return {"ok": False, "error": "unavailable", "reason": pr["reason"]}
+        if not pr.get("usable"):
+            self.audit("start", uid, "unavailable", reason=pr.get("reason"))
+            return {"ok": False, "error": "unavailable", "reason": pr.get("reason")}
         with self._start_locks[uid]:
             active, inv = self.sysd.state(uid)
             if not active:
@@ -345,32 +491,51 @@ class Broker:
                     s.settimeout(2)
                     try:
                         s.connect(path)
+                        verify_upstream_peer(s, uid)    # same rule as attach: the listener must be the user's
                         return True
                     finally:
                         s.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
             time.sleep(0.4)
         return False
 
     def stop(self, uid, session=None, public=None, admin=False):
-        """End a session: by the secret handle (its owner) or by public handle (owner or admin)."""
+        """End a session: by the secret handle (its owner) or by public handle (owner or admin).
+        A failed stop is audited but does not count toward the lockout."""
         with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
             sess = None
-            if session is not None:
+            if isinstance(session, str):
                 rec = self.handles.get(self.H(session))
                 if rec and rec["uid"] == uid:
                     sess = self.sessions.get(rec["gen"])
-            elif public is not None:
+            elif session is None and isinstance(public, str):
                 for s in self.sessions.values():
                     if _ct_eq(s.public, public) and (admin or s.uid == uid):
                         sess = s
             if sess is None:
-                return self._fail(uid, "stop")
+                return self._fail(uid, "stop", count=False)
             who = sess.uid
-            self._end_locked(sess, "stopped")
-        self.sysd.stop(who)
+        with self._start_locks[who]:
+            with self._lock:
+                if self.sessions.get(sess.gen) is sess:
+                    self._end_locked(sess, "stopped")
+            self.sysd.stop(who)
         self.audit("stop", uid, "ok", pub=sess.public)
+        return {"ok": True}
+
+    def revoke(self, uid, bridge, key):
+        """Best-effort pagehide: drop one key (and nothing else). Same bindings as renew."""
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+            rec, sess = self._lookup_locked(key, uid, bridge, check_exp=False)
+            if rec is None:
+                return self._fail(uid, "revoke", count=False)
+            self.keys.pop(self.H(key), None)
+        self.audit("revoke", uid, "ok", pub=sess.public, bridge=bridge[0])
         return {"ok": True}
 
     def list(self, uid, admin):
@@ -380,7 +545,7 @@ class Broker:
             for s in self.sessions.values():
                 if admin or s.uid == uid:
                     rows.append({"public": s.public, "uid": s.uid, "since": int(s.started),
-                                 "streams": sum(1 for x in self.streams if x.gen == s.gen and not x.closed),
+                                 "streams": sum(1 for x in self.streams if x.gen == s.gen and x.active and not x.closed),
                                  "idle": int(now - s.last_active)})
         return {"ok": True, "sessions": rows}
 
@@ -390,7 +555,7 @@ class Broker:
             self.keys.pop(kh, None)
 
     def _end_locked(self, sess, why):
-        """Revoke every handle, key and stream of one session."""
+        """Revoke every handle, key and stream (reserved or live) of one session."""
         self.sessions.pop(sess.gen, None)
         if self.by_uid.get(sess.uid) == sess.gen:
             self.by_uid.pop(sess.uid, None)
@@ -423,6 +588,8 @@ class Broker:
             ok = bool(rec and sess) and _ct_eq(rec["uid"], uid) and _ct_eq(sess.uid, uid)
             if not ok:
                 return self._fail(uid, "issue")
+            if not self._issue_rate_ok(uid):
+                return self._fail(uid, "issue", count=False, why="rate-limited")
             key, exp = self._mint_locked(uid, hh, sess.gen, bridge)
             sess.last_active = self.now()
         self.audit("issue", uid, "ok", pub=sess.public, bridge=bridge[0])
@@ -448,6 +615,8 @@ class Broker:
             rec, sess = self._lookup_locked(key, uid, bridge)
             if rec is None:
                 return self._fail(uid, "renew")
+            if not self._issue_rate_ok(uid):
+                return self._fail(uid, "renew", count=False, why="rate-limited")
             self.keys.pop(self.H(key), None)                    # the old key is revoked
             nkey, exp = self._mint_locked(uid, rec["hsh"], rec["gen"], bridge)
             sess.last_active = self.now()
@@ -455,24 +624,41 @@ class Broker:
         return {"ok": True, "key": nkey, "exp": exp, "ttl": int(self.cfg.key_ttl)}
 
     def check_attach(self, uid, bridge, key, path, protocols):
-        """The ONLY place a key's expiry is checked. Returns (session, None) or (None, denied)."""
+        """The ONLY place a key's expiry is checked. On success the stream slot is RESERVED here,
+        under the same lock: returns (session, stream, None); else (None, None, denied)."""
         with self._lock:
             if self._locked(uid):
-                return None, dict(DENIED)
+                return None, None, dict(DENIED)
             rec, sess = self._lookup_locked(key, uid, bridge)
             if rec is None or not isinstance(path, str) or not _PATH_RE.match(path) \
                or not isinstance(protocols or "", str) or not _PROTO_RE.match(protocols or ""):
-                return None, self._fail(uid, "attach")
+                return None, None, self._fail(uid, "attach")
             if sum(1 for s in self.streams if s.uid == uid and not s.closed) >= self.cfg.max_streams_per_uid:
-                return None, self._fail(uid, "attach", why="stream-limit")
+                return None, None, self._fail(uid, "attach", why="stream-limit")
+            st = Stream(uid, sess.gen, tuple(bridge))
+            self.streams.append(st)                             # reserved: counts against the cap, closed with the session
             sess.last_active = self.now()
-            return sess, None
+            return sess, st, None
 
-    def add_stream(self, st):
+    def activate_stream(self, st):
+        """After the upstream is connected: re-validate that the session this slot was reserved for is
+        still the live one. False means the caller must tear the upstream down."""
         with self._lock:
-            self.streams.append(st)
-        sess = self.sessions.get(st.gen)
-        self.audit("attach", st.uid, "ok", pub=sess.public if sess else "-", bridge=st.bridge[0])
+            sess = self.sessions.get(st.gen)
+            if st.closed or sess is None or sess.uid != st.uid or st not in self.streams:
+                self._release_locked(st)
+                return False
+            st.active = True
+        self.audit("attach", st.uid, "ok", pub=sess.public, bridge=st.bridge[0])
+        return True
+
+    def _release_locked(self, st):
+        st.close()
+        self.streams = [s for s in self.streams if s is not st and not s.closed]
+
+    def release_stream(self, st):
+        with self._lock:
+            self._release_locked(st)
 
     def stream_ended(self, st):
         st.close()
@@ -481,7 +667,8 @@ class Broker:
             sess = self.sessions.get(st.gen)
             if sess:
                 sess.last_active = self.now()
-        self.audit("detach", st.uid, "ok", bridge=st.bridge[0])
+        if st.active:
+            self.audit("detach", st.uid, "ok", bridge=st.bridge[0])
 
     # -- background upkeep ---------------------------------------------------
     def sweep(self):
@@ -506,37 +693,83 @@ class Broker:
                 if not active or inv != s.invocation:
                     self._end_locked(s, "unit-gone")
                     continue
-                busy = any(x.gen == s.gen and not x.closed for x in self.streams)
-                if busy:
-                    s.last_active = now
+                if any(x.gen == s.gen and not x.closed for x in self.streams):
+                    s.last_active = self.now()
                     continue
-                if now - s.last_active < self.cfg.idle_ttl:
+                if self.now() - s.last_active < self.cfg.idle_ttl:
                     continue
-                self._end_locked(s, "idle")
-            self.sysd.stop(s.uid)
+            # idle: stop it UNDER the uid's start lock and re-check, so a start() that mints a new handle
+            # between the check above and the stop below cannot have its unit killed from under it
+            with self._start_locks[s.uid]:
+                with self._lock:
+                    cur = self.sessions.get(s.gen)
+                    if cur is not s or any(x.gen == s.gen and not x.closed for x in self.streams) \
+                       or self.now() - s.last_active < self.cfg.idle_ttl:
+                        continue
+                    self._end_locked(s, "idle")
+                self.sysd.stop(s.uid)
 
 
 # --------------------------------------------------------------------------- transport
 
-def read_frame(sock):
-    hdr = _recvn(sock, 4)
-    if hdr is None:
-        return None
-    n, = struct.unpack(">I", hdr)
-    if n < 1 or n > MAX_FRAME:
-        return None
-    body = _recvn(sock, n)
-    return None if body is None else (body[0], body[1:])
+class FrameTimeout(Exception):
+    pass
+
+
+def _recv_exact(sock, n, deadline=None, first_timeout=None):
+    """Exactly n bytes into ONE preallocated buffer. `first_timeout` applies to the first byte only
+    (idle wait); once a byte has arrived, everything must complete before `deadline` (monotonic).
+    Returns bytes, or None on EOF."""
+    if n == 0:
+        return b""
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        if got == 0 and first_timeout is not None:
+            sock.settimeout(first_timeout)
+        elif deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise FrameTimeout()
+            sock.settimeout(left)
+        else:
+            sock.settimeout(None)
+        try:
+            k = sock.recv_into(view[got:], n - got)
+        except socket.timeout:
+            raise FrameTimeout()
+        if k == 0:
+            return None
+        got += k
+    return bytes(buf)
 
 
 def _recvn(sock, n):
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            return None
-        buf += chunk
-    return buf
+    return _recv_exact(sock, n)
+
+
+def read_frame(sock, idle=None, frame_deadline=None, ctrl_only=False):
+    """One frame: (type, payload) or None on EOF. The 4-byte header is read with the idle timeout
+    for its first byte and the frame deadline for the rest; the declared length is capped (64 KiB
+    for control frames, 8 MiB for data) BEFORE any buffer is allocated."""
+    first = _recv_exact(sock, 1, first_timeout=idle) if idle is not None else _recv_exact(sock, 1)
+    if first is None:
+        return None
+    dl = (time.monotonic() + frame_deadline) if frame_deadline else None
+    rest = _recv_exact(sock, 3, deadline=dl)
+    if rest is None:
+        return None
+    n, = struct.unpack(">I", first + rest)
+    if n < 1 or n > MAX_DATA_FRAME + 1:
+        return None
+    t = _recv_exact(sock, 1, deadline=dl)
+    if t is None:
+        return None
+    if (t[0] == 0 or ctrl_only) and n - 1 > MAX_CTRL_FRAME:
+        return None
+    body = _recv_exact(sock, n - 1, deadline=dl)
+    return None if body is None else (t[0], body)
 
 
 def write_frame(sock, typ, payload):
@@ -562,39 +795,71 @@ def ws_frame(op, payload):
     return head + mask + payload
 
 
+class WsReader:
+    """Reads WebSocket messages from a SERVER. Fragment state survives interleaved control frames
+    (RFC 6455 5.4: a ping may arrive in the middle of a fragmented message). A protocol violation
+    raises ValueError so the caller closes the stream cleanly: masked server frames, reserved
+    bits, oversize or fragmented control frames, a continuation with nothing to continue, a new
+    data frame in the middle of a message."""
+
+    def __init__(self, sock, limit=MAX_DATA_FRAME):
+        self.sock, self.limit = sock, limit
+        self.first = None
+        self.msg = bytearray()
+
+    def read(self):
+        """(opcode, payload): a complete data message (1/2) or a control frame (8/9/10); None on EOF."""
+        while True:
+            h = _recv_exact(self.sock, 2)
+            if h is None:
+                return None
+            fin, rsv, op, masked, n = h[0] & 0x80, h[0] & 0x70, h[0] & 0x0F, h[1] & 0x80, h[1] & 0x7F
+            if rsv or masked:
+                raise ValueError("protocol error: reserved bits or masked server frame")
+            if n == 126:
+                ext = _recv_exact(self.sock, 2)
+                n, = struct.unpack(">H", ext) if ext else (0,)
+            elif n == 127:
+                ext = _recv_exact(self.sock, 8)
+                n, = struct.unpack(">Q", ext) if ext else (0,)
+            if op >= 8:
+                if not fin or n > 125:
+                    raise ValueError("protocol error: bad control frame")
+            elif n + len(self.msg) > self.limit:
+                raise ValueError("message too large")
+            p = _recv_exact(self.sock, n) if n else b""
+            if p is None:
+                return None
+            if op >= 8:
+                return op, p                                    # does NOT touch the fragment state
+            if op in (1, 2):
+                if self.first is not None:
+                    raise ValueError("protocol error: data frame inside a fragmented message")
+                self.first, self.msg = op, bytearray(p)
+            elif op == 0:
+                if self.first is None:
+                    raise ValueError("protocol error: continuation without a message")
+                self.msg += p
+            else:
+                raise ValueError("protocol error: unknown opcode")
+            if fin:
+                out, first = bytes(self.msg), self.first
+                self.first, self.msg = None, bytearray()
+                return first, out
+
+
 def ws_read(sock):
-    """One complete WebSocket message from the server: (opcode, payload); None on EOF."""
-    msg, first = b"", None
-    while True:
-        h = _recvn(sock, 2)
-        if h is None:
-            return None
-        fin, op, n = h[0] & 0x80, h[0] & 15, h[1] & 0x7F
-        if n == 126:
-            n, = struct.unpack(">H", _recvn(sock, 2) or b"\0\0")
-        elif n == 127:
-            n, = struct.unpack(">Q", _recvn(sock, 8) or b"\0" * 8)
-        if n > MAX_FRAME:
-            return None
-        p = _recvn(sock, n) if n else b""
-        if p is None:
-            return None
-        if op in (1, 2):
-            first, msg = op, p
-        elif op == 0:
-            msg += p
-        else:
-            return op, p
-        if len(msg) > MAX_FRAME:
-            return None
-        if fin:
-            return first, msg
+    """One message from a server (kept for tests/simple callers)."""
+    return WsReader(sock).read()
 
 
 class Server:
     def __init__(self, broker, listener):
         self.b = broker
         self.listener = listener
+        self._conn_lock = threading.Lock()
+        self._conns = collections.Counter()
+        self._total = 0
 
     def serve_forever(self):
         threading.Thread(target=self._sweeper, daemon=True).start()
@@ -603,6 +868,8 @@ class Server:
                 conn, _ = self.listener.accept()
             except InterruptedError:
                 continue
+            except OSError:
+                return
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def _sweeper(self):
@@ -613,12 +880,33 @@ class Server:
             except Exception:                                   # noqa: BLE001
                 log.exception("sweep failed")
 
+    def _admit(self, uid):
+        cfg = self.b.cfg
+        with self._conn_lock:
+            if self._total >= cfg.max_conns_total or self._conns[uid] >= cfg.max_conns_per_uid:
+                return False
+            self._conns[uid] += 1
+            self._total += 1
+            return True
+
+    def _leave(self, uid):
+        with self._conn_lock:
+            self._conns[uid] -= 1
+            if self._conns[uid] <= 0:
+                del self._conns[uid]
+            self._total -= 1
+
     def _handle(self, conn):
+        admitted = None
         try:
             uid, bridge = peer_of(conn)
-            conn.settimeout(120)
-            while True:
-                fr = read_frame(conn)
+            if not self._admit(uid):
+                self.b.audit("connect", uid, "denied", why="connection-cap")
+                return
+            admitted = uid
+            cfg = self.b.cfg
+            for _ in range(cfg.max_requests_per_conn):
+                fr = read_frame(conn, idle=cfg.first_byte_timeout, frame_deadline=cfg.frame_deadline)
                 if fr is None or fr[0] != 0:
                     return
                 try:
@@ -633,11 +921,13 @@ class Server:
                     self._attach(conn, uid, bridge, req)
                     return
                 ctrl(conn, self._dispatch(op, uid, bridge, req))
-        except (OSError, struct.error):
+        except (OSError, struct.error, FrameTimeout):
             pass
         except Exception:                                       # noqa: BLE001
             log.exception("request failed")
         finally:
+            if admitted is not None:
+                self._leave(admitted)
             try:
                 conn.close()
             except OSError:
@@ -653,6 +943,8 @@ class Server:
             return b.issue(uid, bridge, req.get("session"))
         if op == "renew":
             return b.renew(uid, bridge, req.get("key"))
+        if op == "revoke":
+            return b.revoke(uid, bridge, req.get("key"))
         if op == "stop":
             return b.stop(uid, session=req.get("session")) if "session" in req \
                 else b.stop(uid, public=req.get("public"), admin=in_group(uid, b.cfg.admin_group) or uid == 0)
@@ -662,39 +954,43 @@ class Server:
 
     def _attach(self, conn, uid, bridge, req):
         b = self.b
-        sess, denied = b.check_attach(uid, bridge, req.get("key"), req.get("path"), req.get("protocols"))
+        sess, st, denied = b.check_attach(uid, bridge, req.get("key"), req.get("path"), req.get("protocols"))
         if denied:
             ctrl(conn, denied)
             return
+        up = None
         try:
-            up = self._upstream(sess, req["path"], req.get("protocols") or "")
-        except (OSError, ValueError) as exc:
-            b.audit("attach", uid, "upstream-failed", why=type(exc).__name__)
-            ctrl(conn, {"ok": False, "error": "unavailable", "reason": "upstream"})
-            return
-        stop_evt = threading.Event()
+            try:
+                up = self._upstream(sess, req["path"], req.get("protocols") or "")
+            except (OSError, ValueError) as exc:
+                b.audit("attach", uid, "upstream-failed", why=type(exc).__name__)
+                ctrl(conn, {"ok": False, "error": "unavailable", "reason": "upstream"})
+                return
+            conn_ref, up_ref = conn, up
 
-        def closer():
-            stop_evt.set()
-            for s in (up, conn):
-                try:
-                    s.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-        st = Stream(uid, sess.gen, bridge, closer)
-        b.add_stream(st)
-        try:
-            conn.settimeout(None)
+            def closer():
+                for s in (up_ref, conn_ref):
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            st.bind(closer)
+            if not b.activate_stream(st):                       # the session ended while we were connecting
+                ctrl(conn, dict(DENIED))
+                return
             ctrl(conn, {"ok": True})
             t = threading.Thread(target=self._down, args=(up, conn, st), daemon=True)
             t.start()
             self._up(conn, up, st)
             t.join(timeout=2)
+        except (OSError, FrameTimeout):
+            pass
         finally:
+            b.release_stream(st)
             b.stream_ended(st)
-            for s in (up,):
+            if up is not None:
                 try:
-                    s.close()
+                    up.close()
                 except OSError:
                     pass
 
@@ -705,40 +1001,52 @@ class Server:
         if os.path.islink(sock_path) or not stat.S_ISSOCK(os.lstat(sock_path).st_mode):
             raise ValueError("not a socket")
         up = socket.socket(socket.AF_UNIX)
-        up.settimeout(15)
-        up.connect(sock_path)
-        key = base64.b64encode(os.urandom(16)).decode()
-        auth = base64.b64encode((BASIC_USER + ":" + pw).encode()).decode()
-        req = ("GET %s HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-               "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Basic %s\r\n"
-               % (path, key, auth))
-        if protocols:
-            req += "Sec-WebSocket-Protocol: %s\r\n" % protocols
-        up.sendall((req + "\r\n").encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            c = up.recv(1)
-            if not c or len(head) > 8192:
-                raise ValueError("bad upstream handshake")
-            head += c
-        if b" 101 " not in head.split(b"\r\n", 1)[0]:
-            raise ValueError("upstream refused")
-        up.settimeout(None)
-        return up
+        try:
+            up.settimeout(15)
+            up.connect(sock_path)
+            verify_upstream_peer(up, sess.uid)                  # BEFORE a single byte (the password) is sent
+            key = base64.b64encode(os.urandom(16)).decode()
+            auth = base64.b64encode((BASIC_USER + ":" + pw).encode()).decode()
+            req = ("GET %s HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Basic %s\r\n"
+                   % (path, key, auth))
+            if protocols:
+                req += "Sec-WebSocket-Protocol: %s\r\n" % protocols
+            up.sendall((req + "\r\n").encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                c = up.recv(1)
+                if not c or len(head) > 8192:
+                    raise ValueError("bad upstream handshake")
+                head += c
+            if b" 101 " not in head.split(b"\r\n", 1)[0]:
+                raise ValueError("upstream refused")
+            up.settimeout(None)
+            return up
+        except BaseException:
+            up.close()
+            raise
 
     def _up(self, conn, up, st):                                # browser -> selkies
-        while not st.closed:
-            fr = read_frame(conn)
-            if fr is None:
-                return
-            typ, p = fr
-            if typ in (1, 2):
-                up.sendall(ws_frame(typ, p))
-
-    def _down(self, up, conn, st):                              # selkies -> browser
+        cfg = self.b.cfg
         try:
             while not st.closed:
-                m = ws_read(up)
+                fr = read_frame(conn, idle=None, frame_deadline=cfg.frame_deadline)
+                if fr is None:
+                    return
+                typ, p = fr
+                if typ in (1, 2):
+                    up.sendall(ws_frame(typ, p))
+        except Exception:                                       # noqa: BLE001 -- a bad frame closes the stream, nothing more
+            return
+        finally:
+            st.close()
+
+    def _down(self, up, conn, st):                              # selkies -> browser
+        rd = WsReader(up)
+        try:
+            while not st.closed:
+                m = rd.read()
                 if m is None:
                     break
                 op, p = m
@@ -748,15 +1056,15 @@ class Server:
                     up.sendall(ws_frame(10, p))
                 elif op == 8:
                     break
-        except OSError:
+        except Exception:                                       # noqa: BLE001 -- protocol error / reset: close cleanly
             pass
         finally:
             st.close()
 
 
 def _read_secret(path, owner_uid):
-    """The upstream password: a root-owned-directory file, never a symlink, not group/other
-    writable. Read at attach so a restarted unit's new password is always the one used."""
+    """The upstream password: a root-owned file in a root-owned directory, never a symlink, not
+    group/other writable. Read at attach so a restarted unit's new password is always the one used."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         st = os.fstat(fd)
@@ -782,7 +1090,7 @@ def _listener(path):
 
 def main(argv=None):
     import argparse
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[1] if __doc__ else "")
+    ap = argparse.ArgumentParser(description="edy-rdp Selkies broker")
     ap.add_argument("--socket", default="/run/edy-rdp/selkies.sock")
     ap.add_argument("--log-level", default=os.environ.get("EDY_RDP_LOG_LEVEL", "INFO"))
     a = ap.parse_args(argv)
@@ -790,7 +1098,8 @@ def main(argv=None):
                         format="%(levelname)s %(name)s %(message)s", stream=sys.stderr)
     cfg = Config.from_env()
     broker = Broker(cfg)
-    log.info("selkies broker up: key ttl %ds, idle ttl %ds, selkies %s", cfg.key_ttl, cfg.idle_ttl,
+    log.info("selkies broker up: key ttl %ds, idle ttl %ds, uid range %d-%d, relay uid %s, selkies %s",
+             cfg.key_ttl, cfg.idle_ttl, cfg.uid_min, cfg.uid_max, cfg.relay_uid,
              broker.sysd.installed_version() or "not installed")
     Server(broker, _listener(a.socket)).serve_forever()
 

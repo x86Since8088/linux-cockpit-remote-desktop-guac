@@ -20,22 +20,43 @@ umask 077
 phase="${1:?usage: edy-rdp-selkies-start prepare|run|cleanup <uid>}"
 uid="${2:?uid}"
 [[ "$uid" =~ ^[0-9]+$ ]] || { echo "bad uid" >&2; exit 2; }
-SECRET_DIR=/run/edy-rdp-selkies-secret
+SECRET_DIR="${EDY_RDP_SELKIES_SECRET_DIR:-/run/edy-rdp-selkies-secret}"   # the override exists for the unit tests
 pwfile="$SECRET_DIR/$uid.pw"
+RELAY_USER=edy-relay
+
+# uid_policy UID - exit 2 with "denied" unless UID is a real login account.
+uid_policy() {
+    local u=$1 lo hi shell relay_uid
+    lo="$(awk '$1=="UID_MIN"{print $2}' /etc/login.defs 2>/dev/null | tail -n1)"; lo="${lo:-1000}"
+    hi="$(awk '$1=="UID_MAX"{print $2}' /etc/login.defs 2>/dev/null | tail -n1)"; hi="${hi:-60000}"
+    [[ "$lo" =~ ^[0-9]+$ && "$hi" =~ ^[0-9]+$ ]] || { lo=1000; hi=60000; }
+    if (( u == 0 || u < lo || u > hi )); then echo "denied: uid $u is outside the login range" >&2; return 2; fi
+    relay_uid="$(id -u -- "$RELAY_USER" 2>/dev/null || true)"
+    if [[ -n "$relay_uid" && "$u" == "$relay_uid" ]]; then echo "denied: uid $u is the relay account" >&2; return 2; fi
+    shell="$(getent passwd -- "$u" | cut -d: -f7)" || shell=""
+    getent passwd -- "$u" >/dev/null || { echo "denied: no such uid" >&2; return 2; }
+    case "${shell##*/}" in nologin|false) echo "denied: uid $u has no login shell" >&2; return 2 ;; esac
+    return 0
+}
 
 case "$phase" in
   prepare)
-    gid="$(id -g -- "$uid")" || { echo "no such uid $uid" >&2; exit 2; }
+    uid_policy "$uid" || exit 2
+    command -v setfacl >/dev/null 2>&1 || { echo "setfacl (package acl) is required" >&2; exit 3; }
     install -d -m 0755 -o root -g root -- "$SECRET_DIR"
     tmp="$(mktemp -p "$SECRET_DIR" ".pw.XXXXXX")"
     head -c 36 /dev/urandom | base64 | tr -d '/+=\n' > "$tmp"
-    chown "root:$gid" -- "$tmp"; chmod 0440 -- "$tmp"
+    chown root:root -- "$tmp"; chmod 0600 -- "$tmp"
+    if ! setfacl -m "u:$uid:r--" -- "$tmp" || ! getfacl -cpn -- "$tmp" | grep -qx "user:$uid:r--"; then
+        rm -f -- "$tmp"; echo "could not set the per-uid ACL on the password file" >&2; exit 3
+    fi
     mv -f -- "$tmp" "$pwfile"
     ;;
   cleanup)
     rm -f -- "$pwfile"
     ;;
   run)
+    uid_policy "$uid" || exit 2
     BIN="${EDY_RDP_SELKIES_BIN:-/opt/selkies/bin/selkies}"
     SESSION="${EDY_RDP_SELKIES_SESSION:-desktop}"
     [[ "$SESSION" =~ ^[A-Za-z0-9_./\ -]+$ ]] || { echo "bad EDY_RDP_SELKIES_SESSION" >&2; exit 2; }

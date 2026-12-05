@@ -468,6 +468,19 @@ selkies_verify() {
     ok "SHA-256 verified: $name"
 }
 
+# The per-session password file is protected by a POSIX ACL for one uid (setfacl), not by a group.
+ensure_acl_tools() {
+    command -v setfacl >/dev/null 2>&1 && return 0
+    [[ -z "$D" ]] || { say staged "setfacl check skipped under DESTDIR"; return 0; }
+    say installing "the acl package (setfacl: per-uid ACL on the Selkies password file)"
+    if   command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y acl >/dev/null
+    elif command -v dnf     >/dev/null 2>&1; then dnf install -y acl >/dev/null
+    elif command -v zypper  >/dev/null 2>&1; then zypper -n install acl >/dev/null
+    elif command -v pacman  >/dev/null 2>&1; then pacman -S --noconfirm acl >/dev/null
+    fi
+    command -v setfacl >/dev/null 2>&1 || die "setfacl is required for --with-selkies (install the 'acl' package)"
+}
+
 install_selkies() {
     local have name tmp pkg
     have="$("$SELKIES_BIN" --version 2>/dev/null | sed -n 's/^selkies \([0-9][0-9.]*\).*/\1/p' | head -n1 || true)"
@@ -720,6 +733,7 @@ do_deploy() {
 
     if ((WITH_SELKIES)); then
         step "Selkies streaming (--with-selkies)"
+        ensure_acl_tools
         install_selkies
         enable_selkies
     fi
