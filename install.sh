@@ -35,11 +35,16 @@ set -Eeuo pipefail
 # there is no second list to disagree with this one.
 PROJECT=cockpit-guac-rdp
 PAGE_NAME=guac-rdp
-PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css)
+PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css selkies-client.js selkies-ui.js)
 # An asset directory linked WHOLE - the JC-6 escape hatch, and the only one.
 # It must contain servable assets and nothing else; the top level stays per-file
 # and the payload root is never linked.
 PAGE_DIRS=(guacamole-common-js)
+# A SECOND Cockpit package, linked as a real directory TREE (the Selkies web client has an assets/
+# subdirectory). "src-dir:cockpit-package-name". It is a separate package on purpose: the Selkies
+# client needs eval/blob in its Content-Security-Policy and Cockpit sets a CSP per package, so the
+# guac-rdp page itself keeps Cockpit's default CSP. Optional streaming engine; docs/SELKIES.md.
+PAGE_PKGS=(selkies-web:guac-rdp-selkies)
 HELPERS=()                       # nothing here is called from /usr/local/sbin
 # Internal executables and the modules they import. "src:installed-name" pairs.
 # /usr/libexec/<pkg> is where FHS puts programs a package runs but a user does
@@ -65,6 +70,8 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
          rotate/edy-rdp-rotate-rdplogin.sh:edy-rdp-rotate-rdplogin
          bootstrap/edy-rdp-bootstrap.sh:edy-rdp-bootstrap
          pulse/edy-rdp-pulse-bind.sh:edy-rdp-pulse-bind
+         selkies/edy_rdp_selkies_broker.py:edy_rdp_selkies_broker.py
+         selkies/edy-rdp-selkies-start.sh:edy-rdp-selkies-start
          depcheck/edy-rdp-depsnapshot.py:edy-rdp-depsnapshot
          selfupdate/edy-rdp-selfupdate-apply.py:edy-rdp-selfupdate-apply
          selfupdate/edy-rdp-selfupdate-rollback.py:edy-rdp-selfupdate-rollback)
@@ -98,7 +105,11 @@ UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        # Dependency-tracking rollback: untemplated for the same reason -- see
        # systemd/edy-rdp-depcheck-rollback.service.in, mirroring
        # edy-rdp-rotate-rdplogin.service elsewhere in this project.
-       edy-rdp-depcheck-rollback.service)
+       edy-rdp-depcheck-rollback.service
+       # Optional Selkies streaming (deploy.sh --with-selkies). Always PLACED (so the files are
+       # the same on every host and a later --with-selkies needs no re-install); only that flag
+       # enables the socket, and nothing here is enabled by --with-units.
+       edy-rdp-selkies@.service edy-rdp-selkies.socket edy-rdp-selkies-broker.service)
 # System files that are COPIED (rendered where they carry a placeholder), because
 # the software that reads them - systemd-tmpfiles, dbus, polkit, nft - does not
 # follow a symlink out of its own configuration directory in every distro's
@@ -178,6 +189,7 @@ fi
 
 D="${DESTDIR:-}"
 CPKGDIR="$D/usr/share/cockpit/$PAGE_NAME"
+CPKGROOT="$D/usr/share/cockpit"
 LIBEXECDIR_D="$D$LIBEXECDIR"
 ETCDIR="$D/etc/$PROJECT"
 INSTALL_CONF="$ETCDIR/install.conf"
@@ -286,6 +298,31 @@ link_dir() {
     done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0)
 }
 
+# A second package's TREE: real directories, per-file links (same rule as link_dir, recursively).
+pkg_src()  { printf '%s\n' "${1%%:*}"; }
+pkg_name() { printf '%s\n' "${1#*:}"; }
+link_tree() {
+    local src=$1 dir=$2 f rel stale
+    if [[ -L "$dir" ]]; then rm -f -- "$dir"; say unlinked "$dir (was a directory symlink)"; fi
+    install -d -m 0755 -- "$dir"
+    while IFS= read -r -d '' f; do
+        rel="${f#"$src"/}"
+        if [[ -d "$f" ]]; then install -d -m 0755 -- "$dir/$rel"; else link_one "$f" "$dir/$rel"; fi
+    done < <(find "$src" -mindepth 1 \( -type f -o -type d \) -print0 | sort -z)
+    # sweep links the payload no longer ships
+    while IFS= read -r -d '' stale; do
+        rel="${stale#"$dir"/}"
+        [[ -e "$src/$rel" ]] || { say sweeping "$rel (gone from $src)"; remove_link "$stale"; }
+    done < <(find "$dir" -mindepth 1 -type l -print0)
+}
+unlink_tree() {
+    local dir=$1 e
+    [[ -d "$dir" && ! -L "$dir" ]] || { remove_link "$dir"; return 0; }
+    while IFS= read -r -d '' e; do remove_link "$e"; done < <(find "$dir" -mindepth 1 -type l -print0)
+    while IFS= read -r -d '' e; do remove_dir_if_empty "$e"; done < <(find "$dir" -mindepth 1 -depth -type d -print0)
+    remove_dir_if_empty "$dir"
+}
+
 render_unit_to_stdout() {
     # Two statements, not one. `local n=$1 tpl="$SRC/systemd/$n.in"` expands
     # BOTH assignment words before either binds, so $n is still unset when tpl
@@ -375,6 +412,7 @@ preflight() {
 
     for f in "${PAGE[@]}";      do [[ -f "$SRC/$f" ]] || miss+=("$f"); done
     for f in "${PAGE_DIRS[@]}"; do [[ -d "$SRC/$f" ]] || miss+=("$f/"); done
+    for f in "${PAGE_PKGS[@]}"; do [[ -f "$SRC/$(pkg_src "$f")/manifest.json" ]] || miss+=("$(pkg_src "$f")/manifest.json"); done
     for f in "${LIBEXEC[@]}";   do [[ -f "$(libexec_src "$f")" ]] || miss+=("${f%%:*}"); done
     for f in "${LIBS[@]}";      do [[ -f "$(libexec_src "$f")" ]] || miss+=("${f%%:*}"); done
     for f in "${UNITS[@]}"; do
@@ -623,6 +661,13 @@ do_verify() {
         elif [[ ! -d "$CPKGDIR/$f" ]]; then fail "$CPKGDIR/$f is not a directory"
         else ok "$CPKGDIR/$f is a real directory of $(find "$CPKGDIR/$f" -mindepth 1 -maxdepth 1 | wc -l) link(s)"; fi
     done
+    for f in "${PAGE_PKGS[@]}"; do
+        n="$CPKGROOT/$(pkg_name "$f")"
+        if   [[ -L "$n" ]]; then fail "$n is a directory SYMLINK (cockpit will 404 through it)"
+        elif [[ ! -L "$n/manifest.json" ]]; then fail "$n/manifest.json is not a link into the payload"
+        elif [[ ! -e "$n/manifest.json" ]]; then fail "$n/manifest.json DANGLES"
+        else ok "$n is a real directory tree of $(find "$n" -type l | wc -l) link(s)"; fi
+    done
     for f in "${LIBEXEC[@]}" "${LIBS[@]}"; do
         n="$(libexec_name "$f")"
         [[ -L "$LIBEXECDIR_D/$n" ]] && ok "$LIBEXECDIR_D/$n -> $(readlink -f -- "$LIBEXECDIR_D/$n")" \
@@ -823,6 +868,7 @@ do_uninstall() {
         systemctl stop 'edy-rdp-headless@*' 2>/dev/null || true
         systemctl stop 'edy-rdp-pulse-seat@*' 2>/dev/null || true
         systemctl stop 'edy-rdp-pulse-rebind@*' 2>/dev/null || true
+        systemctl stop 'edy-rdp-selkies@*' 2>/dev/null || true
         for f in edy-rdp-relay.socket edy-rdp-control.socket "${UNITS[@]}"; do
             systemctl stop    "$f" 2>/dev/null || true
             systemctl disable "$f" 2>/dev/null || true
@@ -874,6 +920,7 @@ do_uninstall() {
         fi
     done
     remove_dir_if_empty "$CPKGDIR"
+    for f in "${PAGE_PKGS[@]}"; do unlink_tree "$CPKGROOT/$(pkg_name "$f")"; done
     remove_file "$INSTALL_CONF"
     remove_dir_if_empty "$ETCDIR"
     cat <<EOF
@@ -926,6 +973,7 @@ do_install() {
     local f n
     for f in "${PAGE[@]}";      do link_one "$SRC/$f" "$CPKGDIR/$f"; done
     for f in "${PAGE_DIRS[@]}"; do link_dir  "$SRC/$f" "$CPKGDIR/$f"; done
+    for f in "${PAGE_PKGS[@]}"; do link_tree "$SRC/$(pkg_src "$f")" "$CPKGROOT/$(pkg_name "$f")"; done
 
     local base keep stale
     while IFS= read -r -d '' stale; do
@@ -1017,7 +1065,18 @@ EOF
         done < <(find "$CPKGDIR/$f" -mindepth 1 -maxdepth 1 -print0)
         (( n_e > 0 )) || die "post-install: $CPKGDIR/$f is empty"
     done
-    ok "${#PAGE[@]} page links + ${#PAGE_DIRS[@]} asset dir(s) resolve inside $SRC"
+    for f in "${PAGE_PKGS[@]}"; do
+        n="$CPKGROOT/$(pkg_name "$f")"
+        [[ -L "$n" ]] && die "post-install: $n is a directory symlink"
+        local pe n_p=0
+        while IFS= read -r -d '' pe; do
+            t="$(readlink -f -- "$pe")"
+            [[ -e "$t" && "$t" == "$SRC"/* ]] || die "post-install: $pe -> $t"
+            n_p=$((n_p+1))
+        done < <(find "$n" -mindepth 1 -type l -print0)
+        (( n_p > 0 )) || die "post-install: $n holds no links"
+    done
+    ok "${#PAGE[@]} page links + ${#PAGE_DIRS[@]} asset dir(s) + ${#PAGE_PKGS[@]} extra package(s) resolve inside $SRC"
     for f in "${LIBEXEC[@]}"; do
         n="$(libexec_name "$f")"; t="$(readlink -f -- "$LIBEXECDIR_D/$n")"
         [[ -e "$t" ]] || die "post-install: $LIBEXECDIR_D/$n dangles"
