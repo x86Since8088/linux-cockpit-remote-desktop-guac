@@ -83,12 +83,13 @@ const decodeFrames = (frames) => frames.map((f) => {
     await A.page.waitForSelector("#selkies-frame", { timeout: 90000 });
     const frame = A.page.frameLocator("#selkies-frame");
     await A.page.waitForFunction(() => (window.GuacSelkiesUI._state() || {}).phase === "ready", null, { timeout: 30000 });
-    await frame.locator("canvas:visible").first().waitFor({ timeout: 60000 });
+    await frame.locator("video:visible, canvas:visible").first().waitFor({ timeout: 60000 });
     await sleep(4000);
     await A.page.screenshot({ path: path.join(OUT, "02-selkies-desktop-connected.png") });
     const cv = await A.page.frames().find((f) => f.url().includes("guac-rdp-selkies")).evaluate(() => {
-        const c = [...document.querySelectorAll("canvas")].find((x) => x.offsetParent !== null); return c ? [c.width, c.height] : null; });
-    check("Selkies client canvas is live in the iframe", !!cv && cv[0] > 100 && cv[1] > 100, JSON.stringify(cv));
+        const c = [...document.querySelectorAll("video, canvas")].find((x) => x.offsetParent !== null);
+        return c ? [c.videoWidth || c.width, c.videoHeight || c.height] : null; });
+    check("Selkies client video surface is live in the iframe", !!cv && cv[0] > 100 && cv[1] > 100, JSON.stringify(cv));
     check("toolbar shows connected + key renewal info", /Connected\. Session key renews in/.test(await A.page.textContent("#selkies-state")), await A.page.textContent("#selkies-state"));
     const listeners = sh("ss -H -tulnp | grep -v ':9090 ' || true").trim();
     check("no extra TCP/UDP listener (only Cockpit's 9090; Selkies is a unix socket)", listeners === "", listeners);
@@ -165,7 +166,7 @@ const decodeFrames = (frames) => frames.map((f) => {
     await B.page.waitForFunction(() => !document.getElementById("streamwrap").hidden, null, { timeout: 15000 });
     await B.page.selectOption("#streaming", "selkies"); await B.page.click("#go");
     await B.page.waitForSelector("#selkies-frame", { timeout: 90000 });
-    await B.page.frameLocator("#selkies-frame").locator("canvas:visible").first().waitFor({ timeout: 60000 });
+    await B.page.frameLocator("#selkies-frame").locator("video:visible, canvas:visible").first().waitFor({ timeout: 60000 });
     await sleep(3000);
     const bm = "bob-" + Date.now();
     const bbox = await B.page.locator("#selkies-frame").boundingBox();
@@ -217,7 +218,7 @@ const decodeFrames = (frames) => frames.map((f) => {
     await A.page.click("#sessionbtn"); await A.page.click("#go");
     check("the Session modal closes itself when Selkies connects", await A.page.isHidden("#sessioncard"));
     await A.page.waitForSelector("#selkies-frame", { timeout: 60000 });
-    await A.page.frameLocator("#selkies-frame").locator("canvas:visible").first().waitFor({ timeout: 60000 });
+    await A.page.frameLocator("#selkies-frame").locator("video:visible, canvas:visible").first().waitFor({ timeout: 60000 });
     check("reconnect lands on the same running desktop (marker file still there)", sh("test -f /home/alice/" + marker + " && echo yes || echo no").trim() === "yes");
     await A.page.click("#selkies-end");
     await sleep(4000);
