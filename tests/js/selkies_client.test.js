@@ -189,7 +189,7 @@ test("release drops the credentials and the streams; end asks the broker to stop
     await tick(); await tick(); await tick();
     c.release(); await tick();
     assert.ok(closed); assert.strictEqual(c.state().haveKey, false); assert.strictEqual(c.state().phase, "idle");
-    assert.strictEqual(r.clock.pending(), 0);                    // the renew timer is gone
+    assert.ok(r.clock.pending() <= 1);                           // the renew timer is gone (one 1.5 s timer may close the revoke channel)
     await assert.rejects(c.refresh(), /no session/);             // the handle is forgotten too
     const r2 = rig(); const c2 = mk(r2);
     await c2.begin(); await c2.end();
@@ -211,4 +211,89 @@ test("nothing is written to storage, cookies or the URL", async () => {
         delete globalThis.localStorage; delete globalThis.sessionStorage; delete globalThis.document; delete globalThis.location;
     }
     assert.deepStrictEqual(touched, []);
+});
+
+// ---- the port bridge to the sandboxed frame ------------------------------------------------------
+function fakePort() {
+    const p = { sent: [], closed: false, onmessage: null,
+        postMessage(m, tr) { p.sent.push(m); }, close() { p.closed = true; },
+        recv(data) { p.onmessage({ data }); } };
+    return p;
+}
+function fakeCtl(log) {
+    return { openStream(path, protocols, h) {
+        const s = { path, protocols, h, sent: [], closed: false, send(t, b) { s.sent.push([t, b]); }, close() { s.closed = true; h.close({ code: 1000, reason: "", wasClean: true }); } };
+        log.push(s); return s; } };
+}
+const OPEN = { t: "open", id: 1, path: "/api/websockets?socket_worker=false", protocols: "selkies" };
+
+test("bridge: open, send both kinds, close, and results flow back to the port", () => {
+    const log = [], port = fakePort(), br = lib.createPortBridge(fakeCtl(log), port, {});
+    port.recv(OPEN);
+    assert.strictEqual(log.length, 1); assert.strictEqual(log[0].path, OPEN.path);
+    log[0].h.open(); assert.deepStrictEqual(port.sent.pop(), { t: "open", id: 1 });
+    port.recv({ t: "send", id: 1, kind: 1, data: "hi" });
+    port.recv({ t: "send", id: 1, kind: 2, data: new Uint8Array([1, 2]).buffer });
+    assert.deepStrictEqual(log[0].sent.map((x) => x[0]), [1, 2]);
+    log[0].h.message(1, enc.encode("txt")); assert.deepStrictEqual(port.sent.pop(), { t: "msg", id: 1, kind: 1, data: "txt" });
+    log[0].h.message(2, new Uint8Array([7])); const m = port.sent.pop();
+    assert.strictEqual(m.kind, 2); assert.strictEqual(new Uint8Array(m.data)[0], 7);
+    port.recv({ t: "close", id: 1 }); assert.ok(log[0].closed);
+    assert.strictEqual(port.closed, false); assert.strictEqual(br.streams(), 0);
+});
+
+test("bridge: every malformed or hostile message closes the whole bridge", () => {
+    const bads = {
+        "not an object": "x", "no type": {}, "unknown type": { t: "cockpit" },
+        "path outside /api/websockets": { t: "open", id: 1, path: "/cockpit/socket", protocols: "" },
+        "path newline": { t: "open", id: 1, path: "/api/websockets\n", protocols: "" },
+        "path with space": { t: "open", id: 1, path: "/api/websockets?a=b c", protocols: "" },
+        "protocols injection": { t: "open", id: 1, path: "/api/websockets", protocols: "a\r\nX: y" },
+        "non-integer id": { t: "open", id: 1.5, path: "/api/websockets", protocols: "" },
+        "negative id": { t: "open", id: -1, path: "/api/websockets", protocols: "" },
+        "string id": { t: "open", id: "1", path: "/api/websockets", protocols: "" },
+        "non-string path": { t: "open", id: 1, path: { x: 1 }, protocols: "" }
+    };
+    Object.entries(bads).forEach(([name, msg]) => {
+        const log = [], port = fakePort(); let why = null;
+        lib.createPortBridge(fakeCtl(log), port, { onViolation: (w) => { why = w; } });
+        port.recv(msg);
+        assert.ok(port.closed && why, name); assert.strictEqual(log.length, 0, name + ": no stream may have been opened");
+    });
+    const log = [], port = fakePort();
+    lib.createPortBridge(fakeCtl(log), port, {});
+    port.recv(OPEN); port.recv({ t: "send", id: 1, kind: 2, data: "not a buffer" });
+    assert.ok(port.closed && log[0].closed, "a bad send kills the bridge and every stream");
+});
+
+test("bridge: stream cap and duplicate ids", () => {
+    const log = [], port = fakePort();
+    lib.createPortBridge(fakeCtl(log), port, { maxStreams: 2 });
+    port.recv(Object.assign({}, OPEN, { id: 1 })); port.recv(Object.assign({}, OPEN, { id: 2 }));
+    assert.strictEqual(log.length, 2);
+    port.recv(Object.assign({}, OPEN, { id: 3 }));
+    assert.ok(port.closed && log.every((s) => s.closed));
+    const p2 = fakePort(), l2 = [];
+    lib.createPortBridge(fakeCtl(l2), p2, {});
+    p2.recv(OPEN); p2.recv(OPEN);
+    assert.ok(p2.closed);
+});
+
+test("bridge: the sandboxed frame cannot ask for the key, the handle or a cockpit channel", () => {
+    const log = [], port = fakePort(); const r = rig(); const c = mk(r);
+    lib.createPortBridge(c, port, {});
+    for (const t of ["start", "issue", "renew", "key", "channel", "attach", "revoke", "stop", "probe"]) {
+        const p = fakePort(); lib.createPortBridge(c, p, {});
+        p.recv({ t: t, session: "x", key: "y", unix: "/run/edy-rdp/selkies.sock" });
+        assert.ok(p.closed, t + " is not a thing the frame may do");
+    }
+    assert.strictEqual(r.channels.length, 0, "no channel was ever opened for the frame");
+    void log;
+});
+
+test("pagehide / release best-effort revoke the key at the broker", async () => {
+    const r = rig(); const c = mk(r);
+    await c.begin();
+    c.release(); await tick();
+    assert.ok(r.log.some((x) => x.op === "revoke" && /^K\d+$/.test(x.key)), "release sends revoke");
 });

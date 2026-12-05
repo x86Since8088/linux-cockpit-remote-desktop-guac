@@ -57,16 +57,89 @@
                     + " (renewed " + st.renewals + "x)");
     }
 
+    // ---- the sandboxed Selkies frame --------------------------------------------------------------
+    // <iframe sandbox="allow-scripts">: NO allow-same-origin, so the frame has an opaque origin and cannot reach
+    // this page, its cockpit object, cookies or storage. Tokens deliberately absent: allow-same-origin (the point),
+    // allow-top-navigation, allow-popups, allow-forms, allow-modals, allow-downloads, allow-pointer-lock (the
+    // client uses it only for gaming mode, which is hidden). Fullscreen and clipboard are Permissions-Policy
+    // delegations (the allow= attribute), not sandbox tokens.
+    // This page owns the Cockpit channel, the key and the handle; the frame gets stream bytes over ONE
+    // MessageChannel port, handed to a frame that proves it knows a one-time nonce from the URL fragment.
+    var bootData = null, bridge = null, msgListener = null;
+
+    function sha256Hex(buf) {
+        return global.crypto.subtle.digest("SHA-256", buf).then(function (d) {
+            return Array.prototype.map.call(new Uint8Array(d), function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
+        });
+    }
+    // fetch the client files once per page (kept in memory only), verifying every file against selkies-files.json
+    function loadBoot() {
+        if (bootData) return Promise.resolve(bootData);
+        var base = "../guac-rdp-selkies/";
+        return fetch(base + "selkies-files.json", { credentials: "same-origin" }).then(function (r) {
+            if (!r.ok) throw new Error("client manifest " + r.status);
+            return r.json();
+        }).then(function (info) {
+            var modules = {}, styles = [];
+            var names = info.modules.concat(info.styles);
+            return Promise.all(names.map(function (n) {
+                return fetch(base + n, { credentials: "same-origin" }).then(function (r) {
+                    if (!r.ok) throw new Error(n + " " + r.status);
+                    return r.arrayBuffer();
+                }).then(function (buf) {
+                    return sha256Hex(buf).then(function (h) {
+                        if (h !== info.sha256[n]) throw new Error("hash mismatch for " + n);
+                        return [n, new TextDecoder().decode(buf)];
+                    });
+                });
+            })).then(function (pairs) {
+                var byName = {}; pairs.forEach(function (p) { byName[p[0]] = p[1]; });
+                info.modules.forEach(function (n) { modules[n] = byName[n]; });
+                info.styles.forEach(function (n) { styles.push(byName[n]); });
+                bootData = { t: "boot", modules: modules, styles: styles, entry: info.entry };
+                return bootData;
+            });
+        });
+    }
+    function randomNonce() {
+        var a = new Uint8Array(24); global.crypto.getRandomValues(a);
+        return btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+    }
+    function closeBridge() {
+        if (msgListener) { global.removeEventListener("message", msgListener); msgListener = null; }
+        if (bridge) { bridge.close(); bridge = null; }
+    }
     function showFrame() {
         var box = $("display");
+        closeBridge();
         box.innerHTML = "";
-        frame = document.createElement("iframe");
-        frame.className = "selkies-frame"; frame.id = "selkies-frame";
-        frame.title = "Selkies desktop";
-        frame.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen");
+        var nonce = randomNonce(), f = document.createElement("iframe"), handed = false;
+        frame = f;
+        f.className = "selkies-frame"; f.id = "selkies-frame";
+        f.title = "Selkies desktop";
+        f.setAttribute("sandbox", "allow-scripts");
+        f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen");
+        f.setAttribute("referrerpolicy", "no-referrer");
+        msgListener = function (ev) {
+            // strict: from THIS frame's window, whose opaque origin serialises as "null", with THIS nonce, once
+            if (handed || ev.source !== f.contentWindow || ev.origin !== "null") return;
+            if (!ev.data || ev.data.selkiesReady !== nonce) return;
+            handed = true;
+            loadBoot().then(function (boot) {
+                if (frame !== f || !isActive) return;
+                var ch = new MessageChannel();
+                bridge = lib.createPortBridge(ctl, ch.port1, {
+                    onStreamOpen: onStreamOpen, onStreamClose: onStreamClose,
+                    onViolation: function (why) { setBar("The Selkies frame misbehaved (" + why + "); connection closed."); env.setStatus("Selkies frame closed: " + why, "err"); }
+                });
+                f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);   // "*": an opaque origin cannot be named
+                ch.port1.postMessage(boot);
+            }).catch(function (e) { env.setStatus("Could not load the Selkies client: " + (e && e.message), "err"); finish(true); });
+        };
+        global.addEventListener("message", msgListener);
         // socket_worker=false: the client would otherwise open its WebSocket in a Worker, where the shim cannot reach it.
-        frame.src = "../guac-rdp-selkies/index.html?socket_worker=false";
-        box.appendChild(frame);
+        f.src = "../guac-rdp-selkies/index.html?socket_worker=false#" + nonce;
+        box.appendChild(f);
     }
 
     function onStreamOpen() {
@@ -125,6 +198,7 @@
         isActive = false; intentional = true;
         if (tickTimer) { global.clearInterval(tickTimer); tickTimer = null; }
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
+        closeBridge();
         if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
         frame = null;
         if (release !== false) ctl.release();
@@ -163,16 +237,6 @@
         ctl = lib.create({ onstate: function (st) {
             if (st.phase !== lastPhase) { lastPhase = st.phase; tick(); }
         } });
-        // The ONLY thing the Selkies iframe can reach: open a stream. No key, no handle, no state.
-        global.GuacSelkies = Object.freeze({
-            openStream: function (path, protocols, h) {
-                return ctl.openStream(path, protocols, {
-                    open: function () { onStreamOpen(); h.open(); },
-                    message: h.message,
-                    close: function (info) { h.close(info); onStreamClose(info); }
-                });
-            }
-        });
         var f = $("selkies-fullscreen"), en = $("selkies-end");
         if (f) f.addEventListener("click", function () {
             if (frame && frame.requestFullscreen) frame.requestFullscreen().catch(function () {});

@@ -1,0 +1,5 @@
+{
+  "version": 0,
+  "name": "guac-rdp-selkies",
+  "content-security-policy": "default-src 'none'; script-src 'sha256-1wbLSIv4eI+vqsgz0Frgc8yECxuMXMFXXSFm+UhqtTc=' blob:; style-src 'unsafe-inline' blob:; img-src blob: data:; media-src blob: data:; worker-src blob:; font-src data:; connect-src blob: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+}

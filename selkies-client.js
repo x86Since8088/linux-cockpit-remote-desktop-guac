@@ -220,24 +220,35 @@
         }
 
         // ---- ending ---------------------------------------------------------------
-        function dropSecrets() {
+        // Best-effort: tell the broker this key is dead (pagehide cannot wait for the answer).
+        function revokeKey() {
+            if (!key) return;
+            var ch;
+            try {
+                ch = mkChannel();
+                ch.send(ctrlFrame({ op: "revoke", key: key }));
+                setT(function () { try { ch.close(); } catch (e) { /* gone */ } }, 1500);
+            } catch (e) { /* the page is going away */ }
+        }
+        function dropSecrets(revoke) {
+            if (revoke) revokeKey();
             clrT(renewTimer); renewTimer = null;
             key = null; handle = null; expMs = 0;
             streams.slice().forEach(function (s) { s.close(); });
         }
         // Disconnect: close the streams and forget the credentials; the desktop keeps running
         // (the broker reaps it after EDY_RDP_SELKIES_IDLE_TTL with no stream).
-        function release() { dropSecrets(); setPhase("idle", ""); }
+        function release() { dropSecrets(true); setPhase("idle", ""); }
         // End the session itself: the broker stops the unit and revokes everything.
         function end() {
             var h = handle;
             var p = h ? rpc({ op: "stop", session: h }, 60000).catch(function () { return null; }) : Promise.resolve(null);
-            dropSecrets();
+            dropSecrets(false);
             return p.then(function (r) { setPhase("idle", ""); return r; });
         }
 
         if (global.addEventListener) {
-            global.addEventListener("pagehide", function () { dropSecrets(); });
+            global.addEventListener("pagehide", function () { dropSecrets(true); });
         }
 
         // NOTE: no accessor returns the key or the handle; openStream() is the only consumer.
@@ -245,7 +256,69 @@
                  release: release, end: end, state: state };
     }
 
-    var api = { create: create, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
+    // ---- the MessagePort bridge to the SANDBOXED Selkies frame -------------------------------------
+    // The frame is untrusted (it runs a third-party client under a relaxed CSP). It can ask for exactly
+    // three things over its port: open a stream to /api/websockets, send bytes on a stream it opened, close
+    // it. Everything else, and anything malformed, is dropped; a protocol violation closes the whole bridge.
+    var PATH_RE = /^\/api\/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?$/;
+    var PROTO_RE = /^[A-Za-z0-9_.=+\/, -]{0,512}$/;
+    var MAX_MSG = 8 * 1024 * 1024;
+
+    // ctl: a controller from create() (only .openStream is used). port: a MessagePort-like {postMessage,
+    // onmessage, close}. opts.maxStreams, opts.onStream{Open,Close}(info).
+    function createPortBridge(ctl, port, opts) {
+        opts = opts || {};
+        var maxStreams = opts.maxStreams || 4, streams = {}, count = 0, dead = false;
+        function kill(why) {
+            if (dead) return;
+            dead = true;
+            Object.keys(streams).forEach(function (id) { try { streams[id].close(); } catch (e) { /* closed */ } });
+            streams = {}; count = 0;
+            try { port.onmessage = null; port.close(); } catch (e) { /* closed */ }
+            if (opts.onViolation) opts.onViolation(why);
+        }
+        function bad(why) { kill(why); }
+        port.onmessage = function (ev) {
+            if (dead) return;
+            var m = ev && ev.data;
+            if (!m || typeof m !== "object" || typeof m.t !== "string") return bad("not a message");
+            var id = m.id;
+            if (m.t === "open") {
+                if (typeof id !== "number" || id !== (id | 0) || id < 1 || id > 1e9 || streams[id]) return bad("bad stream id");
+                if (typeof m.path !== "string" || !PATH_RE.test(m.path)) return bad("bad path");
+                if (typeof m.protocols !== "string" || !PROTO_RE.test(m.protocols)) return bad("bad protocols");
+                if (count >= maxStreams) return bad("too many streams");
+                count++;
+                var s = ctl.openStream(m.path, m.protocols, {
+                    open: function () { if (!dead) port.postMessage({ t: "open", id: id }); if (opts.onStreamOpen) opts.onStreamOpen(); },
+                    message: function (type, payload) {
+                        if (dead) return;
+                        if (type === 1) port.postMessage({ t: "msg", id: id, kind: 1, data: dec.decode(payload) });
+                        else { var b = payload.slice().buffer; port.postMessage({ t: "msg", id: id, kind: 2, data: b }, [b]); }
+                    },
+                    close: function (info) {
+                        if (streams[id]) { delete streams[id]; count--; }
+                        if (!dead) port.postMessage({ t: "close", id: id, code: info.code, reason: String(info.reason || ""), wasClean: !!info.wasClean });
+                        if (opts.onStreamClose) opts.onStreamClose(info);
+                    }
+                });
+                streams[id] = s;
+            } else if (m.t === "send") {
+                var st = streams[id];
+                if (!st) return;                                   // a late send for a closed stream is harmless
+                if (m.kind === 1 && typeof m.data === "string" && m.data.length <= MAX_MSG) st.send(1, enc.encode(m.data));
+                else if (m.kind === 2 && m.data instanceof ArrayBuffer && m.data.byteLength <= MAX_MSG) st.send(2, new Uint8Array(m.data));
+                else return bad("bad send");
+            } else if (m.t === "close") {
+                if (streams[id]) streams[id].close();
+            } else {
+                return bad("unknown message type");
+            }
+        };
+        return { close: function () { kill("closed by the page"); }, streams: function () { return count; } };
+    }
+
+    var api = { create: create, createPortBridge: createPortBridge, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
     if (typeof module !== "undefined" && module.exports) module.exports = api;
     else global.GuacSelkiesLib = api;
 })(typeof window !== "undefined" ? window : globalThis);

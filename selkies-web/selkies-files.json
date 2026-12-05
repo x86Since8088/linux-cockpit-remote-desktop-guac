@@ -1,0 +1,29 @@
+{
+ "entry": [
+  "assets/main-DQQxVplc.js",
+  "selkies-core.js"
+ ],
+ "modules": [
+  "assets/base-ui-CuXlYGW2.js",
+  "assets/main-DQQxVplc.js",
+  "assets/rolldown-runtime-Dl_DZoUm.js",
+  "assets/src-Hvxy945c.js",
+  "assets/vendor-bRiL22qC.js",
+  "selkies-core.js"
+ ],
+ "sha256": {
+  "assets/base-ui-CuXlYGW2.js": "964d7e1f2187a802a69b9d36441bec206b7fc0d5e768edeea2bce81d82d0800b",
+  "assets/main-BLVQmQ3v.css": "79fce53fe7515058cc2d212bd5c8405edfd9398eaff3d3c45af48b656bfab55a",
+  "assets/main-DQQxVplc.js": "269c698f009a4a940a8849ad637d3d591ab14bfd96b006e65707e8efe4873e56",
+  "assets/rolldown-runtime-Dl_DZoUm.js": "7a1c0346b11423c38dcbc809c9d58e8fe4ec9729b5485a68ba43b83bcbff0a89",
+  "assets/src-Hvxy945c.js": "df245d05db07181e2abbbaf9946eea984a797982428ead2757b94c6fb4007af4",
+  "assets/src-e5BndWGk.css": "b0808b45fa24cace852054bc2706bac7746bdb22f0fc1f7ca166bd750058213c",
+  "assets/vendor-bRiL22qC.js": "886bdc43d9481ca56a8318293a462682b748d5592ecf8a641d90c1f362b3472c",
+  "selkies-core.js": "a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa"
+ },
+ "styles": [
+  "assets/src-e5BndWGk.css",
+  "assets/main-BLVQmQ3v.css"
+ ],
+ "version": "2.3.0"
+}
