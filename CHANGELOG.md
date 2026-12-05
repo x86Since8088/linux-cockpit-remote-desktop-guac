@@ -1,3 +1,12 @@
+## 1.11.11.20261205 - 2026-12-05
+
+First-run fixes so the plugin installs and reads correctly for someone other than its author. No behaviour change.
+
+- Added a `LICENSE` file (BSD-3-Clause, as the README already claimed). The copyright line names the repository owner's GitHub handle because no copyright holder is stated anywhere in this or the sibling plugin repos; change it if a different holder is intended.
+- README: the stale "Version 1.9.0.20260929" header now matches `VERSION`; added a copy-paste quick install (clone and `deploy.sh --all`) and linked the LICENSE.
+- Architecture tab (legend, diagram labels, captions) and the Connect dialog (placeholder and the two validation messages) no longer name `edt1` or the author's LAN: the diagram says "patched build", examples use documentation addresses (`192.0.2.20`, `192.0.2.0/24`). README and `.envdefault` examples likewise.
+- `requires.txt` header no longer names the author's host.
+
 ## 1.11.10.20261129 - 2026-11-29
 
 Pop-out "disconnected" modal: Reconnect now reloads (KNOWN_ISSUES I88).

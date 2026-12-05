@@ -14,7 +14,7 @@
 # answers for it) passes on presence. See docs/COMPATIBILITY.md for per-distro
 # package names.
 #
-# prereq                 minimum      reference (Ubuntu 26.04 / edt1)
+# prereq                 minimum      reference (Ubuntu 26.04)
 cockpit                  >=266        360-1            # metapackage: cockpit-bridge + cockpit-ws + cockpit-system (shell UI)
 podman                   >=4.0        5.7.0            # runs the guacd container
 python3                  >=3.9        3.14.4           # relay + reaper (stdlib only)

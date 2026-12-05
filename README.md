@@ -1,6 +1,6 @@
 # cockpit-guac-rdp
 
-**Version 1.9.0.20260929** ([CHANGELOG](CHANGELOG.md)) · BSD-3-Clause · pinned prerequisites in [requires.txt](requires.txt)
+**Version 1.11.11.20261205** ([CHANGELOG](CHANGELOG.md)) · BSD-3-Clause · pinned prerequisites in [requires.txt](requires.txt)
 
 Browser-based RDP into this host's GNOME desktop, from inside Cockpit, with guacd
 **never exposed on a port** and **no session hijacking**.
@@ -68,6 +68,28 @@ own bundled FreeRDP2 cannot negotiate to grd, which is why the FreeRDP3 bridge e
   (greeters 60 s, isolated desktops 15 min).
 
 ## Install
+
+**Quick install (Ubuntu 26.04, as a user with sudo):**
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git
+git clone https://github.com/x86Since8088/linux-cockpit-remote-desktop-guac
+cd linux-cockpit-remote-desktop-guac
+sudo ./deploy.sh --all
+```
+
+`--all` installs the OS prerequisites, creates the service users and the
+`cockpit-guac-rdp` group, copies the plugin to `/opt/cockpit-guac-rdp`, pulls the pinned
+guacd image and enables the units. Then add each user who may connect to the group and
+check that Cockpit sees the plugin:
+
+```bash
+sudo usermod -aG cockpit-guac-rdp <user>
+cockpit-bridge --packages | grep guac
+```
+
+The rest of this section explains what each script does and its other options.
 
 Two processes, and they are not the same thing.
 
@@ -202,7 +224,7 @@ hosts the relay may RDP into and restart:
 
 ```bash
 # in /opt/cockpit-guac-rdp/.env
-EDY_RDP_REMOTE_ALLOW=192.168.2.0/24        # IPv4/CIDR, optional :port (default 3389), :* any port
+EDY_RDP_REMOTE_ALLOW=192.0.2.0/24        # IPv4/CIDR, optional :port (default 3389), :* any port
 # EDY_RDP_REMOTE_ADMIN_ONLY=1              # optional: require Cockpit admin for remote
 ```
 ```bash
@@ -314,4 +336,4 @@ and concrete hardening recommendations.
 - [docs/SPEC-3389-mux.md](docs/SPEC-3389-mux.md) — deferred design for native-client ingress
 
 ## Licence
-BSD-3-Clause (plugin + relay). Vendored guacamole-common-js is Apache-2.0.
+BSD-3-Clause (plugin + relay), see [LICENSE](LICENSE). Vendored guacamole-common-js is Apache-2.0.
