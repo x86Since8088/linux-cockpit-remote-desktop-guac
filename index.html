@@ -9,6 +9,8 @@
   <script type="text/javascript" src="../base1/cockpit.js"></script>
   <script type="text/javascript" src="guacamole-common-js/all.min.js"></script>
   <script type="text/javascript" src="guac-proto.js"></script>
+  <script type="text/javascript" src="selkies-client.js"></script>
+  <script type="text/javascript" src="selkies-ui.js"></script>
   <script type="text/javascript" src="guac-rdp.js"></script>
 </head>
 <body>
@@ -35,6 +37,16 @@
           <option value="wayland-vnc">Wayland desktop (VNC)</option>
           <option value="vnc">Remote host (VNC)</option>
         </select>
+      </div>
+      <!-- Streaming engine for the Isolated desktop (selkies-ui.js). Hidden unless Selkies is installed
+           (deploy.sh --with-selkies); disabled, with the reason beside it, for every other session. -->
+      <div class="f" id="streamwrap" hidden>
+        <label for="streaming" title="How the Isolated desktop is delivered to your browser. Guacamole is the default and shows your own GNOME desktop. Selkies shows a separate lightweight private desktop, streamed over this same Cockpit connection.">Streaming</label>
+        <select id="streaming">
+          <option value="guac">Guacamole (default)</option>
+          <option value="selkies">Selkies</option>
+        </select>
+        <span class="hint" id="streamnote"></span>
       </div>
       <div class="f" id="hostwrap" hidden>
         <label for="host">Remote host</label>
@@ -110,6 +122,16 @@
     </div>
     <div class="hint" id="hint"></div>
     <div class="status" id="status">Idle.</div>
+    <!-- Selkies session controls (shown only while a Selkies desktop is connected). The key lives in
+         selkies-client.js memory only; this bar shows when it renews, never what it is. -->
+    <div class="bar" id="selkies-bar" hidden>
+      <span id="selkies-state" class="muted" role="status" aria-live="polite"></span>
+      <button id="selkies-fullscreen" class="sec" type="button">Fullscreen</button>
+      <button id="selkies-disconnect" class="sec" type="button"
+              title="Close the stream; your Selkies desktop keeps running for the idle limit">Disconnect</button>
+      <button id="selkies-end" class="sec danger" type="button"
+              title="Stop your Selkies desktop and everything running in it (Disconnect leaves it running)">End session</button>
+    </div>
     <div id="display"></div>
   </section>
 
@@ -160,6 +182,10 @@
     </div>
     <table class="sessions" id="deps-status-table">
       <tbody id="deps-status-body"><tr><td colspan="2" class="muted">Loading…</td></tr></tbody>
+    </table>
+    <div class="bar"><strong>Optional components</strong><span class="hint">Live probe of the Selkies broker; installed only by deploy.sh --with-selkies.</span></div>
+    <table class="sessions" id="deps-selkies-table">
+      <tbody id="deps-selkies-body"><tr><td colspan="2" class="muted">Loading…</td></tr></tbody>
     </table>
 
     <div class="bar"><strong>Snapshot history</strong><span class="hint">Click a row to see what changed since the one before it.</span></div>
@@ -526,6 +552,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.11.1.20261016</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.12.0.20261205</span></footer>
 </body>
 </html>

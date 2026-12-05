@@ -1,0 +1,4 @@
+The files in this directory (except index.html's one inserted script tag, selkies-shim.js,
+VERSION and manifest.json's cockpit keys) are the web client of Selkies 2.3.0,
+https://github.com/selkies-project/selkies, licensed MPL-2.0, mirrored unmodified.
+Refresh with selkies/edy-rdp-selkies-client-refresh.py; see docs/SELKIES.md.
