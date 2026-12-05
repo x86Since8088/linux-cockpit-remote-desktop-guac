@@ -95,8 +95,44 @@ const decodeFrames = (frames) => frames.map((f) => {
     check("no extra TCP/UDP listener (only Cockpit's 9090; Selkies is a unix socket)", listeners === "", listeners);
     check("Selkies socket is 0700 user-owned dir + 0600 socket",
         /drwx------ .* alice alice/.test(sh("ls -ld /run/edy-rdp-selkies/1002")) && /^srwx------ 1 alice/.test(sh("ls -l /run/edy-rdp-selkies/1002/selkies.sock")));
-    const pwStat = sh("stat -c '%U:%G %a' /run/edy-rdp-selkies-secret/1002.pw").trim();
-    check("upstream password file is root:alice 0440", pwStat === "root:alice 440", pwStat);
+    const pwStat = sh("stat -c '%U:%G' /run/edy-rdp-selkies-secret/1002.pw").trim();
+    const acl = sh("getfacl -cp /run/edy-rdp-selkies-secret/1002.pw").trim().split("\n");
+    check("upstream password file is root:root with an ACL for uid alice ONLY (no group read)",
+        pwStat === "root:root" && acl.includes("user:alice:r--") && !acl.some((l) => /^group:[^:]/.test(l)) && /^group::---$/.test(acl.find((l) => l.startsWith("group::")) || ""), pwStat + " " + acl.join(" "));
+
+    // ---- 3b. the frame is sandboxed and isolated from the page ----
+    check("the iframe is sandbox=\"allow-scripts\" with NO allow-same-origin", (await A.page.getAttribute("#selkies-frame", "sandbox")) === "allow-scripts");
+    const inner = A.page.frames().find((f) => f.url().includes("guac-rdp-selkies"));
+    const iso = await inner.evaluate(() => {
+        const t = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+        return { origin: window.origin, parentCockpit: t(() => window.parent.cockpit), topCockpit: t(() => window.top.cockpit),
+                 parentDoc: t(() => window.parent.document), ownCockpit: typeof window.cockpit, ownGuac: typeof window.GuacSelkies,
+                 topLoc: t(() => window.top.location.href), cookie: t(() => document.cookie), keysOnWindow: Object.keys(window).filter((k) => /key|handle|session|broker/i.test(k) && k !== "sessionStorage") };
+    });
+    check("inside the frame: window.origin is opaque ("null")", iso.origin === "null", iso.origin);
+    check("inside the frame: parent.cockpit throws", iso.parentCockpit === "SecurityError", iso.parentCockpit);
+    check("inside the frame: window.top.cockpit throws", iso.topCockpit === "SecurityError", iso.topCockpit);
+    check("inside the frame: parent.document and top.location throw", iso.parentDoc === "SecurityError" && iso.topLoc === "SecurityError", iso.parentDoc + "/" + iso.topLoc);
+    check("inside the frame: no cockpit, no GuacSelkies, nothing key/handle-shaped on window", iso.ownCockpit === "undefined" && iso.ownGuac === "undefined" && iso.keysOnWindow.length === 0, JSON.stringify(iso));
+    const hdr = await A.page.evaluate(async () => (await fetch("/cockpit/@localhost/guac-rdp-selkies/index.html")).headers.get("content-security-policy"));
+    check("served CSP of the Selkies package: no unsafe-eval, no unsafe-inline for scripts, no ws:/http: connect, script hash pinned",
+        !/unsafe-eval/.test(hdr) && /script-src 'sha256-[A-Za-z0-9+\/=]+' blob:;/.test(hdr) && /connect-src blob: data:;/.test(hdr) && /default-src 'none'/.test(hdr), hdr);
+    const mainCsp = await A.page.evaluate(async () => (await fetch("/cockpit/@localhost/guac-rdp/index.html")).headers.get("content-security-policy"));
+    check("the guac-rdp page itself keeps Cockpit's default CSP (no eval, no blob scripts)", !/unsafe-eval/.test(mainCsp) && !/script-src[^;]*blob:/.test(mainCsp), mainCsp);
+    const startsBefore = Number(sh("journalctl -u edy-rdp-selkies-broker --no-pager | grep -c 'event=start' || true").trim());
+    const chan = await inner.evaluate(() => new Promise((res) => {
+        const out = {};
+        try { const w = new WebSocket("wss://" + new URL(location.href).host + "/cockpit/socket"); w.onopen = () => { out.opened = true; res(out); }; w.onerror = () => { out.error = true; setTimeout(() => res(out), 300); }; w.onclose = () => { out.closed = true; };
+              setTimeout(() => res(out), 4000); } catch (e) { out.threw = e.name; res(out); }
+    }));
+    check("inside the frame: a WebSocket to Cockpit's socket cannot open (CSP + opaque origin)", !chan.opened, JSON.stringify(chan));
+    const fetched = await inner.evaluate(async () => { try { const r = await fetch("/cockpit/login", { credentials: "include" }); return "got " + r.status; } catch (e) { return e.name; } });
+    check("inside the frame: fetch() to the Cockpit origin is blocked", /TypeError/.test(fetched), fetched);
+    await inner.evaluate(() => { try { window.parent.postMessage({ op: "start" }, "*"); window.parent.postMessage({ t: "start", selkiesReady: "x" }, "*"); } catch (e) { /* fine */ } });
+    await sleep(1500);
+    const startsAfter = Number(sh("journalctl -u edy-rdp-selkies-broker --no-pager | grep -c 'event=start' || true").trim());
+    check("hostile postMessages from the frame to the page started nothing at the broker", startsAfter === startsBefore, startsBefore + " -> " + startsAfter);
+    check("streaming still works inside the sandbox (stream is attached)", (await A.page.evaluate(() => window.GuacSelkiesUI._state())).streams >= 1);
 
     // ---- 4. typing reaches the remote desktop ----
     const marker = "typed-" + Date.now();
@@ -182,6 +218,16 @@ const decodeFrames = (frames) => frames.map((f) => {
     const audit = sh("journalctl -u edy-rdp-selkies-broker --no-pager | grep -c 'result=denied' || true").trim();
     check("denials were audited", Number(audit) >= 3, audit + " lines");
 
+    // ---- 6b. uid policy: root, system uids and the relay account get no desktop ----
+    sh("id daemon >/dev/null && usermod -aG cockpit-guac-rdp daemon");
+    const polRoot = sh("python3 /tmp/bclient.py '{\"op\":\"start\"}'").trim();
+    check("root: start -> denied", /"error":\s*"denied"/.test(polRoot), polRoot);
+    const polSys = sh("runuser -u daemon -- python3 /tmp/bclient.py '{\"op\":\"start\"}'").trim();
+    check("system uid (daemon): start -> denied", /"error":\s*"denied"/.test(polSys), polSys);
+    const polRelay = sh("runuser -u edy-relay -- python3 /tmp/bclient.py '{\"op\":\"start\"}'").trim();
+    check("the relay account (edy-relay): start -> denied", /"error":\s*"denied"/.test(polRelay), polRelay);
+    check("none of them got a unit", sh("systemctl list-units 'edy-rdp-selkies@*' --no-legend | grep -cE '@(0|1|[0-9]{1,3})\\.service' || true").trim() === "0");
+
     // ---- 7. leak scan: storage, cookies, frames, URLs, console ----
     const upstream = sh("cat /run/edy-rdp-selkies-secret/1002.pw").trim();
     const basic = Buffer.from("edy:" + upstream).toString("base64");
@@ -201,8 +247,8 @@ const decodeFrames = (frames) => frames.map((f) => {
     check("leak scan: no key/handle in storage, cookies, URLs, headers or console; no upstream password anywhere (" + A.frames.length + " frames scanned)", leaks.length === 0, leaks.join("; "));
     const names = JSON.parse(jar).map((c) => c.name + "(httpOnly=" + c.httpOnly + ")");
     check("only Cockpit's own HttpOnly cookie exists", names.length === 1 && /^cockpit/.test(names[0]) && /httpOnly=true/.test(names[0]), names.join(","));
-    const gs = await A.page.evaluate(() => ({ keys: Object.keys(window.GuacSelkies), ui: Object.keys(window.GuacSelkiesUI).filter((k) => k !== "_state") }));
-    check("the iframe-facing API exposes only openStream", JSON.stringify(gs.keys) === '["openStream"]', JSON.stringify(gs.keys));
+    const gs = await A.page.evaluate(() => ({ g: typeof window.GuacSelkies, lib: Object.keys(window.GuacSelkiesLib || {}) }));
+    check("no window.GuacSelkies facade exists for the frame to reach", gs.g === "undefined", JSON.stringify(gs));
 
     // ---- 8. dependency tab ----
     await A.page.click("#tab-deps");

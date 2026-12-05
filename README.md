@@ -62,8 +62,10 @@ a root broker that authenticates the caller by `SO_PEERCRED`, stores only `HMAC-
 uid + session + Cockpit bridge + expiry, compares in constant time, answers every failure with one `denied`,
 rate-limits failures per uid, audits without secrets, renews the key at half its TTL (default 10 minutes), and
 revokes keys and streams when the session or the bridge ends. Selkies' own basic-auth password is injected by the
-broker upstream and never reaches the browser. The Selkies client runs in its own Cockpit package so that the
-guac-rdp page keeps Cockpit's default CSP.
+broker upstream and never reaches the browser. The Selkies client is third-party code, so it runs in a **sandboxed iframe
+with an opaque origin** (no `allow-same-origin`) in its own Cockpit package: it cannot reach the page, `cockpit` or the key, receives stream bytes only over one MessagePort,
+and the guac-rdp page keeps Cockpit's default CSP. The key binding stops other uids and non-bridge callers; it does not separate code running as the *same* uid (see docs/SELKIES.md).
+Only real login accounts get a desktop (not root, system uids, the relay account or nologin shells).
 
 **TLS / post-quantum:** the stream rides Cockpit's HTTPS, so it gets whatever Cockpit's TLS negotiates (including
 a hybrid post-quantum key exchange if the browser and TLS library offer one); this feature adds and disables

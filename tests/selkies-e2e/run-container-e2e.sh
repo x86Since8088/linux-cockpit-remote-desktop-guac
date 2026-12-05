@@ -7,8 +7,8 @@
 # unless --deb names a local copy, which deploy.sh verifies against the same pin).
 set -Eeuo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"; SRC="$(cd -- "$HERE/../.." && pwd)"
-C="${CONTAINER:-guacsel-e2e}"; PORT="${PORT:-19888}"; KEEP=0; DEB=""; SHOTS="${OUT:-$HERE/shots}"
-while (($#)); do case "$1" in --keep) KEEP=1; shift;; --deb) DEB="$2"; shift 2;; --shots) SHOTS="$2"; shift 2;; *) echo "unknown $1" >&2; exit 2;; esac; done
+C="${CONTAINER:-guacsel-e2e}"; PORT="${PORT:-19888}"; KEEP=0; PREP=0; DEB=""; SHOTS="${OUT:-$HERE/shots}"
+while (($#)); do case "$1" in --keep) KEEP=1; shift;; --prep-only) PREP=1; KEEP=1; shift;; --deb) DEB="$2"; shift 2;; --shots) SHOTS="$2"; shift 2;; *) echo "unknown $1" >&2; exit 2;; esac; done
 cleanup() { ((KEEP)) || podman rm -f "$C" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 podman rm -f "$C" >/dev/null 2>&1 || true
@@ -38,4 +38,5 @@ x 'usermod -aG cockpit-guac-rdp alice; usermod -aG cockpit-guac-rdp bob
 sed -i "s/^EDY_RDP_SELKIES_AUTH_TTL=.*/EDY_RDP_SELKIES_AUTH_TTL=30/; s/^EDY_RDP_SELKIES_SESSION=.*/EDY_RDP_SELKIES_SESSION=xterm/" /opt/cockpit-guac-rdp/.env
 systemctl daemon-reload; systemctl restart edy-rdp-selkies-broker.service 2>/dev/null || systemctl restart edy-rdp-selkies.socket'
 podman cp "$HERE/bclient.py" "$C:/tmp/bclient.py"
+((PREP)) && { echo "prepared container $C (port $PORT)"; exit 0; }
 CONTAINER="$C" PORT="$PORT" OUT="$SHOTS" node "$HERE/selkies_e2e.js"

@@ -24,7 +24,7 @@ without it the field does not appear and nothing here runs.
 browser page (guac-rdp)            Cockpit HTTPS            root broker               Selkies (as the user)
  selkies-client.js  ──stream channel──▶ cockpit-bridge ──▶ /run/edy-rdp/selkies.sock ──▶ /run/edy-rdp-selkies/<uid>/selkies.sock
    key in memory only   (the page's own Cockpit connection)  SO_PEERCRED, HMAC key store    UNIX socket, basic auth injected by the broker
- iframe guac-rdp-selkies (Selkies web client + selkies-shim.js) asks the page to open the stream; it never sees the key
+ sandboxed iframe guac-rdp-selkies (opaque origin) <-- ONE MessageChannel port --> the page: stream bytes only, never the key
 ```
 
 No port is opened: `ss -tulnp` shows only Cockpit's. Everything between the browser and cockpit-ws is Cockpit's
@@ -52,6 +52,39 @@ property. The Selkies iframe cannot reach them either: its only handle on the pa
 remains the only cookie. (A script running in the guac-rdp page itself could still use `openStream` as the logged
 in user; that is user-level, not cross-user.)
 
+**What the key binding does and does not protect (be honest about it).** The binding keeps *other uids* and
+callers that are not this user's own Cockpit bridge out of a session: another user, another Cockpit login, a
+process that is not a bridge, or a stolen key replayed from elsewhere is `denied`. It does **not** separate code
+running as the **same uid**: any process of that user can open its own Selkies socket directly (it is the user's own
+desktop, and the password file is readable by that uid), and any script that runs in the guac-rdp page itself (an XSS in
+this plugin, another Cockpit plugin loaded into the same origin) can ask the broker for the user's session, because
+it speaks as that user. The Selkies *client* is the part this design does not trust, and it is therefore isolated
+(next section).
+
+**The Selkies client is sandboxed.** It is third-party code that needs a relaxed CSP, so it runs in
+`<iframe sandbox="allow-scripts">` with **no `allow-same-origin`**: an opaque origin that cannot reach
+`parent.cockpit`/`top.cockpit` (including an elevated superuser channel), the page's DOM, cookies or storage, and cannot
+open a Cockpit channel of its own. Sandbox tokens deliberately absent: `allow-same-origin` (the whole point),
+`allow-top-navigation`, `allow-popups`, `allow-forms`, `allow-modals`, `allow-downloads`, `allow-pointer-lock` (the
+client uses it only for its gaming mode, which is hidden). Fullscreen and clipboard are Permissions-Policy
+delegations (`allow="fullscreen; clipboard-read; clipboard-write"`), not sandbox tokens. Because cockpit-ws sends
+`Cross-Origin-Resource-Policy: same-origin`, a sandboxed frame cannot load a single subresource by URL, so the frame
+document (`selkies-web/index.html`) is a minimal **shell**: one inline script (`selkies/selkies-shell.js`, pinned by
+SHA-256 in the CSP) that receives everything over a **MessagePort** the page hands over:
+
+1. the shell posts `{selkiesReady: <nonce>}` (a one-time random value from the URL fragment) to the parent with the
+   target origin pinned to the document URL's real origin;
+2. the page accepts it only if `event.source` is that frame's window, `event.origin` is `"null"` (an opaque origin) and the
+   nonce matches, once, and answers with a port; the shell accepts a port only from `window.parent` at the real origin, once;
+3. the page fetches the client files, **verifies each against `selkies-files.json` (SHA-256)** and sends them over the port;
+   the shell rewrites the modules' relative imports to `blob:` URLs and imports them in dependency order;
+4. the client's one WebSocket URL (`/api/websockets`) is replaced by an object that can ask the page, over the port,
+   for exactly: open a stream (path and sub-protocols validated against the same patterns the broker enforces), send bytes
+   on a stream it opened, close it. Any other or malformed message, more than four streams, or an oversize message closes
+   the bridge and every stream. **The page owns the Cockpit channel, the key and the session handle**; the frame never
+   receives them. Real `localStorage`/`sessionStorage`/`document.cookie` throw in an opaque origin, so the shell installs
+   in-memory stand-ins (client settings do not persist).
+
 **The root broker** (`selkies/edy_rdp_selkies_broker.py`, unit `edy-rdp-selkies-broker.service`, socket
 `/run/edy-rdp/selkies.sock`, mode 0660, group `cockpit-guac-rdp`, so only plugin users can even connect):
 
@@ -65,14 +98,21 @@ in user; that is user-level, not cross-user.)
 | rate limit | per uid: 8 denials in 60 s lock that uid out for 60 s (answered `denied` too); other uids are unaffected |
 | TTL | default 10 minutes (`EDY_RDP_SELKIES_AUTH_TTL`, 30-86400 s). The page **renews at half the TTL** (the old key is revoked), re-issues from the session handle if a renew is refused, and the key is **checked only at attach**: an expired key never drops a live stream, it only stops a *new* stream |
 | revocation | keys, handles and streams are dropped when the session ends (explicit End session, unit stopped or restarted, idle for `EDY_RDP_SELKIES_IDLE_TTL`) and the keys and streams of a bridge are dropped when that bridge process exits |
+| uid policy | `start` (and `probe`) refuse uid 0, uids outside `UID_MIN`..`UID_MAX` of `/etc/login.defs`, the relay account (`edy-relay`: its primary group is the socket group, so it can reach the socket), unknown uids and `nologin`/`false` shells, with the same `denied`; `edy-rdp-selkies-start prepare` and `run` apply the same rule (belt and braces) |
+| resources | per-uid (16) and global (128) connection caps; the first byte of a request must arrive within 30 s, and every frame must be complete within 15 s of its first byte (an absolute deadline, so a dribbling client is cut off), at most 8 requests per short connection; declared sizes are capped (64 KiB control, 8 MiB data) before any buffer is allocated and read into one preallocated buffer; `probe` is cached 5 s; `start` is throttled to one per 2 s per uid; **successful** `issue`/`renew` are rate limited too (30 per minute per uid) |
+| stream slots | `check_attach` reserves the slot under the broker lock; after the upstream connects the slot is re-validated against the live session generation, and a session that ended in between closes the reservation (nothing attaches to a dead session) |
+| upstream peer | after `connect()` and BEFORE any byte (the password) is sent, `SO_PEERCRED` of the upstream socket must be the session uid and its pid must belong to that uid (the same check guards the readiness probe), so a user cannot swap a socket of another uid into their runtime directory |
+| WebSocket parsing | fragment state survives interleaved control frames; masked server frames, reserved bits, oversize or fragmented control frames, stray continuations and nested data frames are protocol errors that close the stream cleanly |
+| revoke | on `pagehide`/Disconnect the page sends a best-effort `revoke` for its key |
 | upstream | the broker connects to the user's Selkies socket and injects HTTP basic auth read from a per-start random password file; that password never reaches the browser |
 | audit | `AUDIT event=... uid=... result=...` lines (issue, renew, attach, detach, start, stop, session-end, lockout, bridge-exit) with only a uid, a **public handle**, a bridge pid and fixed words; never a key, handle or password |
 | handles | session ids/handles are stored only as an HMAC. The admin surface (`list`, `stop`) speaks *public handles* (a different HMAC), never the secret handle |
 
-The upstream password file `/run/edy-rdp-selkies-secret/<uid>.pw` is owned by **root**, group = the user's
-primary group, mode 0440, in a root-owned directory: Selkies (the user) can read it, the broker (root) can read
-it, and the user can neither replace it nor point it at another file. The broker opens it with `O_NOFOLLOW` and
-checks owner and mode on every attach.
+The upstream password file `/run/edy-rdp-selkies-secret/<uid>.pw` is owned by **root:root**, mode 0600, with a
+**POSIX ACL entry for that one uid** (`u:<uid>:r--`; needs `setfacl`, package `acl`, which `--with-selkies` installs) in a
+root-owned directory. It is deliberately not group-readable: a user's primary group can be shared (domain hosts), an ACL
+entry cannot. Selkies (the user) can read it, the broker (root) can read it, and the user can neither replace it nor point
+it at another file. The broker opens it with `O_NOFOLLOW` and checks owner and mode on every attach.
 
 ## The per-session unit
 
@@ -110,16 +150,24 @@ Left on: `--enable-resize=true` (the remote screen follows the browser window) a
 - `selkies-ui.js` — the Streaming field, the toolbar, iframe, reconnect with backoff (3 s grace for the client's
   own reconnect, then reload with 1-2-4-8-16-30 s delays, 6 tries), Dependencies-tab rows.
 - `selkies-web/` — a **second Cockpit package** (`/usr/share/cockpit/guac-rdp-selkies`): the Selkies 2.3.0 web
-  client, mirrored unmodified except one `<script>` tag in `index.html`, plus `selkies-shim.js` which replaces
-  `window.WebSocket` for the client's one URL (`/api/websockets`). It is a separate package because the client
-  needs `unsafe-eval` and `blob:` in its Content-Security-Policy and Cockpit sets CSP per package: **the guac-rdp
-  page keeps Cockpit's default CSP**; only the iframe package is relaxed (and only it; `frame-ancestors 'self'`).
+  client files, unmodified, as plain data files, plus the generated sandbox shell `index.html`, `selkies-files.json`
+  (entry order and the SHA-256 of every file) and `manifest.json` (its CSP). It is a separate package because Cockpit
+  sets CSP per package: **the guac-rdp page keeps Cockpit's default CSP**; only the iframe package differs.
+  Its CSP is `default-src 'none'; script-src 'sha256-<shell>' blob:; style-src 'unsafe-inline' blob:; img-src blob: data:;
+  media-src blob: data:; worker-src blob:; font-src data:; connect-src blob: data:; base-uri 'none'; form-action 'none';
+  frame-ancestors 'self'`. Measured against Selkies 2.3.0: **no `unsafe-eval`** and no `unsafe-inline` for scripts are
+  needed (the spike assumed otherwise); no `ws:`/`wss:`/`http:` anywhere (the only transport is the port). What has to
+  stay: `style-src 'unsafe-inline'` (the client sets style attributes; without it the console fills with violations
+  and styling is lost) and `blob:`/`data:` for the modules the shell builds, workers, video frames and images. The
+  client's own probes (`api/status`, fonts) are now blocked by CSP instead of answering 404; it falls back the same way.
 - **Version match.** `selkies-web/VERSION` must equal the installed server version and the plugin's pinned
   release. The broker's `probe` checks all three; on a mismatch the field is shown disabled with the reason, and
   the Dependencies tab shows the versions. Never copy a client from one Selkies release to a server of another.
 - Refreshing the client when the pin moves: `selkies/edy-rdp-selkies-client-refresh.py --out selkies-web` (as an
-  unprivileged user, on a host with the new Selkies), then bump `PINNED_VERSION` in the broker and the hashes in
-  `deploy.sh`.
+  unprivileged user, on a host with the new Selkies; it crawls the client, rebuilds the shell, hashes and CSP;
+  `--rebuild` redoes only the shell after editing `selkies/selkies-shell.js`), then bump `PINNED_VERSION` in the broker
+  and the hashes in `deploy.sh`. `tests/js/selkies_shell.test.js` fails if the inlined shell, its CSP hash or any file hash
+  drifts, or if the client's import graph stops being resolvable by the shell.
 
 ## Install
 
@@ -127,10 +175,15 @@ Left on: `--enable-resize=true` (the remote screen follows the browser window) a
 sudo ./deploy.sh --with-users --with-selkies
 ```
 
+The pins: the SHA-256 values in `deploy.sh` were copied from the **same GitHub release page** the package is
+downloaded from (and re-computed from the downloaded `.deb`). Upstream publishes no detached signature that this
+installer verifies, so the pin protects against corruption and a later change of the asset, not against a compromise
+of the release itself at the time the pin was taken. Re-derive them independently before bumping.
+
 Downloads the `.deb` (amd64/arm64) or `.rpm` (x86_64/aarch64) of release 2.3.0 from
 `github.com/selkies-project/selkies/releases/download/2.3.0/`, verifies its **hard-coded SHA-256** (a mismatch
 refuses and installs nothing), installs it, and enables `edy-rdp-selkies.socket`. `--selkies-pkg FILE` uses a
-local copy, still verified against the same pin. No pip. Without the flag nothing changes: the broker, unit files
+local copy, still verified against the same pin. No pip. It also installs `acl` (for `setfacl`) when missing. Without the flag nothing changes: the broker, unit files
 and client are placed on every install (so a later `--with-selkies` needs no re-deploy) but nothing is enabled.
 Users must be in group `cockpit-guac-rdp`, like the rest of the plugin.
 

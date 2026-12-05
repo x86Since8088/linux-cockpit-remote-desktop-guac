@@ -27,6 +27,7 @@ do. Memory only points here.
 ## Open code follow-ups
 - **Selkies streaming (1.12.0.20261205, optional, `docs/SELKIES.md`) is built and container-tested, NOT deployed anywhere.** Owed / open:
   (a) the seccomp directives of `edy-rdp-selkies@.service` (`RestrictSUIDSGID`, `LockPersonality`, `RestrictAddressFamilies`) and the broker's `CapabilityBoundingSet` could not be exercised in the nested rootless-podman test container (its systemd refuses seccomp for `User=` units; the e2e runner neutralises exactly those three) - verify on a real host before relying on them;
+  (b0) clipboard through the sandboxed frame: `navigator.clipboard` and a secure context are present in the opaque-origin frame (measured), but the real permission prompt/delegation behaviour in Chrome/Firefox/Safari is not verified; the client's settings no longer persist (in-memory storage stand-ins);
   (b) a live-host install (`deploy.sh --with-users --with-selkies`) and a click-test in the owner's real Cockpit have not been done;
   (c) the Selkies session is not listed in the Active Sessions tab and has no Terminate row (the broker has `list`/`stop` by public handle for it; no UI yet);
   (d) unproven: GPU/NVENC, audio (deliberately off), mobile browsers, Firefox/Safari clipboard prompts, many concurrent sessions per host, long runs, a slow link; the desktop is ephemeral (lives in the unit);
