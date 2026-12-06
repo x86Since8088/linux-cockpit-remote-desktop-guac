@@ -18,7 +18,9 @@ TimeoutStartSec=150
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_AUDIT_WRITE
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=read-only
+# ProtectHome=no on purpose: any other value (read-only, yes, tmpfs) is applied AFTER ReadWritePaths= and overrides it for /home, so
+# `useradd --create-home` fails with exit 12. /home stays writable only through ReadWritePaths= under ProtectSystem=strict.
+ProtectHome=no
 # /etc: passwd/shadow/group, the mapping files, the sshd drop-in. /home: the new home and ~/Remote-Shared.
 ReadWritePaths=/etc /home /run/edy-rdp /run/edy-rdp-selkies-secret -/var/lib/AccountsService -/var/log -/var/mail -/var/spool/mail
 PrivateTmp=yes

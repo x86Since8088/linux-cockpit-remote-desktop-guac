@@ -1702,6 +1702,44 @@ class CompanionEnable(unittest.TestCase):
         h.fail.add("useradd")
         self.assertEqual(b.companion_enable(ME)["error"], "useradd-failed")
 
+    def test_failed_useradd_rolls_back_a_half_made_account(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        orig = b.companions._run_fn
+        def run(argv, input=None, timeout=60):
+            if argv[0] == "useradd":                     # exit 12: passwd + group entry written, no home
+                h.calls.append((list(argv), input))
+                h.users[argv[-1]] = _Ent(argv[-1], 4001, 4001, os.path.join(tmp, "nohome"))
+                h.groups[argv[-1]] = 4001
+                return subprocess.CompletedProcess(argv, 12, "", "cannot create directory")
+            if argv[0] == "groupdel":
+                h.calls.append((list(argv), input)); h.groups.pop(argv[-1], None)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return orig(argv, input=input, timeout=timeout)
+        b.companions._run_fn = run
+        self.assertEqual(b.companion_enable(ME)["error"], "useradd-failed")
+        self.assertNotIn("alice-selkies", h.users); self.assertNotIn("alice-selkies", h.groups)
+        self.assertIn(["userdel", "--remove", "alice-selkies"], [c[0] for c in h.calls])
+        self.assertIn(["groupdel", "alice-selkies"], [c[0] for c in h.calls])
+        self.assertFalse(os.path.exists(b.cfg.companions_file))
+        b.companions._run_fn = orig                       # the next enable is not a collision
+        b.cfg.companion_interval = 0.0
+        self.assertTrue(b.companion_enable(ME)["ok"])
+
+    def test_failed_useradd_never_touches_a_preexisting_account(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        h.users["alice-selkies"] = _Ent("alice-selkies", 3999, 3999, os.path.join(tmp, "x"))
+        h.fail.add("useradd")
+        self.assertEqual(b.companion_enable(ME)["error"], "name-collision")     # refused before useradd is even tried
+        self.assertEqual([c for c in h.calls if c[0][0] in ("useradd", "userdel", "groupdel")], [])
+        self.assertIn("alice-selkies", h.users)
+        # and the rollback helper itself only runs on the "did not exist" branch: a mapped existing account is reused, not rolled back
+        b2, _, _, _, _, h2, _ = companion_broker()
+        self.assertTrue(b2.companion_enable(ME)["ok"])
+        h2.fail.add("useradd"); b2.cfg.companion_interval = 0.0
+        self.assertTrue(b2.companion_enable(ME)["ok"])
+        self.assertEqual([c for c in h2.calls if c[0][0] in ("userdel", "groupdel")], [])
+        self.assertIn("alice-selkies", h2.users)
+
     def test_sshd_rejection_rolls_back_and_skips(self):
         b, sysd, clock, lines, alive, h, tmp = companion_broker()
         os.makedirs(os.path.join(tmp, "sshd.d"))
@@ -1923,6 +1961,8 @@ class CompanionHelperAndUnits(unittest.TestCase):
             src = open(os.path.join(self.here, "..", "systemd", "edy-rdp-selkies-companion-%s@.service.in" % action)).read()
             self.assertIn("\nType=oneshot\n", src)
             self.assertRegex(src, r"\nExecStart=/usr/bin/env \$\{EDY_RDP_PYTHON\} @LIBEXEC@/edy-rdp-selkies-companion %s %%i\n" % action)
+            ph = [l.split("=", 1)[1] for l in src.splitlines() if l.startswith("ProtectHome=")]
+            self.assertEqual(ph, ["no"], action)                           # read-only/yes/tmpfs override ReadWritePaths=/home: useradd -m exits 12
             for need in ("CAP_CHOWN", "CAP_FOWNER", "NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateTmp=yes", "ProtectKernelTunables=yes",
                          "ReadWritePaths=/etc /home"):
                 self.assertIn(need, src, action)

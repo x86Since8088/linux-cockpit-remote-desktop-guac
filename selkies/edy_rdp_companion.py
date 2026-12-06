@@ -248,6 +248,7 @@ class Companions:
                 if not self._ok(["useradd", "--create-home", "--user-group", "--shell", "/bin/bash",
                                  "--comment", "Selkies companion of %s" % pw.pw_name,
                                  "--groups", ",".join(groups), name]):
+                    self._rollback_failed_useradd(name)
                     return {"ok": False, "error": "useradd-failed"}
                 created = True
                 try:
@@ -295,6 +296,18 @@ class Companions:
             out["created"] = created
             out["steps"] = steps
             return out
+
+    def _rollback_failed_useradd(self, name):
+        """useradd can fail half way (e.g. exit 12, no home) and leave a passwd/group entry. This runs only on the branch where
+        the account did NOT exist before this call, so whatever exists now is ours to remove: never touches a pre-existing account."""
+        try:
+            self.cfg.getpwnam(name)
+        except KeyError:
+            pass
+        else:
+            self._ok(["userdel", "--remove", name])
+        if self._group_exists(name):
+            self._ok(["groupdel", name])
 
     def _group_exists(self, g):
         try:
