@@ -72,3 +72,20 @@ test('wiring: no unconditional connect in enterSeatMode; Reconnect sets go; choo
     // Add Monitor windows do not share the flow
     assert.ok(/connect\("virtual"\);\s*\}/.test(SRC));
 });
+
+test('hint: checking until the probe settles; a null/failed/timed-out probe settles to an explicit message', () => {
+    const none = ctx.localLoginAdvice(null);                 // what a timeout or failure resolves to
+    assert.strictEqual(ctx.seatChooserHint(none, false), ctx.SEAT_HINT_CHECKING);
+    assert.ok(/^Checking/.test(ctx.SEAT_HINT_CHECKING));
+    const settled = ctx.seatChooserHint(none, true);
+    assert.ok(/Couldn.t tell who is signed in on this computer.s screen/.test(settled) && /pick the source you want/.test(settled));
+    assert.notStrictEqual(settled, ctx.SEAT_HINT_CHECKING);
+    // real advice wins in both states
+    const a = ctx.localLoginAdvice({ ok: true, active_graphical_sessions: 1, active_graphical_users: ['eddie'] });
+    assert.strictEqual(ctx.seatChooserHint(a, true), a.text);
+    // main window's choice stays preselected when settled with nothing
+    assert.strictEqual(ctx.seatPreselect(none, 'virtual', ['console', 'virtual']).value, 'virtual');
+    // wiring: the settled flag is set after the race resolves, and the chooser uses the helper
+    assert.ok(/seatAdvice = localLoginAdvice\(r\);\s*seatAdviceSettled = true;/.test(SRC));
+    assert.ok(/hint\.textContent = seatChooserHint\(seatAdvice, seatAdviceSettled\)/.test(SRC));
+});

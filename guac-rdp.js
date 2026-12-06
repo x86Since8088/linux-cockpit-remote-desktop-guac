@@ -1521,6 +1521,7 @@
     var seatSourceSync = null;        // set by enterSeatMode: re-reads $("target") into the picker + monitor visibility
     var seatAdvice = null;            // last localLoginAdvice() result
     var seatAdviceSeq = 0;
+    var seatAdviceSettled = false;    // the deskui-status probe has answered, failed or timed out
     function selkiesUsable() { return !!(window.GuacSelkiesUI && window.GuacSelkiesUI.usable && window.GuacSelkiesUI.usable()); }
     function currentSeatSource() {
         // selkiesOk=true: show the engine the user chose even before the Selkies probe has answered
@@ -1534,6 +1535,7 @@
             .then(function (r) {
                 if (seq !== seatAdviceSeq) return;
                 seatAdvice = localLoginAdvice(r);
+                seatAdviceSettled = true;
                 if (seatSourceSync) seatSourceSync();
                 if (seatChooserSync) seatChooserSync();
             });
@@ -1672,7 +1674,7 @@
                 sel.appendChild(o);
             });
             sel.value = want;
-            hint.textContent = seatAdvice && seatAdvice.text ? seatAdvice.text : "Checking who is signed in on this computer\u2019s screen\u2026";
+            hint.textContent = seatChooserHint(seatAdvice, seatAdviceSettled);
             note.textContent = pre.differs ? "The main window had " + (SEAT_SOURCES.filter(function (x) { return x.value === pre.requested; })[0] || {}).label + " selected." : "";
             f2.hidden = sel.value !== "console";
         }
@@ -2289,6 +2291,14 @@
         for (var i = 0; i < rec.length; i++)
             if (offered.indexOf(rec[i]) >= 0) return { value: rec[i], requested: req, differs: rec[i] !== req };
         return { value: req, requested: req, differs: false };
+    }
+    // The chooser's hint line: the advice when there is some; otherwise "checking" until the probe has settled
+    // (answered, failed or timed out), then a settled message so it never says "Checking" forever.
+    var SEAT_HINT_CHECKING = "Checking who is signed in on this computer\u2019s screen\u2026";
+    var SEAT_HINT_UNKNOWN = "Couldn\u2019t tell who is signed in on this computer\u2019s screen \u2014 pick the source you want.";
+    function seatChooserHint(advice, settled) {
+        if (advice && advice.text) return advice.text;
+        return settled ? SEAT_HINT_UNKNOWN : SEAT_HINT_CHECKING;
     }
     // TESTHOOK:SEATCHOOSER:END
     var greeterFollowArmed = false;

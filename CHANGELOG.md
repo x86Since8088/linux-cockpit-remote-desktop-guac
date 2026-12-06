@@ -16,6 +16,7 @@
   `edy_rdp_selkies_<uid>` sink and log-off. Ours solid, stock dashed. The view dims the relay, firewall rule, guacd and both other lanes. The prose
   says Selkies uses the same Cockpit connection to a UNIX socket and never opens a TCP port, and a Pop-outs section explains the chooser. The SVG
   viewBox grew to 860 x 768; the header comment lists the new grid.
+- The chooser's hint settles: if the who-is-signed-in probe fails or times out it says "Couldn't tell who is signed in on this computer's screen — pick the source you want." instead of "Checking…" forever; the main window's source stays preselected.
 - Tests: `tests/js/popout_chooser.test.js` (auto-connect vs chooser, `go` flag handling, preselection); `popout_reconnect_modal.test.js` covers the
   Reconnect URL.
 
