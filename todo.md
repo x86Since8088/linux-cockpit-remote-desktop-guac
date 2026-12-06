@@ -17,13 +17,14 @@ do. Memory only points here.
 ## Owner decisions
 
 ## Live verification still owed
-- **Selkies runs in the user's own login session (1.13.0.20261205, not deployed).** After deploy (restart `edy-rdp-selkies-broker.service`;
-  the relay is unchanged) live-verify as the owner: **Steam** (snap) starts and tracks its process, **Ptyxis** opens a working shell,
-  **`sudo`** works in a terminal, `xdg-document-portal` no longer logs a failed `fusermount3`, `systemctl --user is-system-running` and
-  `systemd-run --user --scope true` answer inside the desktop, and games get more than the old 150%/2G/1024 (defaults are now unlimited CPU/memory,
-  TasksMax 16384). Also check: no stray `linger` left after End session for a user who had no login, and note the accepted catch (a
-  single-instance app already open on the local GNOME desktop opens THERE). Optional follow-up: expose Selkies' `--session` desktop choice
-  (xfce/plasma/startlxqt) beyond today's `EDY_RDP_SELKIES_SESSION=desktop|<program>`.
+- **Selkies runs in the user's own login session (1.13.0.20261205, DEPLOYED on edt1 2026-12-06 00:09; broker restarted, relay
+  untouched).** Verified live 2026-12-06 in the desktop's own environment (DISPLAY=:2, the real `/run/user/1000/bus`, unit in
+  `user@1000.service/app.slice`, NoNewPrivs 0): `systemd-run --user --scope true` OK, a snap (`firefox --version`) runs (snap tracking
+  works), `sudo` reaches its password prompt, Ptyxis runs a shell; End session left no linger change (eddie and cptest were lingering
+  since September; no broker marker). Still owed, as the owner: launch **Steam** and a game from the Selkies desktop (CPU/memory now
+  unlimited, TasksMax 16384), and check that `xdg-document-portal` no longer logs a failed `fusermount3`. Accepted catch: a
+  single-instance app already open on the local GNOME desktop opens THERE. Optional follow-up: expose Selkies' `--session` desktop
+  choice (xfce/plasma/startlxqt) beyond today's `EDY_RDP_SELKIES_SESSION=desktop|<program>`.
 Live run 2026-12-05 (Playwright, `cockpit-e2e/tests/live-2026-12-05.spec.js`, user `cptest`, password in
 `~/.config/cockpit-e2e/cptest.pass`; screenshots `cockpit-e2e/artifacts/live-2026-12-05/`): 8 passed, 1 failed. The RDP test
 credential the old `guac-rdp.spec.js` read (`rdplocal`, from a /tmp scratchpad) was lost at the reboot, so every check that
