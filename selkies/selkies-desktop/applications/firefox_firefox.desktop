@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Firefox
+GenericName=Web Browser
+Comment=Fast and private browser (Selkies profile)
+Keywords=Internet;WWW;Browser;Web;Explorer;
+Exec=@LIBEXEC@/edy-rdp-selkies-firefox %u
+Terminal=false
+Icon=/snap/firefox/current/default256.png
+StartupWMClass=firefox_firefox
+Categories=GNOME;GTK;Network;WebBrowser;
+MimeType=application/json;application/pdf;application/rdf+xml;application/rss+xml;application/x-xpinstall;application/xhtml+xml;application/xml;audio/flac;audio/ogg;audio/webm;image/avif;image/gif;image/jpeg;image/png;image/svg+xml;image/webp;text/html;text/xml;video/ogg;video/webm;x-scheme-handler/chrome;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/mailto;
+StartupNotify=true
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Exec=@LIBEXEC@/edy-rdp-selkies-firefox --new-window %u
+Name=New Window
+
+[Desktop Action new-private-window]
+Exec=@LIBEXEC@/edy-rdp-selkies-firefox --private-window %u
+Name=New Private Window

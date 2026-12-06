@@ -1,3 +1,19 @@
+## 1.13.8.20261206 - 2026-12-06
+
+- **Snap apps no longer open on the physical GNOME screen from the Selkies desktop.** `selkies session` does not pass the `WAYLAND_DISPLAY` sentinel
+  through to `selkies-desktop`, and the snap gnome `desktop-launch` then defaulted to `wayland-0` and overrode our X11 toolkit variables. The `run`
+  phase of `selkies/edy-rdp-selkies-start.sh` now exports `DISABLE_WAYLAND=1` (the launcher skips its wayland detection when it is non-empty); the
+  comments are corrected, the sentinel stays. The start-script test asserts the export. The KDE snap launcher (`desktop-launch6`) uses the same variable.
+- **Firefox opens INSIDE the Selkies desktop with its own profile.** New libexec wrapper `edy-rdp-selkies-firefox` (finds `/snap/bin/firefox`, else
+  `firefox`; creates the profile `selkies` once, guarded by a `Name=selkies` check of profiles.ini; runs `firefox -P selkies "$@"`). It gives the snap a copy
+  of the Selkies X cookie in its own data dir (the snap cannot read `$XDG_RUNTIME_DIR/Xauthority`). Not `--new-instance`: that made a second launch fail
+  with "Firefox is already running"; plain `-P selkies` starts the selkies instance and later launches open a window in it, and never reach the physical
+  Firefox. A same-id `firefox_firefox.desktop` in the Selkies-only data dir shadows the snap entry only inside Selkies (menu, favorites, xdg-open).
+- **"Log off remote desktop" is pinned to the panel.** `run` adds `edy-rdp-selkies-logoff` to `launchers = ...` in `~/.config/selkies-desktop/config`
+  (appended to the user's own value, added if absent, untouched if present; an unparseable value becomes just the Log off launcher). The
+  `SELKIES_DESKTOP_LAUNCHERS` variable is not used: `selkies session` does not hand it to the panel.
+- **GNOME Settings and Shell Extensions are hidden inside the Selkies desktop** (same-id `NoDisplay=true` entries in the Selkies-only data dir).
+
 ## 1.13.7.20261206 - 2026-12-06
 
 - **Pop-out uses the existing Session modal instead of its own chooser.** The separate centered chooser (`#seatchooser`, with its code, CSS and

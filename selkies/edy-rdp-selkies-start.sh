@@ -66,6 +66,46 @@ audio_unload_stale() {
     return 0
 }
 
+# BEGIN pin_logoff_launcher
+# pin_logoff_launcher - put the "Log off remote desktop" button on the panel. The panel's quick-launch buttons come from
+# `launchers = id,id` in ~/.config/selkies-desktop/config (desktop-file ids, with or without .desktop; comma or space
+# separated; empty by default). The SELKIES_DESKTOP_LAUNCHERS variable does NOT reach the panel (selkies session
+# starts selkies-desktop with its own SELKIES_* set), so the config file is the mechanism. The user's own launchers
+# are kept: the id is appended to an existing value, added as a new line if there is none, and left alone if already
+# there. A value that is not a plain id list is replaced by just the Log off launcher. Runs before the panel starts
+# (the panel holds config.lock while it runs); best effort, never fatal. ENV override: EDY_RDP_SELKIES_LOGOFF_ID.
+pin_logoff_launcher() {
+    local id="${EDY_RDP_SELKIES_LOGOFF_ID:-edy-rdp-selkies-logoff}"
+    local dir="${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/selkies-desktop" f tmp line val new tok have found=0
+    f="$dir/config"
+    mkdir -p -- "$dir" 2>/dev/null || return 0
+    [[ -L "$f" ]] && return 0
+    tmp="$dir/.config.new.$$"; ( umask 022; : > "$tmp" ) 2>/dev/null || return 0
+    if [[ -f "$f" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" =~ ^[[:space:]]*launchers[[:space:]]*=(.*)$ ]]; then
+                found=1
+                val="${BASH_REMATCH[1]}"
+                val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+                new="$id"
+                if [[ "$val" =~ ^[A-Za-z0-9._@+,[:space:]-]*$ ]]; then
+                    have=0
+                    for tok in ${val//,/ }; do [[ "${tok%.desktop}" == "$id" ]] && have=1; done
+                    if (( have )); then new="$val"
+                    elif [[ -n "${val//[, ]/}" ]]; then new="${val%"${val##*[![:space:],]}"},$id"; fi
+                fi
+                line="launchers = $new"
+            fi
+            printf '%s\n' "$line" >> "$tmp"
+        done < "$f"
+    fi
+    (( found )) || printf 'launchers = %s\n' "$id" >> "$tmp"
+    chmod 0644 -- "$tmp" 2>/dev/null || true
+    mv -f -- "$tmp" "$f" 2>/dev/null || rm -f -- "$tmp"
+    return 0
+}
+# END pin_logoff_launcher
+
 case "$phase" in
   prepare)
     uid_policy "$uid" || exit 2
@@ -143,8 +183,14 @@ case "$phase" in
     export EDY_RDP_SELKIES_INVOCATION="${INVOCATION_ID:-}"      # lets `reap` find what escaped the cgroup
     # X11 ONLY. The user's runtime directory also holds the PHYSICAL GNOME session's wayland-0 socket, and
     # libwayland falls back to that default name when WAYLAND_DISPLAY is unset, so a GTK4/libadwaita app
-    # (Ptyxis, Resources) would open on the host's monitor. Force every toolkit to X11 and point
-    # WAYLAND_DISPLAY at a path that is never a socket: a raw libwayland client then fails instead of reaching wayland-0.
+    # (Ptyxis, Resources) would open on the host's monitor. Force every toolkit to X11. `selkies session` does NOT
+    # pass WAYLAND_DISPLAY through to the desktop (selkies-desktop has none; GDK_BACKEND and XDG_SESSION_TYPE do
+    # survive), so the toolkit variables plus DISABLE_WAYLAND are what keep apps on X11. The WAYLAND_DISPLAY sentinel
+    # below (a path that is never a socket) is kept: harmless, and it protects raw libwayland clients if Selkies changes.
+    # DISABLE_WAYLAND: the snapcraft gnome/kde desktop-launch (snap apps such as LibreOffice) defaults wdisplay=wayland-0,
+    # finds $XDG_RUNTIME_DIR/../wayland-0 and exports GDK_BACKEND=wayland, QT_QPA_PLATFORM=wayland-egl and
+    # WAYLAND_DISPLAY=wayland-0, overriding the X11 settings; it skips all of that when DISABLE_WAYLAND is non-empty.
+    export DISABLE_WAYLAND=1
     export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb SDL_VIDEODRIVER=x11 MOZ_ENABLE_WAYLAND=0 \
            ELECTRON_OZONE_PLATFORM_HINT=x11 CLUTTER_BACKEND=x11 XDG_SESSION_TYPE=x11
     nowl="$rt/edy-rdp-selkies-no-wayland"
@@ -174,6 +220,7 @@ case "$phase" in
             fi
         fi
     fi
+    pin_logoff_launcher || true
     exec "$BIN" session --host "${sess[@]}" \
       --mode=websockets --enable-dual-mode=false \
       --use-cpu=true --encoder=h264enc \

@@ -73,6 +73,7 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
          selkies/edy_rdp_selkies_broker.py:edy_rdp_selkies_broker.py
          selkies/edy-rdp-selkies-start.sh:edy-rdp-selkies-start
          selkies/edy-rdp-selkies-logoff.py:edy-rdp-selkies-logoff
+         selkies/edy-rdp-selkies-firefox.sh:edy-rdp-selkies-firefox
          depcheck/edy-rdp-depsnapshot.py:edy-rdp-depsnapshot
          selfupdate/edy-rdp-selfupdate-apply.py:edy-rdp-selfupdate-apply
          selfupdate/edy-rdp-selfupdate-rollback.py:edy-rdp-selfupdate-rollback)
@@ -128,7 +129,13 @@ SYSFILES=(systemd/edy-rdp-tmpfiles.conf:/usr/lib/tmpfiles.d/edy-rdp.conf
           systemd/edy-rdp-selkies.user.service:/usr/lib/systemd/user/edy-rdp-selkies.service
           # "Log off remote desktop": in a data dir ONLY the Selkies desktop puts on XDG_DATA_DIRS, never
           # in /usr/share/applications (it must not appear in the physical GNOME menu).
-          selkies/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop:/usr/share/edy-rdp/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop)
+          selkies/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop:/usr/share/edy-rdp/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop
+          # Same-id shadows (the dir is prepended to XDG_DATA_DIRS, so they apply ONLY inside the Selkies desktop):
+          # Firefox with its own profile (so it does not open in the physical Firefox), and GNOME Settings / Shell
+          # Extensions hidden (they configure the physical GNOME session).
+          selkies/selkies-desktop/applications/firefox_firefox.desktop:/usr/share/edy-rdp/selkies-desktop/applications/firefox_firefox.desktop
+          selkies/selkies-desktop/applications/org.gnome.Settings.desktop:/usr/share/edy-rdp/selkies-desktop/applications/org.gnome.Settings.desktop
+          selkies/selkies-desktop/applications/org.gnome.Shell.Extensions.desktop:/usr/share/edy-rdp/selkies-desktop/applications/org.gnome.Shell.Extensions.desktop)
 # Units of an OLDER payload that this one no longer ships (1.12.x ran the desktop as a system
 # template). Removed on install and uninstall so a stale template cannot start a private-bus desktop.
 OBSOLETE_UNITS=(edy-rdp-selkies@.service)
