@@ -6,35 +6,55 @@ and add a line when new open work appears. `docs/KNOWN_ISSUES.md` holds the per-
 do. Memory only points here.
 
 ## Deploy state
-- **edt1 runs 1.11.1.20261016**, deployed 2026-10-16 from `origin/main` 65bc67c (#44). Check with
-  `cat /opt/cockpit-guac-rdp/payload/VERSION` against `git show origin/main:VERSION`. The kept rollback payload is
-  `payload-1.11.0.20261016` (one step back: `ln -sfn payload-1.11.0.20261016 /opt/cockpit-guac-rdp/payload.new` and the rest
-  of the printed rollback). The 1.11.0 deploy had pruned `payload-1.10.10.20261015` because retention sorted names lexically;
-  #43 fixed that (`sort -rV`) and the 1.11.1 deploy proved it live, keeping 1.11.0 and pruning 1.9.3. A rollback to 1.10.10
-  itself means redeploying `dedc49b`.
-- Everything shipped is on main and live: I59 (#34-#36), I60 Logs… viewer (#37), I61 (#38), I62 (#39), I63 the Architecture tab
-  diagram, I64 dependency tracking + native-rollback-where-available (#42; rollback exercised in containers on dnf, apt, pacman
-  and zypper).
+- **edt1 runs 1.12.0.20261205** (`origin/main` 5daa09c, #55), payload deployed 2026-12-05 with `deploy.sh --with-selkies`. The
+  relay picked up the 1.12.0 code at the owner's host reboot (2026-12-05 10:12; PID-stable since). Selkies 2.3.0 was installed
+  10:30 (SHA-256 verified) and `edy-rdp-selkies.socket` is enabled. Check with `cat /opt/cockpit-guac-rdp/payload/VERSION`.
+  The kept rollback payload is `payload-1.11.10.20261129` (`ln -sfn payload-1.11.10.20261129 /opt/cockpit-guac-rdp/payload.new`
+  and the rest of the printed rollback).
+- Because the relay restarted on 1.12.0, every relay-side fix up to 1.12.0 is now LIVE (the clipboard I70-I78 and bridge
+  I85/I86 items below were waiting on that restart); see "Live verification still owed" for what has been click-tested.
 
 ## Owner decisions
 
 ## Live verification still owed
-- **I60 "Logs…" viewer (#37)**: unit-tested and deployed, but never click-tested in a live Cockpit session (main window or
-  pop-out). KNOWN_ISSUES I60 and the CHANGELOG record only the unit tests.
+Live run 2026-12-05 (Playwright, `cockpit-e2e/tests/live-2026-12-05.spec.js`, user `cptest`, password in
+`~/.config/cockpit-e2e/cptest.pass`; screenshots `cockpit-e2e/artifacts/live-2026-12-05/`): 8 passed, 1 failed. The RDP test
+credential the old `guac-rdp.spec.js` read (`rdplocal`, from a /tmp scratchpad) was lost at the reboot, so every check that
+needs a Guacamole/RDP session is BLOCKED until a test credential is re-provisioned to a durable 0600 file.
+- **I60 "Logs…" viewer (#37)**: browser trace view PASSED live (opens, filters, "All sessions" disabled for non-admins). The
+  server-journal view is still unverified (needs a connected session + superuser).
+- **Clipboard (I70-I78, bridge I85/I86)**: I76 PASSED live (per-scenario defaults, ticks persist across reload). I70-I75, I77,
+  I82, I85, I86 still need a live session.
 - **Desktop audio (I42/I59)**: I59 records `PULSE_SOURCE=auto` resolving to the real USB speaker, and I42 is still marked
   "live verification pending". An audible end-to-end check by the owner has never been recorded. See the pop-out autoplay item.
+  The live run could only confirm the Sound box defaults to off.
 
 ## Open code follow-ups
-- **Selkies streaming (1.12.0.20261205, optional, `docs/SELKIES.md`) is built and container-tested, NOT deployed anywhere.** Owed / open:
-  (a) the seccomp directives of `edy-rdp-selkies@.service` (`RestrictSUIDSGID`, `LockPersonality`, `RestrictAddressFamilies`) and the broker's `CapabilityBoundingSet` could not be exercised in the nested rootless-podman test container (its systemd refuses seccomp for `User=` units; the e2e runner neutralises exactly those three) - verify on a real host before relying on them;
-  (b0) clipboard through the sandboxed frame: `navigator.clipboard` and a secure context are present in the opaque-origin frame (measured), but the real permission prompt/delegation behaviour in Chrome/Firefox/Safari is not verified; the client's settings no longer persist (in-memory storage stand-ins);
-  (b) a live-host install (`deploy.sh --with-users --with-selkies`) and a click-test in the owner's real Cockpit have not been done;
+- **Selkies streaming (1.12.0.20261205, optional, `docs/SELKIES.md`) is LIVE on edt1 since 2026-12-05.** Verified live: the
+  broker probe answers usable, a session starts under its real-host hardening (MemoryMax 2G, TasksMax, UNIX socket only, no
+  seccomp/AppArmor denials from the unit; closes item (a)), the sandboxed frame (`allow-scripts` only) streams, resizes and
+  survives 30 s idle, End session stops `edy-rdp-selkies@<uid>` within 5 s, and no AUDIT line carries a secret. Open:
+  (b0) clipboard through the sandboxed frame: the UI has no clipboard control, and in headless Chromium sync did nothing in
+  either direction (click, Ctrl+V, focus, granted permissions). Harness limit or real defect is undecided; `selkies-core.js` gates
+  sync on `document.hasFocus()` and a clipboard-read permission query. Needs a headed check in a real browser;
+  (b1) NEW: two Cockpit logins of the same uid share one Selkies session (same public handle) and fight for the primary client
+  ("KILL: a new primary client connected", attach/detach ping-pong in the audit). Decide: refuse a second attach, take over
+  cleanly with a notice, or allow a viewer role;
+  (b2) NEW: the frame logs CSP refusals on every load for the Inter font files (`font-src data:`), `manifest.json`, self-fetches
+  of `index.html` and `api/websockets`; only the `api/status` probe refusals are documented as expected. Allow or stub the fonts
+  and silence the rest. Also "Error initializing Playback AudioWorklet" (audio is off in v1; harmless, but noisy);
   (c) the Selkies session is not listed in the Active Sessions tab and has no Terminate row (the broker has `list`/`stop` by public handle for it; no UI yet);
   (d) unproven: GPU/NVENC, audio (deliberately off), mobile browsers, Firefox/Safari clipboard prompts, many concurrent sessions per host, long runs, a slow link; the desktop is ephemeral (lives in the unit);
   (e) file transfer, the Apps panel and sharing are off; turning any on needs the `/api/*` fetch shim over `http-stream2` channels (not built);
   (f) Xvfb also listens on an abstract X socket reachable by other local users; the per-session Xauthority cookie in the user's 0700 runtime dir is what protects it (Selkies' own `-nolisten tcp -auth`), not the network namespace;
-  (g) refreshing `selkies-web/` when the pin moves is manual (`selkies/edy-rdp-selkies-client-refresh.py`), and the shipped 1.8 MB client is MPL-2.0 third-party content;
-  (h) found on the way, not fixed: `hardening/org.gnome.RemoteDesktop.handover.conf` has `--` inside an XML comment (line 13), which is not well-formed XML; Selkies' bundled dbus-daemon logs a parse error for it from `/etc/dbus-1/system.d` and the system dbus may reject the file too (pre-existing; worth a one-line fix in its own PR).
+  (g) refreshing `selkies-web/` when the pin moves is manual (`selkies/edy-rdp-selkies-client-refresh.py`), and the shipped 1.8 MB client is MPL-2.0 third-party content.
+- **I5 handover D-Bus hardening has NEVER been in effect (found 2026-12-05).** `hardening/org.gnome.RemoteDesktop.handover.conf`
+  has `--` inside its XML comment (line 13), so the system bus rejects the whole file at every boot (journal: "not well-formed
+  (invalid token)" from dbus-daemon); it has been broken since 1.0.0, and the live handover has always run on the stock policy.
+  Do NOT just fix the comment: that would activate its `<policy context="default">` send-denies to the Handover and Dispatcher
+  names for every user, which were never exercised live and may block the legitimate per-user handover (3390 Remote Login).
+  Owed: check the denies against the stock grd policy and the actual senders (greeter DynamicUser, user-session handover
+  daemon), fix the XML, then deploy only together with a live 3390 login test.
 - **First-run cleanup (1.11.11.20261205, this PR) left these author-specific items on purpose:** `docs/KNOWN_ISSUES.md`, `docs/AUDIO.md`, `docs/CVE.md`, `docs/COMPATIBILITY.md`, `patches/` and code comments are the project's own dev log and still name `edt1`; the `.orig-edt1` stock-backup file name is functional (install.sh, the Self Tests panel and patches/README.md must change together if it is ever renamed). The LICENSE copyright line uses the owner's GitHub handle because no holder is named anywhere; confirm or replace it.
 - **Clipboard page fixes (I70-I78, 1.11.6.20261127) are not deployed or live-verified in a real Cockpit session.** Owed: confirm
   `clipboard-encoding=UTF-8` reaches guacd for wayland-vnc through the relay allow-list (I82), tick/untick the Clipboard box per scenario and check it is
