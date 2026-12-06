@@ -121,7 +121,7 @@
         f.className = "selkies-frame"; f.id = "selkies-frame";
         f.title = "Selkies desktop";
         f.setAttribute("sandbox", "allow-scripts");
-        f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen");
+        f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen; autoplay");
         f.setAttribute("referrerpolicy", "no-referrer");
         msgListener = function (ev) {
             // strict: from THIS frame's window, whose opaque origin serialises as "null", with THIS nonce, once

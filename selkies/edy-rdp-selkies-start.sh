@@ -12,14 +12,19 @@
 #            for that ONE uid (u:<uid>:r--), in a root-owned directory. Selkies reads it (ACL), the
 #            broker reads it (owner), the user can neither replace nor rewrite it, and it is never an
 #            argument, an environment variable or a log line. Also writes <uid>.env (0644, root, NOT a
-#            secret): the two settings the user unit needs from .env (the user cannot read .env).
+#            secret): the three settings the user unit needs from .env (the user cannot read .env).
 #   run      (the user, from edy-rdp-selkies.service) exec Selkies in WebSocket mode with --host: it
 #            shares THIS login's runtime directory and buses (XDG_RUNTIME_DIR=/run/user/<uid>, the
 #            real session bus) instead of starting a private bus, and listens on a UNIX socket in that
 #            runtime directory. Every feature v1 does not use is switched OFF here, on the command
-#            line, so a changed Selkies default cannot switch one back on.
+#            line, so a changed Selkies default cannot switch one back on. Audio (EDY_RDP_SELKIES_AUDIO=on,
+#            the default) goes through a PRIVATE null sink edy_rdp_selkies_<uid> created in the user's
+#            Pulse server: PULSE_SINK points everything the desktop launches at it and only its
+#            .monitor is captured, so the host's speakers and default sink are never involved. If that
+#            sink cannot be made, audio is off (never the default monitor).
 #   reap     (the user, ExecStopPost) kill what the desktop started OUTSIDE the unit's cgroup
-#            (snap apps and `systemd-run --user --scope` shells live in their own scopes).
+#            (snap apps and `systemd-run --user --scope` shells live in their own scopes), then unload
+#            the private audio sink.
 #   cleanup  (root, from the broker) remove the password and settings files.
 set -euo pipefail
 
@@ -31,6 +36,7 @@ RUNTIME_ROOT="${EDY_RDP_SELKIES_RUNTIME_ROOT:-/run/user}"                 # like
 pwfile="$SECRET_DIR/$uid.pw"
 envfile="$SECRET_DIR/$uid.env"
 SOCK_NAME=edy-rdp-selkies.sock
+AUDIO_SINK="edy_rdp_selkies_$uid"
 RELAY_USER=edy-relay
 
 # uid_policy UID - exit 2 with "denied" unless UID is a real login account.
@@ -48,9 +54,23 @@ uid_policy() {
     return 0
 }
 
+# audio_unload_stale - unload every module-null-sink of THIS uid's private sink (matched by its sink_name
+# argument, exact token), best effort and bounded. Never touches any other module or the default sink.
+audio_unload_stale() {
+    command -v pactl >/dev/null 2>&1 || return 0
+    local id name args
+    while IFS=$'\t' read -r id name args; do
+        [[ "$name" == module-null-sink ]] || continue
+        case " $args " in *" sink_name=$AUDIO_SINK "*) timeout 5 pactl unload-module "$id" >/dev/null 2>&1 || true ;; esac
+    done < <(timeout 5 pactl list short modules 2>/dev/null || true)
+    return 0
+}
+
 case "$phase" in
   prepare)
     uid_policy "$uid" || exit 2
+    audio="${EDY_RDP_SELKIES_AUDIO:-on}"                       # strict, before anything is written
+    [[ "$audio" == on || "$audio" == off ]] || { echo "bad EDY_RDP_SELKIES_AUDIO (on|off)" >&2; exit 2; }
     umask 077
     command -v setfacl >/dev/null 2>&1 || { echo "setfacl (package acl) is required" >&2; exit 3; }
     install -d -m 0755 -o root -g root -- "$SECRET_DIR"
@@ -61,14 +81,14 @@ case "$phase" in
         rm -f -- "$tmp"; echo "could not set the per-uid ACL on the password file" >&2; exit 3
     fi
     mv -f -- "$tmp" "$pwfile"
-    # The user unit cannot read .env: hand it the two non-secret settings it needs. Values are
+    # The user unit cannot read .env: hand it the three non-secret settings it needs. Values are
     # validated here (no quote, backslash or newline can reach an EnvironmentFile line).
     bin="${EDY_RDP_SELKIES_BIN:-/opt/selkies/bin/selkies}"
     sess="${EDY_RDP_SELKIES_SESSION:-desktop}"
     [[ "$bin" =~ ^/[A-Za-z0-9_./+-]+$ ]] || { echo "bad EDY_RDP_SELKIES_BIN" >&2; exit 2; }
     [[ "$sess" =~ ^[A-Za-z0-9_./\ -]+$ ]] || { echo "bad EDY_RDP_SELKIES_SESSION" >&2; exit 2; }
     tmp="$(mktemp -p "$SECRET_DIR" ".env.XXXXXX")"
-    printf 'EDY_RDP_SELKIES_BIN="%s"\nEDY_RDP_SELKIES_SESSION="%s"\n' "$bin" "$sess" > "$tmp"
+    printf 'EDY_RDP_SELKIES_BIN="%s"\nEDY_RDP_SELKIES_SESSION="%s"\nEDY_RDP_SELKIES_AUDIO="%s"\n' "$bin" "$sess" "$audio" > "$tmp"
     chown root:root -- "$tmp"; chmod 0644 -- "$tmp"
     mv -f -- "$tmp" "$envfile"
     ;;
@@ -81,6 +101,7 @@ case "$phase" in
     # ones that escaped the cgroup (snap scopes, systemd-run --scope shells) are found by it.
     # Best effort: a program that scrubs its environment (snap-confine does for some variables)
     # is not found, and a dbus-activated service (it gets the user manager's environment) is not ours.
+    audio_unload_stale                                          # the private sink goes with the desktop (best effort)
     inv="${INVOCATION_ID:-}"
     [[ -n "$inv" ]] || exit 0
     want="EDY_RDP_SELKIES_INVOCATION=$inv"
@@ -103,7 +124,9 @@ case "$phase" in
     [[ "$(id -u)" == "$uid" ]] || { echo "must run as uid $uid" >&2; exit 2; }
     BIN="${EDY_RDP_SELKIES_BIN:-/opt/selkies/bin/selkies}"
     SESSION="${EDY_RDP_SELKIES_SESSION:-desktop}"
+    AUDIO="${EDY_RDP_SELKIES_AUDIO:-on}"
     [[ "$SESSION" =~ ^[A-Za-z0-9_./\ -]+$ ]] || { echo "bad EDY_RDP_SELKIES_SESSION" >&2; exit 2; }
+    [[ "$AUDIO" == on || "$AUDIO" == off ]] || { echo "bad EDY_RDP_SELKIES_AUDIO (on|off)" >&2; exit 2; }
     [[ -x "$BIN" ]] || { echo "selkies not installed ($BIN)" >&2; exit 3; }
     [[ -r "$pwfile" ]] || { echo "password file missing" >&2; exit 3; }
     # THE USER'S OWN LOGIN SESSION: the real runtime directory and the real session bus, so snap
@@ -121,13 +144,32 @@ case "$phase" in
     sock="$rt/$SOCK_NAME"
     rm -f -- "$sock"                                            # a stale socket of a crashed run
     if [[ "$SESSION" == desktop ]]; then sess=(--desktop); else sess=(--session "$SESSION"); fi
+    # Audio: a private null sink in the user's Pulse server; ONLY its monitor is ever captured. On any
+    # failure audio stays off. The default sink / default monitor / a physical device are never used.
+    audio_args=(--audio-enabled=false)
+    if [[ "$AUDIO" == on ]]; then
+        if ! command -v pactl >/dev/null 2>&1; then
+            echo "edy-rdp-selkies: audio off: pactl not found" >&2
+        elif ! timeout 5 pactl info >/dev/null 2>&1; then
+            echo "edy-rdp-selkies: audio off: no sound server answers" >&2
+        else
+            audio_unload_stale
+            if timeout 5 pactl load-module module-null-sink "sink_name=$AUDIO_SINK" \
+                   "sink_properties=device.description=Remote_desktop_(Selkies)" >/dev/null 2>&1; then
+                export PULSE_SINK="$AUDIO_SINK"
+                audio_args=(--audio-enabled=true --audio-on-start=true "--audio-device-name=$AUDIO_SINK.monitor")
+            else
+                echo "edy-rdp-selkies: audio off: could not create the private sink $AUDIO_SINK" >&2
+            fi
+        fi
+    fi
     exec "$BIN" session --host "${sess[@]}" \
       --mode=websockets --enable-dual-mode=false \
       --use-cpu=true --encoder=h264enc \
       --unix-socket="$sock" \
       --enable-basic-auth=true --basic-auth-user=edy --basic-auth-password-file="$pwfile" \
       --enable-resize=true --enable-clipboard=true \
-      --audio-enabled=false --microphone-enabled=false \
+      "${audio_args[@]}" --microphone-enabled=false \
       --webcam-enabled=false --gamepad-enabled=false --uinput-gamepad=false --publish-input-devices=false \
       --printing-enabled=false --file-transfers=none \
       --command-enabled=false \

@@ -195,6 +195,11 @@ EDY_RDP_SELKIES_TASKS_MAX=16384
 # What the session runs: "desktop" = Selkies' own lightweight desktop shell (panel, taskbar, file
 # manager; NOT GNOME), or the name of one application to show alone (for example xterm).
 EDY_RDP_SELKIES_SESSION=desktop
+# Desktop sound: on|off. "on" plays everything the desktop launches into a private per-session Pulse sink
+# (edy_rdp_selkies_<uid>) and streams only that sink to the browser; the host's speakers and default sink are not
+# used. If the sink cannot be created the desktop starts silent. Caveat: an app already running on the user's local
+# GNOME desktop (single-instance, e.g. Steam) plays on the host's speakers, not into the stream.
+EDY_RDP_SELKIES_AUDIO=on
 # The Selkies executable (the package installs it here).
 EDY_RDP_SELKIES_BIN=/opt/selkies/bin/selkies
 

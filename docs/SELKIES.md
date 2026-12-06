@@ -14,7 +14,7 @@ without it the field does not appear and nothing here runs.
   stay Guacamole-only. For them the field is shown disabled with the reason "Selkies is only offered for the
   Isolated desktop; this session uses Guacamole."
 - Software encoding only (no GPU/NVENC), WebSocket mode only (never WebRTC or dual mode: no UDP, no TURN, no
-  ICE), no audio in v1.
+  ICE), audio only through a private per-session sink (since 1.13.1).
 - Third-party code: Selkies is MPL-2.0 (https://github.com/selkies-project/selkies). The plugin pins release
   **2.3.0**.
 
@@ -161,15 +161,26 @@ none of that: verified on edt1 as root under exactly the broker's capability set
 
 **Selkies' own bus.** `selkies session --host` (Selkies 2.3.0: "share the host's runtime directory, buses, and sound server instead of
 starting the session's own") is passed by `edy-rdp-selkies-start run`; `DBUS_SESSION_BUS_ADDRESS` is also set explicitly and the
-script refuses to run unless `XDG_RUNTIME_DIR` is `/run/user/<uid>` and `$XDG_RUNTIME_DIR/bus` exists. Audio stays off
-(`--audio-enabled=false`), so the shared sound server is never captured. The user manager's environment can carry the DISPLAY of the
+script refuses to run unless `XDG_RUNTIME_DIR` is `/run/user/<uid>` and `$XDG_RUNTIME_DIR/bus` exists. Audio goes through a
+private null sink (see "Audio" below), so the host's sound output is never captured. The user manager's environment can carry the DISPLAY of the
 user's local desktop: `run` unsets `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `SESSION_MANAGER` and the `XDG_SESSION_*`/GNOME session
 variables so nothing started in the stream opens on the local screen.
 
+**Audio (since 1.13.1).** `--host` shares the user's real PipeWire-pulse server, whose default sink is the physical output, so
+audio is never captured from the default. With `EDY_RDP_SELKIES_AUDIO=on` (default) `run` unloads any stale `module-null-sink`
+named `edy_rdp_selkies_<uid>`, loads a fresh one ("Remote desktop (Selkies)"), exports `PULSE_SINK=edy_rdp_selkies_<uid>` so
+everything the desktop launches plays into it, and passes `--audio-device-name=edy_rdp_selkies_<uid>.monitor`. If `pactl` is
+missing, no sound server answers or the module will not load, one line goes to stderr and the desktop starts with
+`--audio-enabled=false`; it never falls back to the default monitor or a physical device. `reap` (ExecStopPost) unloads the
+module by sink name. The host default sink is never changed. **Caveat:** an app already running on the user's local GNOME
+desktop (single-instance, e.g. Steam) hands off to that instance and plays on the host's speakers, not into Selkies.
+The iframe carries `allow="autoplay"`; the client still needs a click in its own document to start its AudioContext.
+Microphone stays off.
+
 **Who runs what.** The password and settings files need root, which a user unit does not have, so the broker (root) runs
 `edy-rdp-selkies-start prepare <uid>` before the start and `cleanup` after the stop (it used `ExecStartPre=+`/`ExecStopPost=+` before).
-`prepare` also writes `/run/edy-rdp-selkies-secret/<uid>.env` (root-owned, 0644, not a secret: just `EDY_RDP_SELKIES_BIN` and
-`EDY_RDP_SELKIES_SESSION`, because the user cannot read `.env`). The broker unit gained `RuntimeDirectory=edy-rdp-selkies-secret`
+`prepare` also writes `/run/edy-rdp-selkies-secret/<uid>.env` (root-owned, 0644, not a secret: just `EDY_RDP_SELKIES_BIN`,
+`EDY_RDP_SELKIES_SESSION` and `EDY_RDP_SELKIES_AUDIO`, because the user cannot read `.env`). The broker unit gained `RuntimeDirectory=edy-rdp-selkies-secret`
 (0755, preserved across a broker restart), `StateDirectory=edy-rdp-selkies`, `ProtectHome=read-only` instead of `yes` (which hides
 `/run/user`), and `EDY_RDP_SELKIES_START=` (the helper path). It stays a hardened system service with `CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH`.
 
@@ -222,7 +233,8 @@ Flags turned **off** for v1 (explicit on the command line so a changed upstream 
 | flag | why |
 |---|---|
 | `--mode=websockets --enable-dual-mode=false` | WebSocket over Cockpit's HTTPS only; no WebRTC, no UDP, no ICE/TURN, no mode switch in the UI |
-| `--audio-enabled=false --microphone-enabled=false` | no audio in v1 (smaller surface; Pulse is not exposed) |
+| `--audio-enabled=true --audio-on-start=true --audio-device-name=edy_rdp_selkies_<uid>.monitor` (or `--audio-enabled=false` when `EDY_RDP_SELKIES_AUDIO=off` or the sink cannot be made) | desktop sound from the private per-session sink only, never the default monitor |
+| `--microphone-enabled=false` | no microphone uplink |
 | `--webcam-enabled=false` | no camera uplink |
 | `--gamepad-enabled=false --uinput-gamepad=false --publish-input-devices=false` | no gamepads, no `/dev/uinput`, no evdev mirroring |
 | `--printing-enabled=false` | no CUPS print queue handed to the browser |
@@ -297,7 +309,7 @@ Users must be in group `cockpit-guac-rdp`, like the rest of the plugin.
 
 Settings (`.env`, see `.envdefault`): `EDY_RDP_SELKIES_AUTH_TTL`, `EDY_RDP_SELKIES_IDLE_TTL`,
 `EDY_RDP_SELKIES_CPU_QUOTA`, `EDY_RDP_SELKIES_MEMORY_MAX`, `EDY_RDP_SELKIES_TASKS_MAX`, `EDY_RDP_SELKIES_SESSION` (`desktop` or one program),
-`EDY_RDP_SELKIES_BIN`. Apply with `systemctl restart edy-rdp-selkies-broker.service`.
+`EDY_RDP_SELKIES_AUDIO` (`on`|`off`, default `on`), `EDY_RDP_SELKIES_BIN`. Apply with `systemctl restart edy-rdp-selkies-broker.service`.
 
 ## Tests
 
@@ -314,5 +326,5 @@ Settings (`.env`, see `.envdefault`): `EDY_RDP_SELKIES_AUTH_TTL`, `EDY_RDP_SELKI
 ## Known limits
 
 See `todo.md`: the Selkies session does not
-appear in the Active Sessions tab yet; file transfer/apps/sharing/audio are deliberately off; mobile browsers,
+appear in the Active Sessions tab yet; file transfer/apps/sharing are deliberately off (audio: private sink, live check pending); mobile browsers,
 GPU encoding and many concurrent sessions per host are unproven; the desktop is ephemeral.

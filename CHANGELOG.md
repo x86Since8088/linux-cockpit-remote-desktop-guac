@@ -1,3 +1,14 @@
+## 1.13.1.20261206 - 2026-12-06
+
+Desktop audio for the Selkies desktop, through a **private per-session sink**. Start script, settings validation, docs; relay and broker unchanged.
+
+- **New setting `EDY_RDP_SELKIES_AUDIO=on|off`** (default `on`; validated strictly in `lib/edy-rdp-env.sh` and in `prepare`, carried to the user unit through `/run/edy-rdp-selkies-secret/<uid>.env`).
+- **`run`** unloads any stale `module-null-sink` named `edy_rdp_selkies_<uid>`, loads a new one, exports `PULSE_SINK` so everything the desktop launches plays into it, and starts Selkies with `--audio-enabled=true --audio-on-start=true --audio-device-name=edy_rdp_selkies_<uid>.monitor`. The microphone stays off.
+- **Fail safe:** no `pactl`, no answering sound server or a failed module load logs one line and starts with `--audio-enabled=false`. The default sink's monitor or a physical device is never captured; the host default sink is never changed. All `pactl` calls run under `timeout`.
+- **`reap`** (ExecStopPost) unloads the private sink by name.
+- The Selkies iframe gains `allow="autoplay"`.
+- **Caveat:** an app already running on the user's local GNOME desktop (single-instance, e.g. Steam) plays on the host's speakers, not into Selkies.
+
 ## 1.13.0.20261205 - 2026-12-05
 
 The Selkies desktop now runs **inside the user's own login session**, like an SSH or RDP login (owner decision 2026-12-05, "Yes, like a login"). Broker, units, start script, installer and docs; **the relay (`edy-rdp-relay.service`) and all page code are unchanged**. A deploy restarts `edy-rdp-selkies-broker.service` only (and `deploy.sh --with-selkies` stops leftover `edy-rdp-selkies@*` desktops of 1.12.x).
