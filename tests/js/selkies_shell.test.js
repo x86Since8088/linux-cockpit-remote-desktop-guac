@@ -77,7 +77,8 @@ test("package CSP is as tight as the client allows", () => {
     assert.deepStrictEqual(d["default-src"], ["'none'"]);
     assert.ok(!d["script-src"].includes("'unsafe-inline'"), "no unsafe-inline for scripts");
     assert.ok(!d["script-src"].includes("'unsafe-eval'"), "measured: the client runs without eval");
-    assert.deepStrictEqual(d["script-src"].filter((x) => !/^'sha256-/.test(x)), ["blob:"]);
+    // 'wasm-unsafe-eval' is the one addition: the libopus codec is WebAssembly; it does not allow eval()
+    assert.deepStrictEqual(d["script-src"].filter((x) => !/^'sha256-/.test(x)).sort(), ["'wasm-unsafe-eval'", "blob:"]);
     assert.ok(d["style-src"].includes("'unsafe-inline'"), "styles keep unsafe-inline (documented, measured)");
     assert.ok(d["script-src"].some((x) => /^'sha256-/.test(x)));
     ["connect-src", "img-src", "media-src", "worker-src", "font-src"].forEach((k) =>
@@ -139,4 +140,33 @@ test("b2: the client's data: worklet URLs are decoded to source text; nothing el
     assert.strictEqual(shell.dataJsText("data:text/javascript,%E0%A4%A"), null, "malformed escapes do not throw");
     const core = fs.readFileSync(path.join(WEB, "selkies-core.js"), "utf8");
     assert.ok(/`data:text\/javascript;charset=utf-8,\$\{encodeURIComponent\(e\)\}`/.test(core), "the shipped client still builds worklets this way");
+});
+
+test("codec: the client's Opus worker URL becomes a blob: URL of the shipped codec, and its own import is rewritten", () => {
+    const info = JSON.parse(fs.readFileSync(path.join(WEB, "selkies-files.json"), "utf8"));
+    ["codecs/libopus-wasm/index.js", "codecs/libopus-wasm/libopus.generated.js", "codecs/libopus-wasm/LICENSE"].forEach((f) =>
+        assert.ok(info.sha256[f], f + " must be shipped and hash-listed"));
+    const mods = {};
+    info.modules.forEach((n) => { mods[n] = fs.readFileSync(path.join(WEB, n), "utf8"); });
+    assert.deepStrictEqual(shell.codecNames(mods).sort(), ["codecs/libopus-wasm/index.js", "codecs/libopus-wasm/libopus.generated.js"]);
+    // codecs are created first, so the client modules can name them
+    const urls = {};
+    shell.order(mods, shell.codecNames(mods)).forEach((n) => { urls[n] = "blob:null/" + n.length + n.replace(/\W/g, ""); });
+    assert.deepStrictEqual(shell.order(mods, shell.codecNames(mods)),
+        ["codecs/libopus-wasm/libopus.generated.js", "codecs/libopus-wasm/index.js"]);
+    const core = shell.rewrite("selkies-core.js", mods["selkies-core.js"], urls);
+    assert.ok(!/new URL\(`codecs\//.test(core), "the document.baseURI codec URL must be gone");
+    assert.ok(core.includes(JSON.stringify(urls["codecs/libopus-wasm/index.js"])));
+    const idx = shell.rewrite("codecs/libopus-wasm/index.js", mods["codecs/libopus-wasm/index.js"], urls);
+    assert.ok(idx.includes(urls["codecs/libopus-wasm/libopus.generated.js"]) && !/from "\.\//.test(idx.split("\n")[0]));
+});
+
+test("codec: an unknown codec name is left alone (a failure stays a failure, never a network URL)", () => {
+    const t = "return new URL(`codecs/other/index.js`,document.baseURI).href";
+    assert.strictEqual(shell.rewriteCodecUrls(t, { "codecs/libopus-wasm/index.js": "blob:x" }), t);
+});
+
+test("codec: the WebAssembly is inline in the shipped codec (no fetch, so connect-src stays blob:/data:)", () => {
+    const g = fs.readFileSync(path.join(WEB, "codecs", "libopus-wasm", "libopus.generated.js"), "utf8");
+    assert.ok(g.includes("function findWasmBinary(){return binaryDecode("), "binary must be embedded");
 });

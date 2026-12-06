@@ -9,6 +9,8 @@
   "assets/rolldown-runtime-Dl_DZoUm.js",
   "assets/src-Hvxy945c.js",
   "assets/vendor-bRiL22qC.js",
+  "codecs/libopus-wasm/index.js",
+  "codecs/libopus-wasm/libopus.generated.js",
   "selkies-core.js"
  ],
  "sha256": {
@@ -19,6 +21,10 @@
   "assets/src-Hvxy945c.js": "df245d05db07181e2abbbaf9946eea984a797982428ead2757b94c6fb4007af4",
   "assets/src-e5BndWGk.css": "b0808b45fa24cace852054bc2706bac7746bdb22f0fc1f7ca166bd750058213c",
   "assets/vendor-bRiL22qC.js": "886bdc43d9481ca56a8318293a462682b748d5592ecf8a641d90c1f362b3472c",
+  "codecs/libopus-wasm/LICENSE": "6ae2daf92d73e912aef033d56ce374df997ae0ad1d88ca9ef76f0c11123aae27",
+  "codecs/libopus-wasm/THIRD_PARTY_NOTICES.md": "e1aa9531a6cd740a76f54a06903d76dbec8b218307030c8444f2570932fafec8",
+  "codecs/libopus-wasm/index.js": "93122989104378742f0d3778402a62a9a4861db8fa0b1e586a2696973b57dc96",
+  "codecs/libopus-wasm/libopus.generated.js": "1f76829582c5bd882c323a5e9427f3e905fbda22ef328736c07e3a9a155f4250",
   "selkies-core.js": "a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa"
  },
  "styles": [

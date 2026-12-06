@@ -72,11 +72,24 @@
         entry.forEach(function (e) { visit(e, []); });
         return out;
     }
+    // The client's Opus decoder/encoder workers (blob: workers) `import()` a codec by an absolute URL the client
+    // builds from document.baseURI, e.g. new URL(`codecs/libopus-wasm/index.js`, document.baseURI).href. A real URL
+    // is refused (script-src allows only the shell hash and blob:), so such an expression is replaced with the
+    // blob: URL of that shipped codec file; the codec's own relative imports are rewritten like any module's.
+    var CODEC_URL_RE = /new URL\(\s*([`"'])(codecs\/[A-Za-z0-9_.\/-]+)\1\s*,\s*document\.baseURI\s*\)\.href/g;
+    function rewriteCodecUrls(text, urls) {
+        return text.replace(CODEC_URL_RE, function (all, q, name) {
+            return name in urls ? JSON.stringify(urls[name]) : all;
+        });
+    }
+    function codecNames(modules) {           // the shipped codec modules (not reachable from the entry scripts)
+        return Object.keys(modules).filter(function (n) { return /^codecs\//.test(n); });
+    }
     function rewrite(name, text, urls) {      // replace each relative specifier we know with its blob: URL
-        return text.replace(IMPORT_RE, function (all, pre, q, spec) {
+        return rewriteCodecUrls(text.replace(IMPORT_RE, function (all, pre, q, spec) {
             var t = resolve(name, spec);
             return t in urls ? pre + q + urls[t] + q : all;
-        });
+        }), urls);
     }
     var PATH_OK = /^\/api\/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?$/;
 
@@ -111,6 +124,7 @@
     }
 
     var api = { memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
+                rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
         if (typeof module !== "undefined" && module.exports) module.exports = api;
@@ -257,7 +271,9 @@
         document.title = "Selkies";
         window.__SELKIES_DEFER_INITIALIZATION = true;           // what the client's own index.html sets inline
         var urls = {};
-        order(modules, entry).forEach(function (n) {
+        // codecs first: the client modules refer to them by URL (rewriteCodecUrls); nothing imports them
+        order(modules, codecNames(modules)).concat(order(modules, entry)).forEach(function (n) {
+            if (n in urls) return;
             urls[n] = URL.createObjectURL(new Blob([rewrite(n, String(modules[n]), urls)], { type: "text/javascript" }));
         });
         for (var i = 0; i < entry.length; i++) await import(urls[entry[i]]);

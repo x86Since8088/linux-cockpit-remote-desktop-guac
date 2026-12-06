@@ -586,7 +586,13 @@ class DesktopUI:
         return None
 
     def _active_graphical_sessions(self):
-        """How many active, graphical user sessions exist right now -- the
+        scan = self._active_graphical_scan()
+        return None if scan is None else scan[0]
+
+    def _active_graphical_scan(self):
+        """(count, [user names]) of the active graphical sessions, or None when unknown.
+        The names feed only the pop-out's "who is signed in" hint (deskui-status).
+        How many active, graphical user sessions exist right now -- the
         desktops that a Stop would cut off -- or None when that could not be
         determined.
 
@@ -604,13 +610,14 @@ class DesktopUI:
         if rc != 0:
             return None
         n = 0
+        names = []
         for line in out.splitlines():
             parts = line.split()
             if not parts:
                 continue
             sid = parts[0]
             rc2, props = self._run(["loginctl", "show-session", sid,
-                                    "-p", "Type", "-p", "Active", "-p", "Class"])
+                                    "-p", "Type", "-p", "Active", "-p", "Class", "-p", "Name"])
             if rc2 != 0:
                 return None
             d = {}
@@ -624,7 +631,10 @@ class DesktopUI:
                 continue
             if d.get("Type") in ("wayland", "x11"):
                 n += 1
-        return n
+                nm = d.get("Name", "")
+                if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}", nm) and nm not in names:
+                    names.append(nm)
+        return n, names
 
     def status(self):
         """Current desktop state as a JSON-serialisable dict."""
@@ -643,6 +653,7 @@ class DesktopUI:
             rc_g, _ = self._run(["systemctl", "list-dependencies", "--plain",
                                  "graphical.target"])
             desktop_installed = (default_target == "graphical.target") or (rc_g == 0 and bool(dm))
+        scan = self._active_graphical_scan()
         return {
             "default_target": default_target or None,
             "boot_to_desktop": (default_target == "graphical.target"),
@@ -650,7 +661,8 @@ class DesktopUI:
             "dm_active": dm_active,
             "dm_enabled": dm_enabled,
             "desktop_installed": desktop_installed,
-            "active_graphical_sessions": self._active_graphical_sessions(),
+            "active_graphical_sessions": None if scan is None else scan[0],
+            "active_graphical_users": [] if scan is None else scan[1],
         }
 
     def control(self, action, force):

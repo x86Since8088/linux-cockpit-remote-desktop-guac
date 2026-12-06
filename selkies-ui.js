@@ -319,7 +319,7 @@
                          function () { probeInfo = null; refresh($("target").value); });
     }
 
-    global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, connect: connect, disconnect: disconnect,
+    global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); }) : Promise.resolve(); },
                              _state: function () { return ctl ? ctl.state() : null; } };

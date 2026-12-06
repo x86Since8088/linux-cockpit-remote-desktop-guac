@@ -1,3 +1,25 @@
+## 1.13.3.20261206 - 2026-12-06
+
+- **Selkies sound: the Opus decoder worker can load.** The client's Audio Decoder Worker (a blob: worker) `import()`s the libopus codec by
+  an absolute URL built from `document.baseURI`; the frame CSP (`script-src 'sha256-...' blob:`) refused it, and the codec was not in the
+  package at all (the refresh crawl never followed it). Fixed without a URL being allowed: `selkies-web/codecs/libopus-wasm/` ships the
+  four files (hash-listed in `selkies-files.json`; the refresh script seeds them), and `selkies-shell.js` creates blob: URLs for them and
+  rewrites the client's `new URL(`codecs/...`, document.baseURI).href` expression to the blob: URL (the codec's own relative import is
+  rewritten like any module's). The decoder and the microphone encoder both use that expression.
+- **CSP: `'wasm-unsafe-eval'` added to `script-src` of the Selkies package, nothing else.** The codec is WebAssembly (the .wasm is inline
+  in `libopus.generated.js`, so no fetch and no `connect-src` change), and compiling any WebAssembly needs it. It does not allow `eval()`.
+- **Guacamole sound in pop-outs.** The first pointerdown/keydown/touchstart in a pop-out document (one-shot, capture phase) resumes the shared
+  AudioContext. A non-modal banner "Click to enable sound and clipboard" shows in a pop-out while audio is blocked (Guacamole context not
+  running, or no gesture yet for Selkies) or clipboard-read is still "prompt"; its click resumes audio and calls `readText()` (result
+  discarded) to raise the browser prompt, and it names the Chrome site setting Sound -> Allow. The main page's Connect click does the same.
+  The Selkies client already resumes its own context on a press/key inside the frame (`Po`), so nothing was added there.
+- **Pop-out Source picker.** The seat pop-out bar has a Source select (Isolated, Isolated (Selkies stream) where usable, virtual, console,
+  login screen, Wayland VNC). Changing it reconnects the window and rewrites the URL hash. The hint line says who is signed in on the local
+  screen and recommends Console (mirror), or the login screen / Isolated when nobody is. The relay's `deskui-status` gains
+  `active_graphical_users` (validated login names). The "Physical monitor" picker shows for the console only. The main Pop-out button passes
+  the current target (remote/vnc open the console); a URL with no `target=` still opens the console.
+- Tests: `tests/js/media_unlock.test.js`, `tests/js/popout_source.test.js`, shell codec tests, relay user-name test.
+
 ## 1.13.2.20261206 - 2026-12-06
 
 - **Selkies desktop apps stay on the Selkies display.** `run` exports the X11 toolkit variables and points `WAYLAND_DISPLAY` at an unconnectable file, so GTK4 apps (Ptyxis, Resources) no longer open on the physical GNOME monitor through its `wayland-0` socket. Verified live (cptest). Single-instance apps already running on the physical desktop still open there (shared session bus).

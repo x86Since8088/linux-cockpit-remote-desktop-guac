@@ -67,12 +67,19 @@ needs a Guacamole/RDP session is BLOCKED until a test credential is re-provision
   `clipboard-encoding=UTF-8` reaches guacd for wayland-vnc through the relay allow-list (I82), tick/untick the Clipboard box per scenario and check it is
   remembered, and measure the live x11vnc keysym pool (17 assumed; 14 in the Alpine harness). Caps Lock compensation (I78) is
   deliberately not built.
-- **Sound may stay silent in a pop-out (hypothesis from code, not reproduced).** In this plugin's code, `applySoundGate()` is the
-  only place that resumes the shared AudioContext. It runs at connect (after the async connect flow; a pop-out auto-connects
-  from `location.hash` with no click in its own document) and from the Sound toggle's change handler. The hypothesis may not
-  hold in a real browser: Chromium passes user activation to a window opened by `window.open()` from a click, and may start a
-  context on the next audio source once activation exists. Reproduce in a pop-out first; the likely fix is to resume on the
-  first pointer/key event in the document.
+- **Pop-out sound + permissions banner (1.13.3.20261206, built, live check owed).** `applySoundGate()` could not start the shared
+  AudioContext in a pop-out (no click in its own document). Now the first pointerdown/keydown/touchstart in a pop-out resumes it,
+  and a banner "Click to enable sound and clipboard" (also asks `clipboard-read` via a discarded `readText()`) shows while audio is
+  blocked or the permission is "prompt"; the main page's Connect click does the same. Owed: confirm audibly in a real pop-out (Guacamole
+  and Selkies) that one click starts sound and the clipboard prompt appears once.
+- **Selkies sound (1.13.3.20261206, built, live check owed).** The client's blob: Opus worker `import()`ed
+  `.../codecs/libopus-wasm/index.js`, which the frame CSP refused (and the codec files were not shipped at all). Now vendored under
+  `selkies-web/codecs/libopus-wasm/` and loaded as blob: URLs by `selkies-shell.js`; CSP gained `'wasm-unsafe-eval'` only (the codec is
+  WebAssembly). Owed: audible check on edt1 after deploy. The "Refused to cross-origin redirects of the top-level worker script" message
+  is investigated in the CHANGELOG entry.
+- **Pop-out Source picker (1.13.3.20261206, built, live check owed).** The seat pop-out has a Source select (Isolated, Isolated (Selkies),
+  virtual, console, greeter, wayland-vnc) with a "who is signed in on the local screen" hint from `deskui-status`
+  (`active_graphical_users` is new in the relay; a relay restart is needed for the user name, the hint works without it).
 - **I44 (+ D-10)**: `~/.config/pipewire/pipewire-pulse.conf.d/20-edy-tcp.conf` (dated Sep 13) is still present and
   `127.0.0.1:4713` (anonymous) is listening, so the I54 self-test "No anonymous PulseAudio TCP (4713)" fails on edt1 today.
   Confirm nothing relies on the TCP listener (audio capture binds the sink-monitor over the unix socket, see I42/I59), then

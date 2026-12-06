@@ -361,3 +361,14 @@ Settings (`.env`, see `.envdefault`): `EDY_RDP_SELKIES_AUTH_TTL`, `EDY_RDP_SELKI
 See `todo.md`: the Selkies session does not
 appear in the Active Sessions tab yet; file transfer/apps/sharing are deliberately off (audio: private sink, live check pending); mobile browsers,
 GPU encoding and many concurrent sessions per host are unproven; the desktop is ephemeral.
+
+## Sound: the Opus codec is shipped and loaded as blob: URLs (1.13.3)
+
+The Selkies client decodes audio in a blob: Worker that `import()`s `codecs/libopus-wasm/index.js` by an absolute URL. The frame CSP allows
+only the shell's hash and `blob:` scripts, so that URL was refused and nothing decoded. The package now ships `selkies-web/codecs/libopus-wasm/`
+(`index.js`, `libopus.generated.js` with the WebAssembly inline, LICENSE, notices; hash-listed in `selkies-files.json`; the refresh script seeds
+them because no client file links to them). `selkies/selkies-shell.js` creates blob: URLs for the codec files first and rewrites the client's
+`new URL(`codecs/...`, document.baseURI).href` to the blob: URL. The one CSP addition is `'wasm-unsafe-eval'` in `script-src` (compiling
+WebAssembly needs it; it does not allow `eval()`). Check: the frame console says "Audio Decoder Worker decodes on libopus in WASM".
+The page's "Click to enable sound and clipboard" banner (pop-outs) also gives the frame the top-level user activation Chrome's autoplay
+rule asks for; inside the frame a press or key resumes the client's own AudioContext.
