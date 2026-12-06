@@ -18,7 +18,7 @@ do. Memory only points here.
 
 ## Selkies companion account follow-ups (1.14.0.20261206, built, not deployed)
 - **Live test owed (owner, cptest):** Set up separate account from the Session modal; connect with the toggle on; Log off from inside the desktop; disable and re-enable;
-  check the host changes listed in docs/SELKIES.md ("Separate account") and that `useradd`/`chpasswd` really run under the widened broker sandbox (capability set and `ReadWritePaths`).
+  check the host changes listed in docs/SELKIES.md ("Separate account") and that `useradd`/`chpasswd`/`sshd -t` really run inside the one-shot units `edy-rdp-selkies-companion-{enable,disable}@<uid>.service` (capability set and `ReadWritePaths`; `journalctl -u 'edy-rdp-selkies-companion-*'`).
 - **Companion modes not built yet (the toggle shows them disabled):** Isolated + Guacamole (the relay would have to sign in to GNOME as the companion; needs a managed credential, the password is never presented);
   Wayland desktop (VNC): the relay's sway unit, gate and port are all keyed by the caller's uid, so running it as the companion is a relay change, not a small one.
 - Admin gate for `companion-enable`: the relay's "Proving administrator mode" proof lives in the relay's memory; the broker cannot verify it. Revisit if the owner wants account creation limited to elevated sessions.

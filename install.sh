@@ -71,6 +71,7 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
          bootstrap/edy-rdp-bootstrap.sh:edy-rdp-bootstrap
          pulse/edy-rdp-pulse-bind.sh:edy-rdp-pulse-bind
          selkies/edy_rdp_selkies_broker.py:edy_rdp_selkies_broker.py
+         selkies/edy-rdp-selkies-companion.py:edy-rdp-selkies-companion
          selkies/edy-rdp-selkies-start.sh:edy-rdp-selkies-start
          selkies/edy-rdp-selkies-logoff.py:edy-rdp-selkies-logoff
          selkies/edy-rdp-selkies-firefox.sh:edy-rdp-selkies-firefox
@@ -82,7 +83,8 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
 # reading of requires.txt - the same code install.sh, deploy.sh and the start-time
 # bootstrap run.
 LIBS=(lib/edy-rdp-env.sh:edy-rdp-env.sh
-      lib/edy-rdp-requires.sh:edy-rdp-requires.sh)
+      lib/edy-rdp-requires.sh:edy-rdp-requires.sh
+      selkies/edy_rdp_companion.py:edy_rdp_companion.py)
 UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        edy-rdp-relay.service edy-rdp-reaper.service edy-rdp-reaper.timer
        edy-rdp-headless@.service edy-rdp-firewall.service
@@ -111,7 +113,9 @@ UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        # Optional Selkies streaming (deploy.sh --with-selkies). Always PLACED (so the files are
        # the same on every host and a later --with-selkies needs no re-install); only that flag
        # enables the socket, and nothing here is enabled by --with-units.
-       edy-rdp-selkies.socket edy-rdp-selkies-broker.service)
+       edy-rdp-selkies.socket edy-rdp-selkies-broker.service
+       # the companion-account provisioning one-shots (started only by the broker; never enabled)
+       edy-rdp-selkies-companion-enable@.service edy-rdp-selkies-companion-disable@.service)
 # System files that are COPIED (rendered where they carry a placeholder), because
 # the software that reads them - systemd-tmpfiles, dbus, polkit, nft - does not
 # follow a symlink out of its own configuration directory in every distro's

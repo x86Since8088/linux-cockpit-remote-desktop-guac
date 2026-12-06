@@ -20,7 +20,7 @@
   password; the account and home are kept (`/etc/edy-rdp/companions.disabled` remembers it so enabling again does not look like a collision).
 - **Log off from inside the companion desktop**: the companion is not in the cockpit-guac-rdp group, so the broker gives that ONE uid an ACL on its socket
   at desktop start; a caller that is a mapped companion may only `list` and `stop` the companion desktop it runs. `edy-rdp-selkies-logoff` matches `run_uid`.
-- The broker unit's sandbox is widened for provisioning (CAP_CHOWN/FOWNER/FSETID/AUDIT_WRITE; `/etc`, `/home` and a few var paths writable).
+- Provisioning runs in ONE-SHOT units `edy-rdp-selkies-companion-enable@<uid>.service` / `-disable@` (helper `edy-rdp-selkies-companion`, shared module `edy_rdp_companion.py`), started by the broker for the caller's own uid only; the extra rights live there and the long-running broker's sandbox is unchanged.
 - Admin gate: none beyond the broker's uid policy (see docs/SELKIES.md "Separate account").
 
 ## 1.13.8.20261206 - 2026-12-06

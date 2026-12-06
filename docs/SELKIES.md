@@ -327,7 +327,7 @@ supersede, idle TTL and cleanup treat both modes. A caller that is a mapped comp
 (`registerSession(needAdmin)`: a challenge file only a superuser Cockpit channel can read, echoed to the relay's in-memory token table) can only be verified by the relay;
 the broker cannot check it cheaply, and a new scheme was not invented.
 
-**Host changes made by `companion-enable`** (each idempotent): `useradd --create-home --user-group --shell /bin/bash --groups <main group>,render,video <user>-selkies`;
+**Host changes made by `companion-enable`** (each idempotent; all done by the one-shot unit below): `useradd --create-home --user-group --shell /bin/bash --groups <main group>,render,video <user>-selkies`;
 `chpasswd` (random, stdin); the mapping file `/etc/edy-rdp/companions`; `/var/lib/AccountsService/users/<name>` with `SystemAccount=true` (only if that directory exists);
 `/etc/ssh/sshd_config.d/00-edy-rdp-selkies-companions.conf` with `DenyUsers` (only if the directory exists and sshd_config includes it; `sshd -t` must pass or it is rolled back; then `systemctl reload ssh`);
 `~/Remote-Shared` in the real user's home (only if missing; group = main group, mode 2770, default ACL `g::rwx`; the home itself is never chmod'ed);
@@ -348,8 +348,18 @@ A user whose main group is administrative or a shared system group (gid below UI
 **Not built yet** (shown disabled): Isolated + Guacamole (needs a managed credential for the companion, which is never presented); Wayland desktop (VNC)
 (the relay's sway unit, gate and port are keyed by the caller's uid). See `todo.md`.
 
-**Broker sandbox.** Provisioning needs more than the old unit allowed, so `edy-rdp-selkies-broker.service` now also has CAP_CHOWN, CAP_FOWNER, CAP_FSETID,
-CAP_AUDIT_WRITE and writable `/etc`, `/home`, `/var/lib/AccountsService`, `/var/log`, `/var/mail`. Not yet live-tested.
+**Where provisioning runs (the broker's sandbox is NOT widened).** `companion-enable` / `companion-disable` do not create anything in the long-running broker.
+The broker (checking the caller by SO_PEERCRED as for every op) starts a ONE-SHOT unit for the caller's own uid only:
+`systemctl start --wait edy-rdp-selkies-companion-enable@<uid>.service` (or `-disable@`; the action is fixed by which template it is, not by any file a user can write).
+The unit runs `edy-rdp-selkies-companion`, which re-validates everything itself (the instance is trusted only as a decimal uid; uid policy, cockpit-guac-rdp membership,
+name derivation, collisions, main-group rule, forbidden groups; it refuses a companion account as a subject), reuses the functions in `selkies/edy_rdp_companion.py`
+(shared with the broker), and writes the result words (never a password) to `/run/edy-rdp-selkies-secret/companion-<uid>.json` (root, 0600), which the broker reads,
+sanitizes to fixed keys and deletes. The one-shot has the extra rights provisioning needs (CAP_CHOWN/FOWNER/FSETID/AUDIT_WRITE besides the broker's two; `/etc`, `/home`,
+`/var/lib/AccountsService`, `/var/log`, `/var/mail` writable) and otherwise the broker's hardening (NoNewPrivileges, ProtectSystem=strict, PrivateTmp, ProtectKernel*, AF_UNIX only).
+`edy-rdp-selkies-broker.service` keeps exactly its previous `CapabilityBoundingSet` and `ReadWritePaths` (a test asserts it). The per-start actions stay in the broker because they
+fit its existing rights: linger and the password-file ACL are the same calls as login mode, and the socket/`/run/edy-rdp` ACLs are `setfacl` on root-owned files under
+`/run/edy-rdp`, which is already in its `ReadWritePaths` (root owns them, so no CAP_FOWNER). They are re-applied at every companion desktop start because `/run/edy-rdp` is recreated at boot.
+`companion-disable` stops the companion desktop in the broker first, then the one-shot locks the password and moves the mapping. Not yet live-tested.
 
 ## The plugin side
 

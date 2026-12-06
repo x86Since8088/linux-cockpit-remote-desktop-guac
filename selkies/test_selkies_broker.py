@@ -17,6 +17,7 @@ import time
 import unittest
 
 import edy_rdp_selkies_broker as B
+import edy_rdp_companion as C
 
 ME = os.getuid()
 OTHER = ME + 1             # "a second user": the core takes the peer as an argument
@@ -1567,9 +1568,23 @@ def companion_broker(tmp=None, **kw):
                   sshd_config=os.path.join(tmp, "sshd_config"), secret_uid=ME, broker_socket=os.path.join(tmp, "b.sock"),
                   getpwuid=h.getpwuid, getpwnam=h.getpwnam, getgrnam=h.getgrnam, getgrgid=h.getgrgid,
                   getgrouplist=h.getgrouplist, companion_interval=0.0, uid_min=1000)
+    cfg_kw.update(secret_dir=os.path.join(tmp, "secret"))
+    os.makedirs(cfg_kw["secret_dir"], exist_ok=True)
     cfg_kw.update(kw)
     b, sysd, clock, lines, alive = make(**cfg_kw)
-    b.companions._run_fn = h.run
+    h.units = []
+    h.member = lambda uid, group: True
+
+    def run(argv, input=None, timeout=60):
+        # `systemctl start --wait edy-rdp-selkies-companion-<action>@<uid>.service`: run the one-shot helper in-process
+        if list(argv[:3]) == ["systemctl", "start", "--wait"]:
+            h.calls.append((list(argv), input)); h.units.append(argv[3])
+            m = re.match(r"^edy-rdp-selkies-companion-(enable|disable)@([0-9]+)\.service\Z", argv[3])
+            if m:
+                C.run_helper(m.group(1), m.group(2), b.cfg, h.member, companions=b.companions)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return h.run(argv, input=input, timeout=timeout)
+    b.companions._run_fn = run
     b.companions._fchown = lambda fd, u, g: h.chowns.append(("fd", u, g))
     b.companions._lchown = lambda p, u, g: h.chowns.append((p, u, g))
     return b, sysd, clock, lines, alive, h, tmp
@@ -1711,7 +1726,7 @@ class CompanionEnable(unittest.TestCase):
         os.makedirs(os.path.join(home, "Remote-Shared"), mode=0o700)       # already there: left exactly as it is
         os.chmod(os.path.join(home, "Remote-Shared"), 0o750)
         # pre-place the names in the companion home once the account exists
-        orig = h.run
+        orig = b.companions._run_fn
         def run(argv, input=None, timeout=60):
             r = orig(argv, input=input, timeout=timeout)
             if argv[0] == "useradd":
@@ -1826,3 +1841,88 @@ class CompanionAuthAndDisable(unittest.TestCase):
         blob = "\n".join(self.lines) + json.dumps(self.b.companion_status(ME)) + json.dumps(self.b.probe(ME))
         self.assertNotIn(pw, blob)
         self.assertNotIn(pw, json.dumps([c[0] for c in self.h.calls]))
+
+
+class CompanionHelperAndUnits(unittest.TestCase):
+    """The one-shot helper trusts nothing but a decimal uid; the broker starts it for its CALLER only and its own sandbox is unchanged."""
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def setUp(self):
+        self.b, self.sysd, self.clock, self.lines, self.alive, self.h, self.tmp = companion_broker()
+        self.runs = []
+        self.rf = lambda u: C.result_path(self.b.cfg, u)
+
+    def helper(self, action, instance, member=True):
+        return C.run_helper(action, instance, self.b.cfg, lambda u, g: member, companions=self.b.companions)
+
+    def test_instance_must_be_a_plain_decimal_uid(self):
+        for bad in ("", "1000x", "-1", " 1000", "1000\n", "0x3e8", "1e3", "\u0661\u0660\u0660\u0660", "../1000", "1000.service", "1" * 11, None, 1000):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.helper("enable", bad), 2)
+        self.assertEqual(self.helper("delete", str(ME)), 2)               # only enable|disable
+        self.assertEqual(os.listdir(self.b.cfg.secret_dir), [])
+        self.assertEqual([c for c in self.h.calls if c[0][0] in ("useradd", "chpasswd")], [])
+
+    def test_foreign_or_invalid_uids_are_refused_and_nothing_is_touched(self):
+        self.b.cfg.relay_uid = ME + 7
+        self.h.users["edy-relay"] = _Ent("edy-relay", ME + 7, 7000, "/x")
+        self.h.users["rootish"] = _Ent("rootish", 0, 0, "/root")
+        self.h.users["sys"] = _Ent("sys", 5, 5, "/x")
+        for uid in (0, 5, ME + 7, ME + 999):                              # root, a system uid, the relay, no such uid
+            with self.subTest(uid=uid):
+                self.assertEqual(self.helper("enable", str(uid)), 0)
+                self.assertEqual(json.load(open(self.rf(uid))), {"ok": False, "error": "denied"})
+        self.assertEqual(self.helper("enable", str(ME), member=False), 0)   # not a cockpit-guac-rdp member
+        self.assertEqual(json.load(open(self.rf(ME))), {"ok": False, "error": "denied"})
+        self.assertEqual([c for c in self.h.calls if c[0][0] in ("useradd", "chpasswd", "usermod")], [])
+        # a companion account itself can never get a companion
+        self.b.uid_min = 1
+        self.assertTrue(self.b.companion_enable(ME)["ok"])
+        cuid = self.b.companions.active_for(ME)[0]
+        self.b.cfg.uid_min = 1
+        self.assertEqual(self.helper("enable", str(cuid)), 0)
+        self.assertEqual(json.load(open(self.rf(cuid)))["error"], "denied")
+
+    def test_broker_starts_the_unit_for_its_own_caller_only(self):
+        srv = B.Server(self.b, None)
+        r = srv._dispatch("companion-enable", ME, BR1, {"uid": 0, "instance": "0", "user": "root", "unit": "x"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.h.units, ["edy-rdp-selkies-companion-enable@%d.service" % ME])
+        srv._dispatch("companion-disable", ME, BR1, {"uid": 0})
+        self.assertEqual(self.h.units[-1], "edy-rdp-selkies-companion-disable@%d.service" % ME)
+        for u in self.h.units:
+            self.assertRegex(u, r"^edy-rdp-selkies-companion-(enable|disable)@%d\.service\Z" % ME)
+        self.assertEqual(os.listdir(self.b.cfg.secret_dir), [])             # the result file is consumed
+
+    def test_result_is_step_words_only_and_the_file_is_checked(self):
+        dirty = {"ok": True, "name": "alice-selkies", "password": "hunter2", "steps": {"account": "created", "x": "y", "ssh": "ok"},
+                 "token": "t", "uid": 4001, "mapped": True, "created": True}
+        out = C.sanitize_result(dirty)
+        self.assertNotIn("password", out); self.assertNotIn("token", out); self.assertEqual(out["steps"], {"account": "created", "ssh": "ok"})
+        self.assertEqual(C.sanitize_result("junk"), {"ok": False, "error": "helper-failed"})
+        self.assertEqual(C.sanitize_result({"ok": False, "error": "x y; rm"})["error"], "helper-failed")
+        p = self.rf(ME)
+        open(p, "w").write("{}"); os.chmod(p, 0o640)
+        self.assertIsNone(C.read_result(p, ME))                              # group-readable: not trusted
+        os.chmod(p, 0o600); self.assertEqual(C.read_result(p, ME), {})
+        os.unlink(p); os.symlink("/etc/passwd", p)
+        self.assertIsNone(C.read_result(p, ME))
+        os.unlink(p)
+        # a unit that left no result: helper-failed, not a hang or an exception
+        self.b.companions._run_fn = lambda argv, input=None, timeout=60: subprocess.CompletedProcess(argv, 1, "", "")
+        self.assertEqual(self.b.companion_enable(ME), {"ok": False, "error": "helper-failed"})
+
+    def test_broker_unit_sandbox_is_exactly_what_it_was_before_this_change(self):
+        src = open(os.path.join(self.here, "..", "systemd", "edy-rdp-selkies-broker.service.in")).read()
+        self.assertIn("\nCapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH\n", src)
+        self.assertIn("\nReadWritePaths=/run/edy-rdp /run/edy-rdp-selkies-secret /var/lib/edy-rdp-selkies\n", src)
+        self.assertNotIn("CAP_CHOWN", src); self.assertNotIn("/etc", [l.split("=", 1)[1] for l in src.splitlines() if l.startswith("ReadWritePaths=")][0].split())
+
+    def test_one_shot_templates_fix_the_action_and_carry_the_extra_rights(self):
+        for action in ("enable", "disable"):
+            src = open(os.path.join(self.here, "..", "systemd", "edy-rdp-selkies-companion-%s@.service.in" % action)).read()
+            self.assertIn("\nType=oneshot\n", src)
+            self.assertRegex(src, r"\nExecStart=/usr/bin/env \$\{EDY_RDP_PYTHON\} @LIBEXEC@/edy-rdp-selkies-companion %s %%i\n" % action)
+            for need in ("CAP_CHOWN", "CAP_FOWNER", "NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateTmp=yes", "ProtectKernelTunables=yes",
+                         "ReadWritePaths=/etc /home"):
+                self.assertIn(need, src, action)
