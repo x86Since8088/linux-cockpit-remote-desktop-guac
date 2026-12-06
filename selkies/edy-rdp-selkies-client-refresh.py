@@ -36,13 +36,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SHELL_SRC = os.path.join(HERE, "selkies-shell.js")
 
 
+# The client's Opus decoder/encoder workers import this codec by URL at run time, so no file of the client
+# references it in a way the crawl below would follow. Seed the crawl with it (selkies-shell.js turns these
+# files into blob: URLs, see its codec handling).
+CODEC_SEEDS = ["codecs/libopus-wasm/index.js", "codecs/libopus-wasm/libopus.generated.js",
+               "codecs/libopus-wasm/LICENSE", "codecs/libopus-wasm/THIRD_PARTY_NOTICES.md"]
+
+
 def csp_for(script_hash):
-    # script-src: the one inline shell (by hash) and blob: (the modules the shell builds). NO 'unsafe-eval' and
-    # NO 'unsafe-inline' for scripts: measured, the Selkies 2.3.0 client runs without them (the 2026-12-05 spike
+    # script-src: the one inline shell (by hash) and blob: (the modules the shell builds), plus
+    # 'wasm-unsafe-eval' ONLY: the libopus codec (audio) is WebAssembly, and compiling any WebAssembly needs it.
+    # It does not allow eval() or new Function(). NO 'unsafe-eval' and NO 'unsafe-inline' for scripts: measured, the Selkies 2.3.0 client runs without them (the 2026-12-05 spike
     # had assumed it needed eval). connect-src has NO http/ws/wss: the only transport is the MessagePort.
     # What has to stay: style-src 'unsafe-inline' (the client sets style attributes; removing it floods the
     # console with violations and loses styling) and blob:/data: for workers, media, images and fonts.
-    return ("default-src 'none'; script-src 'sha256-%s' blob:; style-src 'unsafe-inline' blob:; "
+    return ("default-src 'none'; script-src 'sha256-%s' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline' blob:; "
             "img-src blob: data:; media-src blob: data:; worker-src blob:; font-src data:; connect-src blob: data:; "
             "base-uri 'none'; form-action 'none'; frame-ancestors 'self'" % script_hash)
 
@@ -129,7 +137,7 @@ def crawl(a, version):
             r = c.getresponse()
             return r.status, r.read()
         shutil.rmtree(a.out, ignore_errors=True)
-        seen, queue = {}, ["", "selkies-core.js"]
+        seen, queue = {}, ["", "selkies-core.js"] + CODEC_SEEDS
         index_html = ""
         while queue:
             p = queue.pop()
@@ -146,7 +154,7 @@ def crawl(a, version):
                 os.makedirs(os.path.dirname(os.path.join(a.out, name)) or a.out, exist_ok=True)
                 with open(os.path.join(a.out, name), "wb") as fh:
                     fh.write(body)
-            if name.endswith((".js", ".html", ".css")):
+            if name.endswith((".js", ".html", ".css")) and not name.startswith("codecs/"):
                 for ref in re.findall(r'(?:\./|/|["`\'(])((?:assets/)?[A-Za-z0-9_.-]+\.(?:js|css|png|json|wasm|svg|woff2?|ico|webp))',
                                       body.decode("utf8", "ignore")):
                     if ref not in seen and ref != "manifest.json":

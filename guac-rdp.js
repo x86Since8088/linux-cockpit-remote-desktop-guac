@@ -164,6 +164,105 @@
             else trace("sound", "gate: off, already " + ctx.state);
         } catch (e) { trace("sound", "gate: threw " + e); }
     }
+    // ---- audio + clipboard permission: unlock on a gesture, ask up front -----------
+    // Browsers have NO permission prompt for autoplay: a page's AudioContext starts
+    // only after a user gesture in that document (or the site setting "Sound: Allow").
+    // A pop-out auto-connects from location.hash with no click of its own, so its
+    // context stays suspended ("The AudioContext was not allowed to start"). Clipboard
+    // READ does have a prompt, shown when navigator.clipboard.readText() runs during a
+    // gesture. So: a one-shot gesture listener resumes the shared context, and a small
+    // non-modal banner asks for one click that does both.
+    // TESTHOOK:MEDIAUNLOCK:BEGIN -- tests/js/media_unlock.test.js extracts this block verbatim.
+    var GESTURE_EVENTS = ["pointerdown", "keydown", "touchstart"];
+    // audio is blocked when the context exists and is not running; with no context yet,
+    // when the document has never had a user gesture (hasBeenActive === false).
+    function audioBlocked(state, hasBeenActive) {
+        return typeof state === "string" ? state !== "running" : hasBeenActive === false;
+    }
+    // o: { wantSound, audioState, hasBeenActive, clipOn, clipPerm } -> what the banner must ask for
+    function mediaUnlockNeeds(o) {
+        var audio = !!o.wantSound && audioBlocked(o.audioState, o.hasBeenActive);
+        var clip = !!o.clipOn && o.clipPerm === "prompt";
+        return { audio: audio, clip: clip, any: audio || clip };
+    }
+    // Run fn once, on the first pointerdown/keydown/touchstart in `target` (capture phase, so
+    // nothing in the page can swallow it), then remove every listener. Returns a canceller.
+    function onFirstGesture(target, fn) {
+        var done = false;
+        function remove() { GESTURE_EVENTS.forEach(function (t) { target.removeEventListener(t, handler, true); }); }
+        function handler(ev) { if (done) return; done = true; remove(); fn(ev); }
+        GESTURE_EVENTS.forEach(function (t) { target.addEventListener(t, handler, true); });
+        return function cancel() { done = true; remove(); };
+    }
+    var MEDIA_BANNER_TEXT = "Click to enable sound and clipboard";
+    var MEDIA_BANNER_NOTE = "In Chrome, Site settings \u2192 Sound \u2192 Allow for this address removes the click.";
+    // TESTHOOK:MEDIAUNLOCK:END
+    var clipPerm = null;          // "granted" | "denied" | "prompt" | null (unknown / not supported)
+    function trackClipboardPermission() {
+        try {
+            if (!navigator.permissions || !navigator.permissions.query) return;
+            navigator.permissions.query({ name: "clipboard-read" }).then(function (st) {
+                clipPerm = st.state;
+                st.onchange = function () { clipPerm = st.state; };
+            }, function () { clipPerm = null; });   // e.g. Firefox: no such permission name
+        } catch (e) { /* ignore */ }
+    }
+    function selkiesActive() { return !!(window.GuacSelkiesUI && window.GuacSelkiesUI.active && window.GuacSelkiesUI.active()); }
+    function sharedAudioContext() {
+        try { var f = Guacamole.AudioContextFactory; return f && f.getAudioContext && f.getAudioContext(); } catch (e) { return null; }
+    }
+    // Call from inside a user gesture. Resumes (creating, if need be) the shared context.
+    function resumeSharedAudio() {
+        if (!soundOn) return;
+        var ctx = sharedAudioContext();
+        if (!ctx) return;
+        if (ctx.state !== "running" && ctx.resume) {
+            trace("sound", "gesture: resuming (state was " + ctx.state + ")");
+            try { var p = ctx.resume(); if (p && p.catch) p.catch(function () {}); } catch (e) { /* ignore */ }
+        }
+    }
+    // Call from inside a user gesture: shows the browser's clipboard-read prompt when it has not
+    // been answered. The text read is discarded at once; only the permission matters.
+    function requestClipboardPermission() {
+        if (!clipboardOn || clipPerm !== "prompt" || !navigator.clipboard || !navigator.clipboard.readText) return;
+        trace("clipboard", "gesture: asking the browser for clipboard-read");
+        try { navigator.clipboard.readText().then(function () { clipPerm = "granted"; }, function () { /* denied or dismissed */ }); }
+        catch (e) { /* ignore */ }
+    }
+    function unlockMediaFromGesture() { resumeSharedAudio(); requestClipboardPermission(); }
+    function currentMediaNeeds() {
+        var state = null;
+        if (soundOn && Guacamole.AudioContextFactory.singleton) state = Guacamole.AudioContextFactory.singleton.state;
+        return mediaUnlockNeeds({
+            wantSound: soundOn || selkiesActive(),
+            audioState: selkiesActive() ? null : state,
+            hasBeenActive: navigator.userActivation ? navigator.userActivation.hasBeenActive : undefined,
+            clipOn: clipboardOn, clipPerm: clipPerm });
+    }
+    var mediaBanner = null;
+    function refreshMediaBanner() {
+        var need = currentMediaNeeds();
+        if (!need.any) { if (mediaBanner) mediaBanner.hidden = true; return; }
+        if (!mediaBanner) {
+            mediaBanner = document.createElement("div");
+            mediaBanner.id = "mediabanner"; mediaBanner.setAttribute("role", "status");
+            var b = document.createElement("button"); b.type = "button"; b.id = "mediabanner-go";
+            b.textContent = MEDIA_BANNER_TEXT;
+            b.addEventListener("click", function () { unlockMediaFromGesture(); window.setTimeout(refreshMediaBanner, 300); });
+            var n = document.createElement("span"); n.className = "note"; n.textContent = MEDIA_BANNER_NOTE;
+            mediaBanner.appendChild(b); mediaBanner.appendChild(n);
+            document.body.appendChild(mediaBanner);
+        }
+        mediaBanner.hidden = false;
+    }
+    // A pop-out window has no click of its own before it connects: arm the one-shot resume and
+    // keep the banner in step with the audio/clipboard state while the window is open.
+    function startPopoutMedia() {
+        trackClipboardPermission();
+        onFirstGesture(document, function () { resumeSharedAudio(); window.setTimeout(refreshMediaBanner, 300); });
+        window.setInterval(refreshMediaBanner, 1500);
+        window.setTimeout(refreshMediaBanner, 400);
+    }
     // Read and drop a text stream we will not use (clipboard toggled off).
     function discardTextStream(stream) {
         try { var r = new Guacamole.StringReader(stream); r.ontext = function () {}; r.onend = function () {}; }
@@ -1225,6 +1324,7 @@
         bar.appendChild($("addmon"));     // open another virtual monitor window
         $("target").value = "virtual";
         refreshUi();
+        startPopoutMedia();
         connect("virtual");
     }
 
@@ -1235,6 +1335,11 @@
     var SEAT_MODE = /(?:^|[#&?])seat\b/.test(location.hash);
     function openSeatWindow() {
         var suf = controlHashSuffix();   // inherit the current toggle/selector choices
+        // carry the chosen source (target=) into the pop-out; remote/vnc need host fields, so those open the
+        // console mirror (no target= means console too). The pop-out's own Source picker switches it.
+        var cur = $("target").value;
+        var cs = seatSourceFromHash(cur, $("streaming") ? $("streaming").value : null, true);
+        suf = suf.split("&").filter(function (x) { return x.indexOf("target=") !== 0; }).concat(["target=" + encodeURIComponent(seatSourceParts(cs).target)]).join("&");
         var url = location.href.split("#")[0] + "#seat" + (suf ? "&" + suf : "");
         var feat = "popup=yes,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes,width=1600,height=1000";
         var w = window.open(url, "edy-seat-" + Date.now(), feat);
@@ -1264,17 +1369,77 @@
             o.textContent = "(monitor list unavailable)"; sel.appendChild(o);
         });
     }
+    // ---- pop-out Source picker ----------------------------------------------------
+    var seatSourceSync = null;        // set by enterSeatMode: re-reads $("target") into the picker + monitor visibility
+    var seatAdvice = null;            // last localLoginAdvice() result
+    var seatAdviceSeq = 0;
+    function selkiesUsable() { return !!(window.GuacSelkiesUI && window.GuacSelkiesUI.usable && window.GuacSelkiesUI.usable()); }
+    function currentSeatSource() {
+        // selkiesOk=true: show the engine the user chose even before the Selkies probe has answered
+        return seatSourceFromHash($("target").value, $("streaming") ? $("streaming").value : null, true);
+    }
+    // Who is signed in on the physical console right now? Best effort: unknown = no advice.
+    function refreshSeatAdvice() {
+        var seq = ++seatAdviceSeq;
+        var timeout = new Promise(function (resolve) { setTimeout(function () { resolve(null); }, CONSOLE_PROBE_MS); });
+        return Promise.race([controlRequest({ op: "deskui-status" }), timeout]).catch(function () { return null; })
+            .then(function (r) {
+                if (seq !== seatAdviceSeq) return;
+                seatAdvice = localLoginAdvice(r);
+                if (seatSourceSync) seatSourceSync();
+            });
+    }
+    function switchSeatSource(value) {
+        var m = seatSourceParts(value);
+        $("target").value = m.target;
+        if (m.stream && $("streaming")) {
+            $("streaming").value = m.stream;
+            $("streaming").dispatchEvent(new Event("change"));   // selkies-ui remembers the engine per target
+        }
+        applyClipboardDefault(m.target);
+        refreshUi();
+        saveControls();                     // the hash now names the new source: a reload keeps it
+        greeterFollowArmed = false;
+        if (selkiesActive()) window.GuacSelkiesUI.disconnect();
+        if (client) teardown(true);
+        setStatus("Switching source\u2026");
+        window.setTimeout(function () { connect(m.target); }, 80);
+        refreshSeatAdvice();
+    }
     function enterSeatMode() {
         document.documentElement.classList.add("monitor", "seat");
         document.title = "Physical Monitor — " + location.hostname;
         window.addEventListener("pagehide", seatTeardown);
         window.addEventListener("beforeunload", seatTeardown);
-        // a slim monitor picker overlaid on the mirror
+        // a slim bar over the mirror: Source picker, (console only) monitor picker, then the buttons
         var bar = document.createElement("div"); bar.id = "seatbar";
+        var srcWrap = document.createElement("span"); srcWrap.className = "f";
+        var srcLbl = document.createElement("label"); srcLbl.htmlFor = "seatsource"; srcLbl.textContent = "Source";
+        var src = document.createElement("select"); src.id = "seatsource";
+        src.title = "Which desktop this window shows. Changing it reconnects this window.";
+        srcWrap.appendChild(srcLbl); srcWrap.appendChild(src);
+        var monWrap = document.createElement("span"); monWrap.className = "f"; monWrap.id = "seatmonwrap";
         var lbl = document.createElement("span"); lbl.textContent = "Physical monitor:";
         var sel = document.createElement("select"); sel.id = "seatmon";
         var o0 = document.createElement("option"); o0.textContent = "Detecting…"; sel.appendChild(o0);
-        bar.appendChild(lbl); bar.appendChild(sel); document.body.appendChild(bar);
+        monWrap.appendChild(lbl); monWrap.appendChild(sel);
+        bar.appendChild(srcWrap); bar.appendChild(monWrap); document.body.appendChild(bar);
+        var hint = document.createElement("span"); hint.id = "seathint"; hint.className = "seathint"; hint.setAttribute("role", "status");
+        seatSourceSync = function () {
+            var keep = currentSeatSource();
+            src.innerHTML = "";
+            SEAT_SOURCES.forEach(function (x) {
+                if (x.selkies && !selkiesUsable() && keep !== x.value) return;   // only offered where Selkies can run
+                var o = document.createElement("option"); o.value = x.value; o.textContent = seatSourceLabel(x, seatAdvice);
+                src.appendChild(o);
+            });
+            src.value = keep;
+            monWrap.hidden = $("target").value !== "console";       // the monitor picker only means something for the mirror
+            hint.textContent = seatAdvice ? seatAdvice.text : ""; hint.title = hint.textContent;
+        };
+        src.addEventListener("change", function () { switchSeatSource(src.value); });
+        $("target").addEventListener("change", function () { seatSourceSync(); });
+        if ($("streaming")) $("streaming").addEventListener("change", function () { seatSourceSync(); });
         sel.addEventListener("change", function () {
             // grd mirrors the PRIMARY monitor, so reconnect to reflect the current
             // seat. (Mirroring a specific non-primary output needs a grd capability
@@ -1296,9 +1461,19 @@
         addViewLogsButton(bar);
         bar.appendChild($("numlock"));   // flip the REMOTE NumLock from the pop-out
         bar.appendChild($("addmon"));     // open another virtual monitor window
-        $("target").value = "console";
+        bar.appendChild(hint);
+        // the URL names the source (target=, stream=); no target= means the console mirror
+        var hp = hashParam("target"), hs = hashParam("stream");
+        var first = seatSourceFromHash(hp, hs, true), fp = seatSourceParts(first);
+        $("target").value = fp.target;
+        if (fp.stream && $("streaming")) { $("streaming").value = fp.stream; $("streaming").dispatchEvent(new Event("change")); }
+        applyClipboardDefault(fp.target);
         refreshUi();
-        connect("console");
+        seatSourceSync();
+        refreshSeatAdvice();
+        window.setTimeout(seatSourceSync, 2500);   // the Selkies probe has answered by now: offer its option
+        startPopoutMedia();
+        connect(fp.target);
     }
 
     // ---- the main Connect panel -------------------------------------------------
@@ -1821,6 +1996,48 @@
         return !!t.admin || ((key === "remote" || key === "vnc") && !!isAdmin);
     }
     // TESTHOOK:SECDECIDE:END
+    // TESTHOOK:SOURCEPICK:BEGIN -- tests/js/popout_source.test.js extracts this block (with SECDECIDE).
+    // The sources a pop-out can switch between without host/credential fields. remote/vnc stay in
+    // the Session... card (they need an address). "isolated-selkies" is Isolated delivered by Selkies.
+    var SEAT_SOURCES = [
+        { value: "isolated", label: "Isolated session" },
+        { value: "isolated-selkies", label: "Isolated session (Selkies stream)", selkies: true },
+        { value: "virtual", label: "My desktop \u2014 virtual monitor" },
+        { value: "console", label: "Console \u2014 mirrored screen" },
+        { value: "greeter", label: "Login screen (GDM greeter)" },
+        { value: "wayland-vnc", label: "Wayland desktop (VNC)" }
+    ];
+    // The pop-out's first source: the URL names one (target=, stream=) or it is the console mirror.
+    function seatSourceFromHash(target, stream, selkiesOk) {
+        if (target === "isolated") return (stream === "selkies" && selkiesOk) ? "isolated-selkies" : "isolated";
+        for (var i = 0; i < SEAT_SOURCES.length; i++)
+            if (!SEAT_SOURCES[i].selkies && SEAT_SOURCES[i].value === target) return target;
+        return "console";
+    }
+    function seatSourceParts(value) {
+        return value === "isolated-selkies" ? { target: "isolated", stream: "selkies" }
+             : value === "isolated" ? { target: "isolated", stream: "guac" }
+             : { target: value, stream: null };
+    }
+    // Who is on the physical screen? From the relay's deskui-status answer: a positive count of 0 =
+    // nobody (the same test the console failover uses); a positive count = someone (named when the
+    // relay says who); anything else = unknown, no advice.
+    function localLoginAdvice(r) {
+        if (consoleShouldFallBackToGreeter(r))
+            return { signedIn: false, recommend: ["greeter", "isolated"], user: null,
+                     text: "Nobody is signed in on this computer\u2019s screen \u2014 the Login screen or Isolated is recommended." };
+        if (r && r.ok && typeof r.active_graphical_sessions === "number" && r.active_graphical_sessions > 0) {
+            var u = r.active_graphical_users && r.active_graphical_users.length ? String(r.active_graphical_users[0]) : "";
+            return { signedIn: true, recommend: ["console"], user: u || null,
+                     text: (u || "Someone") + " is signed in on this computer\u2019s screen \u2014 Console (mirror) is recommended" };
+        }
+        return { signedIn: null, recommend: [], user: null, text: "" };
+    }
+    function seatSourceLabel(src, advice) {
+        var rec = advice && advice.recommend && advice.recommend.indexOf(src.value === "isolated-selkies" ? "isolated" : src.value) >= 0;
+        return src.label + (rec && !src.selkies ? " (recommended)" : "");
+    }
+    // TESTHOOK:SOURCEPICK:END
     var greeterFollowArmed = false;
     var greeterFollows = 0;
     var greeterStableTimer = null;
@@ -2406,6 +2623,7 @@
                   : (manual ? "" : "  The gate key is read from the server; you never see or type it.");
         $("hint").textContent = t.note + extra;
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.refresh(key);   // optional Streaming: Selkies field
+        if (seatSourceSync) seatSourceSync();   // pop-out: keep the Source picker on the chosen target
     }
 
     function fmtAge(sec) {
@@ -3654,7 +3872,9 @@
         $("target").addEventListener("change", refreshUi);
         $("target").addEventListener("change", function () { if (!client) applyClipboardDefault($("target").value); });
         $("authmode").addEventListener("change", refreshUi);
-        $("go").addEventListener("click", function () { connect(); });
+        // the Connect click is the user gesture: start the audio context and ask for clipboard-read now
+        trackClipboardPermission();
+        $("go").addEventListener("click", function () { unlockMediaFromGesture(); connect(); });
         $("numlock").addEventListener("click", function () { toggleSessionLock("NumLock"); });
         // Sound / Clipboard passthrough toggles gate LIVE, during a session.
         $("opt-clipboard").addEventListener("change", function () {

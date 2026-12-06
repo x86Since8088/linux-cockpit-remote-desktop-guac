@@ -344,3 +344,15 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
 #streamnote:empty { display:none; }
 #streamnote { padding:0; max-width:18rem; }
 #selkies-bar #selkies-state { flex:1; align-self:center; font-size:.8125rem; }
+
+/* Pop-out Source picker: the local-login hint rides at the end of the bar and truncates (full text in its title). */
+html.monitor #seatbar [hidden] { display:none; }
+html.monitor #seatbar .seathint { margin-left:auto; flex:0 1 auto; min-width:6rem; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; color:#cfe8ff; font-size:.75rem; }
+/* "Click to enable sound and clipboard": non-modal, bottom centre, never over the top strip. */
+#mediabanner { position:fixed; left:50%; bottom:.8rem; transform:translateX(-50%); z-index:30;
+  display:flex; flex-direction:column; align-items:center; gap:.25rem; max-width:90vw;
+  background:rgba(0,0,0,.82); color:#fff; padding:.45rem .8rem; border-radius:6px; font-size:.8rem; }
+#mediabanner[hidden] { display:none; }
+#mediabanner button { font-size:.9rem; padding:.2rem .8rem; cursor:pointer; }
+#mediabanner .note { font-size:.72rem; color:#cfd8dc; text-align:center; }

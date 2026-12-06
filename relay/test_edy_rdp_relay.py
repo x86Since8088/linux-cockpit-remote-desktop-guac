@@ -753,6 +753,20 @@ class ActiveGraphicalSessionsCount(unittest.TestCase):
                               {"5": "Type=wayland\nActive=yes\nClass=user\n"})
         self.assertEqual(self._count(fake), 1)
 
+    def test_signed_in_names_are_reported_validated_and_deduplicated(self):
+        fake = self._sessions(
+            "1 1000 a seat0\n2 1000 b -\n3 1001 c seat0\n4 1002 d seat0\n",
+            {"1": "Type=wayland\nActive=yes\nClass=user\nName=eddie\n",
+             "2": "Type=x11\nActive=yes\nClass=user\nName=eddie\n",
+             "3": "Type=x11\nActive=yes\nClass=user\nName=bad name;rm\n",
+             "4": "Type=x11\nActive=no\nClass=user\nName=ghost\n"})
+        orig = R.subprocess.run
+        R.subprocess.run = fake
+        try:
+            self.assertEqual(R.DesktopUI()._active_graphical_scan(), (3, ["eddie"]))
+        finally:
+            R.subprocess.run = orig
+
     def test_greeter_tty_and_inactive_are_not_counted(self):
         fake = self._sessions(
             "1 120 gdm seat0\n2 1000 a seat0\n3 1000 b seat0\n4 1001 c -\n",
