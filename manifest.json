@@ -1,5 +1,5 @@
 {
-    "version": "1.13.3.20261206",
+    "version": "1.13.4.20261206",
     "requires": { "cockpit": "266" },
     "menu": {
         "index": {

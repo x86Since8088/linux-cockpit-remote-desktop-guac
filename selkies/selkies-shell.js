@@ -123,7 +123,55 @@
         try { return decodeURIComponent(u.replace(DATA_JS, "")); } catch (e) { return null; }
     }
 
-    var api = { memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
+    // ---- mouse capture helpers (pure; unit-tested in node: tests/js/mouse_capture.test.js) ----------
+    // The server's `cursor,<json>` message carries the remote cursor image; no image (or handle 0) = the
+    // remote cursor is HIDDEN, which is what an application does when it grabs the pointer (games, 3D tools).
+    // Selkies has no explicit "pointer grabbed" message, so a hidden cursor is the only signal there is.
+    function cursorHidden(text) {
+        if (typeof text !== "string" || text.indexOf("cursor,") !== 0) return null;      // not a cursor message
+        try {
+            var c = JSON.parse(text.slice(7));
+            if (!c || typeof c !== "object") return null;
+            return !c.curdata || parseInt(String(c.handle), 10) === 0;
+        } catch (e) { return null; }
+    }
+    // Edge-triggered auto-capture: fires once when the remote cursor turns hidden while fullscreen, and not again
+    // until it has been visible in between (so releasing the mouse by hand is not undone by the next hidden message).
+    function createAutoGrab(onGrab, delayMs, setTimer, clearTimer) {
+        var wasHidden = false, fullscreen = false, timer = null, suppressed = false;
+        function cancel() { if (timer !== null) { clearTimer(timer); timer = null; } }
+        function arm() {
+            if (timer !== null || !fullscreen) return;
+            timer = setTimer(function () { timer = null; if (fullscreen && wasHidden) onGrab(); }, delayMs);
+        }
+        return {
+            cursor: function (hidden) {
+                if (hidden === null) return;
+                if (hidden && !wasHidden) { wasHidden = true; if (!suppressed) arm(); }
+                else if (!hidden) { wasHidden = false; suppressed = false; cancel(); }
+            },
+            fullscreen: function (on) { fullscreen = !!on; if (!fullscreen) cancel(); else if (wasHidden && !suppressed) arm(); },
+            suppress: function () { suppressed = true; cancel(); }   // wait until the cursor shows, then hides, again
+        };
+    }
+    // Esc held >= holdMs releases the pointer; a shorter Esc is left alone (the client passes it to the remote).
+    function createEscHold(holdMs, now, setTimer, clearTimer, onRelease) {
+        var t0 = null, timer = null;
+        function stop() { if (timer !== null) { clearTimer(timer); timer = null; } t0 = null; }
+        function fire() { stop(); onRelease(); }
+        return {
+            down: function (repeat) {
+                if (t0 === null) { t0 = now(); timer = setTimer(fire, holdMs); return false; }
+                if (now() - t0 >= holdMs) { fire(); return true; }
+                return false;
+            },
+            up: function () { stop(); },
+            reset: stop,
+            held: function () { return t0 !== null; }
+        };
+    }
+
+    var api = { cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
                 rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
@@ -245,7 +293,7 @@
         if (!s) return;
         if (m.t === "open") { s.readyState = 1; s._emit("open"); }
         else if (m.t === "msg" && s.readyState === 1) {
-            if (m.kind === 1) s._emit("message", { data: String(m.data) });
+            if (m.kind === 1) { var txt = String(m.data); if (cap) cap.cursor(cursorHidden(txt)); s._emit("message", { data: txt }); }
             else {
                 var copy = new Uint8Array(m.data);                       // make it a buffer of THIS realm
                 s._emit("message", { data: s.binaryType === "arraybuffer" ? copy.buffer : new Blob([copy]) });
@@ -279,6 +327,94 @@
         for (var i = 0; i < entry.length; i++) await import(urls[entry[i]]);
     }
 
+    // ---- 3b. mouse capture (Pointer Lock) inside the frame ------------------------------------------
+    // The parent page cannot lock the pointer for us (the lock must be requested by the document that owns the
+    // element), so it sends {selkiesCapture: nonce, cmd} over window.postMessage (checked: source is the parent,
+    // origin is the real origin, nonce matches) and this code calls requestPointerLock on the client's input
+    // element. Replies go back the same way: {selkiesCapture: nonce, ev}. No data crosses but fixed words.
+    var cap = null, capFullscreen = false, overlay = null, pending = false;
+    function capTarget() {
+        return document.getElementById("overlayInput") || document.getElementById("videoCanvas")
+            || document.getElementById("videoWorkerCanvas") || document.querySelector("canvas") || document.documentElement;
+    }
+    function tellParent(ev) { try { window.parent.postMessage({ selkiesCapture: nonce, ev: ev }, parentOrigin); } catch (e) { /* gone */ } }
+    function removeOverlay() { if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay); overlay = null; }
+    function lockNow(el, onOk, onFail) {
+        var done = false;
+        function fail(e) { if (!done) { done = true; onFail(e); } }
+        function ok() { if (!done) { done = true; onOk(); } }
+        function plain() {
+            var p; try { p = el.requestPointerLock(); } catch (e) { fail(e); return; }
+            if (p && typeof p.then === "function") p.then(ok, fail);
+            else setTimeout(function () { if (document.pointerLockElement) ok(); else fail(new Error("no lock")); }, 300);
+        }
+        var p;
+        try { p = el.requestPointerLock({ unadjustedMovement: true }); } catch (e) { plain(); return; }
+        if (p && typeof p.then === "function") p.then(ok, function (e) { if (e && e.name === "NotSupportedError") plain(); else fail(e); });
+        else setTimeout(function () { if (document.pointerLockElement) ok(); else plain(); }, 300);
+    }
+    function keyLockEscape() {
+        try { if (capFullscreen && navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock(["Escape"]).then(
+            function () { tellParent("keylock"); }, function () { tellParent("nokeylock"); }); } catch (e) { tellParent("nokeylock"); }
+    }
+    function keyUnlock() { try { if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); } catch (e) { /* ignore */ } }
+    // Show "click to capture" over the frame; the click is a user gesture INSIDE this document, which always
+    // satisfies Pointer Lock's user-activation rule.
+    function showOverlay(auto) {
+        if (overlay) return;
+        var o = document.createElement("div");
+        o.setAttribute("role", "button");
+        o.style.cssText = "position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;"
+            + "background:rgba(0,0,0,.35);color:#fff;font:600 16px system-ui,sans-serif;cursor:pointer;text-align:center";
+        o.textContent = "Click to capture the mouse";
+        o.addEventListener("click", function (ev) {
+            ev.preventDefault(); ev.stopPropagation(); removeOverlay();
+            lockNow(capTarget(), function () {}, function () { tellParent("failed"); });
+        }, true);
+        document.body.appendChild(o); overlay = o;
+        tellParent(auto ? "needclick-auto" : "needclick");
+    }
+    function capture(auto) {
+        if (document.pointerLockElement) return;
+        if (pending) return;
+        pending = true;
+        lockNow(capTarget(), function () { pending = false; }, function () { pending = false; showOverlay(!!auto); });
+    }
+    var esc = null;
+    function releaseMouse() {
+        try { if (document.pointerLockElement) document.exitPointerLock(); } catch (e) { /* ignore */ }
+        removeOverlay();
+        if (cap) cap.suppress();
+    }
+    function setupCapture() {
+        cap = createAutoGrab(function () { capture(true); }, 250,
+            function (f, ms) { return setTimeout(f, ms); }, function (t) { clearTimeout(t); });
+        esc = createEscHold(1500, function () { return performance.now(); },
+            function (f, ms) { return setTimeout(f, ms); }, function (t) { clearTimeout(t); }, function () { releaseMouse(); tellParent("esc-hold"); });
+        document.addEventListener("pointerlockchange", function () {
+            if (document.pointerLockElement) { removeOverlay(); tellParent("locked"); keyLockEscape(); }
+            else { esc.reset(); keyUnlock(); cap.suppress(); tellParent("released"); }
+        });
+        document.addEventListener("pointerlockerror", function () { /* capture() decides via the request's promise */ });
+        // Fallback for browsers where Keyboard Lock does not reach this frame: the browser then releases the lock on a
+        // plain Esc by itself (nothing to do); where it does (or the key reaches us), a LONG hold releases it here.
+        document.addEventListener("keydown", function (ev) { if (ev.code === "Escape" && document.pointerLockElement) esc.down(ev.repeat); }, true);
+        document.addEventListener("keyup", function (ev) { if (ev.code === "Escape") esc.up(); }, true);
+    }
+    function onCapMessage(ev) {
+        if (ev.source !== window.parent || ev.origin !== parentOrigin) return;
+        var d = ev.data;
+        if (!d || typeof d !== "object" || d.selkiesCapture !== nonce) return;
+        if (d.cmd === "capture") capture(false);
+        else if (d.cmd === "release") releaseMouse();
+        else if (d.cmd === "fullscreen") {
+            capFullscreen = !!d.on;
+            cap.fullscreen(capFullscreen);
+            if (capFullscreen) { if (document.pointerLockElement) keyLockEscape(); }
+            else { releaseMouse(); keyUnlock(); }
+        }
+    }
+
     // ---- 4. the handshake: one port, from the parent only -----------------------------------------
     var booted = false, accepted = false;
     var parentOrigin = new URL(window.location.href).origin;     // the REAL origin of this document's URL
@@ -292,6 +428,8 @@
         port.onmessageerror = function () { fail("message error from the parent"); };
     });
     if (/^[A-Za-z0-9_-]{16,64}$/.test(nonce) && window.parent !== window) {
+        setupCapture();
+        window.addEventListener("message", onCapMessage);
         window.parent.postMessage({ selkiesReady: nonce }, parentOrigin);
     } else {
         fail("This page is only meant to run inside the Remote Desktop plugin.");

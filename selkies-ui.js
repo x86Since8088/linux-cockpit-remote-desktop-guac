@@ -78,10 +78,10 @@
     }
 
     // ---- the sandboxed Selkies frame --------------------------------------------------------------
-    // <iframe sandbox="allow-scripts">: NO allow-same-origin, so the frame has an opaque origin and cannot reach
+    // <iframe sandbox="allow-scripts allow-pointer-lock">: NO allow-same-origin, so the frame has an opaque origin and cannot reach
     // this page, its cockpit object, cookies or storage. Tokens deliberately absent: allow-same-origin (the point),
-    // allow-top-navigation, allow-popups, allow-forms, allow-modals, allow-downloads, allow-pointer-lock (the
-    // client uses it only for gaming mode, which is hidden). Fullscreen and clipboard are Permissions-Policy
+    // allow-top-navigation, allow-popups, allow-forms, allow-modals, allow-downloads. allow-pointer-lock IS granted:
+    // the "Capture mouse" button and the fullscreen auto-capture lock the pointer inside the frame. Fullscreen and clipboard are Permissions-Policy
     // delegations (the allow= attribute), not sandbox tokens.
     // This page owns the Cockpit channel, the key and the handle; the frame gets stream bytes over ONE
     // MessageChannel port, handed to a frame that proves it knows a one-time nonce from the URL fragment.
@@ -129,6 +129,31 @@
         if (msgListener) { global.removeEventListener("message", msgListener); msgListener = null; }
         if (bridge) { bridge.close(); bridge = null; }
     }
+    // ---- mouse capture (Pointer Lock inside the frame; see selkies-shell.js) --------------------------
+    var capNonce = null, CAP_EVENTS = { locked: 1, released: 1, "esc-hold": 1, needclick: 1, "needclick-auto": 1, failed: 1, keylock: 1, nokeylock: 1 };
+    function toCap(cmd, extra) {
+        if (!frame || !frame.contentWindow || !capNonce) return;
+        var m = { selkiesCapture: capNonce, cmd: cmd };
+        if (extra) Object.keys(extra).forEach(function (k) { m[k] = extra[k]; });
+        try { frame.contentWindow.postMessage(m, "*"); } catch (e) { /* frame gone */ }   // "*": an opaque origin cannot be named
+    }
+    function onCapEvent(ev) {
+        if (typeof ev !== "string" || !Object.prototype.hasOwnProperty.call(CAP_EVENTS, ev)) return;   // fixed words only
+        var cap = env && env.capture;
+        if (!cap) return;
+        if (ev === "locked") { cap.captured(); cap.keyLock(); }
+        else if (ev === "released" || ev === "esc-hold") cap.keyUnlock();
+        else if (ev === "needclick-auto") cap.toast(cap.CLICK_TEXT);
+        else if (ev === "needclick") cap.toast("Click the desktop to capture the mouse");
+        else if (ev === "failed") cap.toast("The browser refused to capture the mouse", "err");
+    }
+    function onFsChange() {
+        var fe = global.document.fullscreenElement || global.document.webkitFullscreenElement;
+        toCap("fullscreen", { on: !!(fe && frame && (fe === frame || fe.contains(frame))) });
+    }
+    function forceCapture() { toCap("capture"); }
+    function releaseCapture() { toCap("release"); if (env && env.capture) env.capture.keyUnlock(); }
+
     function showFrame() {
         var box = $("display");
         closeBridge();
@@ -137,10 +162,12 @@
         frame = f;
         f.className = "selkies-frame"; f.id = "selkies-frame";
         f.title = "Selkies desktop";
-        f.setAttribute("sandbox", "allow-scripts");
+        f.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
         f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen; autoplay");
         f.setAttribute("referrerpolicy", "no-referrer");
+        capNonce = nonce;
         msgListener = function (ev) {
+            if (ev.source === f.contentWindow && ev.origin === "null" && ev.data && ev.data.selkiesCapture === nonce) { onCapEvent(ev.data.ev); return; }
             // strict: from THIS frame's window, whose opaque origin serialises as "null", with THIS nonce, once
             if (handed || ev.source !== f.contentWindow || ev.origin !== "null") return;
             if (!ev.data || ev.data.selkiesReady !== nonce) return;
@@ -175,7 +202,7 @@
         superseded = true;
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
         closeBridge();
-        frame = null;
+        frame = null; capNonce = null;
         var box = $("display");
         box.innerHTML = "";
         var n = document.createElement("div"), p = document.createElement("p"), b = document.createElement("button");
@@ -268,8 +295,9 @@
         if (tickTimer) { global.clearInterval(tickTimer); tickTimer = null; }
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
         closeBridge();
+        releaseCapture();
         if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
-        frame = null;
+        frame = null; capNonce = null;
         if (release !== false) ctl.release();
         var bar = $("selkies-bar"); if (bar) bar.hidden = true;
         env.setBusy(false);
@@ -310,6 +338,10 @@
         if (f) f.addEventListener("click", function () {
             if (frame && frame.requestFullscreen) frame.requestFullscreen().catch(function () {});
         });
+        var cp = $("selkies-capture");
+        if (cp) cp.addEventListener("click", forceCapture);
+        global.document.addEventListener("fullscreenchange", onFsChange);
+        global.document.addEventListener("webkitfullscreenchange", onFsChange);
         if (en) en.addEventListener("click", endSession);
         var dc = $("selkies-disconnect");
         if (dc) dc.addEventListener("click", disconnect);
@@ -320,7 +352,7 @@
     }
 
     global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
-                             active: function () { return isActive; }, renderDeps: renderDeps,
+                             active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); }) : Promise.resolve(); },
                              _state: function () { return ctl ? ctl.state() : null; } };
 })(window);

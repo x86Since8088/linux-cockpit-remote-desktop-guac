@@ -356,3 +356,6 @@ html.monitor #seatbar .seathint { margin-left:auto; flex:0 1 auto; min-width:6re
 #mediabanner[hidden] { display:none; }
 #mediabanner button { font-size:.9rem; padding:.2rem .8rem; cursor:pointer; }
 #mediabanner .note { font-size:.72rem; color:#cfd8dc; text-align:center; }
+
+/* Fullscreen scroll lock: set on <html> and <body> by guac-rdp.js while any element of ours is fullscreen. */
+html.fs-noscroll, body.fs-noscroll { overflow: hidden !important; }

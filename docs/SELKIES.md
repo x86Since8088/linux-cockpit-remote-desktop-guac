@@ -62,11 +62,11 @@ it speaks as that user. The Selkies *client* is the part this design does not tr
 (next section).
 
 **The Selkies client is sandboxed.** It is third-party code that needs a relaxed CSP, so it runs in
-`<iframe sandbox="allow-scripts">` with **no `allow-same-origin`**: an opaque origin that cannot reach
+`<iframe sandbox="allow-scripts allow-pointer-lock">` with **no `allow-same-origin`**: an opaque origin that cannot reach
 `parent.cockpit`/`top.cockpit` (including an elevated superuser channel), the page's DOM, cookies or storage, and cannot
 open a Cockpit channel of its own. Sandbox tokens deliberately absent: `allow-same-origin` (the whole point),
-`allow-top-navigation`, `allow-popups`, `allow-forms`, `allow-modals`, `allow-downloads`, `allow-pointer-lock` (the
-client uses it only for its gaming mode, which is hidden). Fullscreen and clipboard are Permissions-Policy
+`allow-top-navigation`, `allow-popups`, `allow-forms`, `allow-modals`, `allow-downloads`. `allow-pointer-lock` is granted since 1.13.4
+(the "Capture mouse" button and the fullscreen auto-capture lock the pointer inside the frame; see the last section). Fullscreen and clipboard are Permissions-Policy
 delegations (`allow="fullscreen; clipboard-read; clipboard-write"`), not sandbox tokens. Because cockpit-ws sends
 `Cross-Origin-Resource-Policy: same-origin`, a sandboxed frame cannot load a single subresource by URL, so the frame
 document (`selkies-web/index.html`) is a minimal **shell**: one inline script (`selkies/selkies-shell.js`, pinned by
@@ -277,7 +277,7 @@ use them until checked; see todo.md.
 ## The Session modal "Streaming" selector (1.13.2)
 
 The select is never disabled while Selkies is installed. Per Session target Guacamole is always selectable and its option names what it
-does (Isolated: "Guacamole \u2014 GNOME Remote Login (RDP)"; virtual, console, greeter, remote: "Guacamole (RDP)"; wayland-vnc, vnc: "Guacamole
+does (Isolated: "Guacamole — GNOME Remote Login (RDP)"; virtual, console, greeter, remote: "Guacamole (RDP)"; wayland-vnc, vnc: "Guacamole
 (VNC)"). Selkies is selectable only for Isolated and only when the probe says usable; elsewhere the option is shown disabled with the reason
 in its text. A choice that becomes disabled falls back to Guacamole. While a session is connected the choice may change; it applies on the
 next Connect. The pick is remembered per target while the page is open and the existing control persistence (`stream`) restores the last one.
@@ -372,3 +372,39 @@ them because no client file links to them). `selkies/selkies-shell.js` creates b
 WebAssembly needs it; it does not allow `eval()`). Check: the frame console says "Audio Decoder Worker decodes on libopus in WASM".
 The page's "Click to enable sound and clipboard" banner (pop-outs) also gives the frame the top-level user activation Chrome's autoplay
 rule asks for; inside the frame a press or key resumes the client's own AudioContext.
+
+## Fullscreen: scroll lock and mouse capture (1.13.4)
+
+**Scroll lock.** While any element of the plugin is fullscreen (the Guacamole display or the Selkies frame, main page or pop-out, standard or
+webkit-prefixed event, or already fullscreen at load) `html` and `body` get the class `fs-noscroll` (`overflow: hidden`), and wheel and
+page keys (arrows, PageUp/Down, Home/End, Space, outside form controls) are not allowed to scroll the outer page. A class toggle, so leaving
+fullscreen restores exactly what was there.
+
+**Capture mouse (Pointer Lock).** A "Capture mouse" button sits next to each Fullscreen button (main bar, pop-out bar, Selkies bar). Selkies: the
+page posts `{selkiesCapture: <nonce>, cmd: "capture"}` to the frame (checked in the frame: sender is the parent, real origin, nonce); the shell
+calls `requestPointerLock({unadjustedMovement: true})` (plain `requestPointerLock()` when refused) on the client's `#overlayInput`, the same
+element the client's own gaming mode locks, so the client switches to relative motion by itself. This needs `allow-pointer-lock` in the sandbox.
+`allow="pointer-lock"` is NOT set: Chromium has no such permissions-policy feature (it logs "Unrecognized feature"); the sandbox token is the
+control. Checked in Chromium 2026-12-06 (cptest, branch files served by request interception): a click on the page's button, forwarded by
+`postMessage`, DOES satisfy the lock's user-activation rule outside fullscreen. Where the browser refuses (no activation, e.g. fullscreen
+without a click), the shell shows an in-frame "Click to capture the mouse" overlay and that click locks. In Selkies fullscreen the page's bar is
+covered by the frame, so there the overlay (and the auto-capture below) is the way in.
+Guacamole: `Guacamole.Mouse` only knows absolute positions, so while locked the page adds `movementX/Y` to a clamped virtual position, swallows
+the display's `mousemove` and sends that position (button events get the same position); one small block, so Guacamole IS supported.
+The toast "Mouse captured for fullscreen app support — press and hold Esc to release the mouse" shows on every lock (page `showToast`, also for
+the Selkies path).
+
+**Esc and Keyboard Lock.** `navigator.keyboard.lock(["Escape"])` is attempted in fullscreen, but Chromium refuses it in both iframes ("must be
+called from a primary top-level browsing context"): Cockpit puts the plugin in an iframe, and the Selkies frame is one inside that. So a plain
+Esc releases the pointer lock at once (the browser's own rule) rather than being passed to the remote application, and the press-and-hold
+behaviour is not available. The 1.5 s Esc-hold timer (page and frame, `createEscHold`) is in place for the cases where the key does reach the
+page (a browser that grants the lock). The Selkies client's own gaming mode (Ctrl+Shift+G / X; fullscreen + pointer lock + Keyboard Lock, Esc three
+times to leave) is unchanged and is also top-level-only for the keyboard part.
+
+**Remote pointer grab.** Selkies has no "pointer grabbed" message. The nearest signal is the server's `cursor,<json>` message: an application that
+grabs the pointer normally hides its cursor, and the message then has no image (`curdata` empty) or handle 0. `selkies-shell.js` watches the
+text messages it passes to the client; while the page reports fullscreen, a cursor that stays hidden for 250 ms triggers a capture (once per
+hidden edge; a manual release is not undone until the cursor has shown and hidden again). If the browser refuses (no gesture) the frame arms the
+overlay and the page shows "Click to capture the mouse for this app". It is a heuristic: an application that hides its cursor without grabbing
+(a video player) is captured too; Esc releases. No server flag exists for this and none is set. Not verified against a real game on cptest.
+Guacamole cannot see remote grabs: only the manual button.

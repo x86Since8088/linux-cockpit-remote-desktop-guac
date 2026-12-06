@@ -21,6 +21,12 @@ do. Memory only points here.
 - Live check owed after deploy: the "Log off remote desktop" panel entry in a real browser (the broker op was verified live as a test account), and an owner click-test of the selector.
 
 ## Live verification still owed
+- **Fullscreen scroll lock + mouse capture (1.13.4.20261206, built, branch-checked on cptest by request interception, not deployed).** Verified in
+  headless Chromium: sandbox `allow-scripts allow-pointer-lock`, the button locks the pointer in the Selkies frame without fullscreen (postMessage
+  gesture accepted), the toast shows, `fs-noscroll` is set in fullscreen and removed on exit. Owed with a real browser and mouse: capture in
+  fullscreen (overlay click), the auto-capture on a real hidden-cursor application (a game), Guacamole relative motion under lock, and the
+  scroll lock on a page that really scrolls. Known gap: Keyboard Lock is refused in both iframes, so press-and-hold Esc is not available (plain
+  Esc releases). Open idea: make Cockpit's plugin frame top-level (pop-out as a top-level page) or fullscreen a wrapper that keeps the bar visible.
 - **Selkies runs in the user's own login session (1.13.0.20261205, DEPLOYED on edt1 2026-12-06 00:09; broker restarted, relay
   untouched).** Verified live 2026-12-06 in the desktop's own environment (DISPLAY=:2, the real `/run/user/1000/bus`, unit in
   `user@1000.service/app.slice`, NoNewPrivs 0): `systemd-run --user --scope true` OK, a snap (`firefox --version`) runs (snap tracking

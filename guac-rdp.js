@@ -789,6 +789,141 @@
         });
         return b;
     }
+    // ---- Fullscreen scroll lock + mouse capture (Pointer Lock) ------------------------------------
+    // While ANY element of ours is fullscreen (the Guacamole display, the Selkies frame; main page or pop-out) the
+    // outer document must not scroll: html and body get the class below (CSS: overflow hidden) and wheel / page keys
+    // are swallowed. A class toggle, so leaving fullscreen restores exactly what was there (no inline style written).
+    // TESTHOOK:FSCAPTURE:BEGIN -- tests/js/fullscreen_capture.test.js extracts this block verbatim (pure helpers only).
+    var FS_SCROLL_CLASS = "fs-noscroll", ESC_HOLD_MS = 1500;
+    var FS_SCROLL_KEYS = { ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, PageUp: 1, PageDown: 1, Home: 1, End: 1, Space: 1 };
+    function fsActive(doc) { return !!(doc.fullscreenElement || doc.webkitFullscreenElement); }
+    function fsScrollApply(doc) {
+        var on = fsActive(doc);
+        [doc.documentElement, doc.body].forEach(function (el) { if (el && el.classList) el.classList.toggle(FS_SCROLL_CLASS, on); });
+        return on;
+    }
+    // true = this key would scroll the outer page (and is not meant for a form control), so swallow it
+    function fsScrollKeyBlocked(ev) {
+        if (!FS_SCROLL_KEYS[ev.code]) return false;
+        if (ev.ctrlKey || ev.altKey || ev.metaKey) return false;
+        var t = ev.target, tag = t && t.tagName ? String(t.tagName).toUpperCase() : "";
+        if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON" || (t && t.isContentEditable)) return false;
+        return true;
+    }
+    // Esc held >= holdMs releases the mouse; a shorter Esc is left alone (it goes on to the remote application).
+    function createEscHold(holdMs, now, setTimer, clearTimer, onRelease) {
+        var t0 = null, timer = null;
+        function stop() { if (timer !== null) { clearTimer(timer); timer = null; } t0 = null; }
+        function fire() { stop(); onRelease(); }
+        return {
+            down: function () {
+                if (t0 === null) { t0 = now(); timer = setTimer(fire, holdMs); return false; }
+                if (now() - t0 >= holdMs) { fire(); return true; }
+                return false;
+            },
+            up: stop, reset: stop,
+            held: function () { return t0 !== null; }
+        };
+    }
+    // Relative pointer for Guacamole while the pointer is locked: add the movement, keep it inside the display.
+    function plMove(pos, dx, dy, w, h) {
+        var x = Math.max(0, Math.min(Math.max(0, w - 1), pos.x + (dx || 0)));
+        var y = Math.max(0, Math.min(Math.max(0, h - 1), pos.y + (dy || 0)));
+        return { x: x, y: y };
+    }
+    // TESTHOOK:FSCAPTURE:END
+    var CAPTURE_TEXT = "Mouse captured for fullscreen app support — press and hold Esc to release the mouse";
+    var CAPTURE_CLICK_TEXT = "Click to capture the mouse for this app";
+    var plActive = false, plPos = { x: 0, y: 0 }, escHold = null;
+
+    function kbLockEscape() {
+        // A held "Special keys" toggle already locks EVERY key (a superset); never narrow it.
+        var sk = document.getElementById("specialkeys");
+        if (sk && sk.getAttribute("aria-pressed") === "true") return;
+        try { if (fsActive(document) && navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock(["Escape"]).catch(function () {}); }
+        catch (e) { /* not available here (iframe / insecure): the Esc-hold fallback below still applies */ }
+    }
+    function kbUnlock() {
+        var sk = document.getElementById("specialkeys");
+        if (sk && sk.getAttribute("aria-pressed") === "true" && fsActive(document)) return;
+        try { if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); } catch (e) { /* ignore */ }
+    }
+    function requestLockPrefRaw(el, onOk, onFail) {
+        function plain() {
+            var p; try { p = el.requestPointerLock(); } catch (e) { onFail(e); return; }
+            if (p && p.then) p.then(onOk, onFail);
+        }
+        var p; try { p = el.requestPointerLock({ unadjustedMovement: true }); } catch (e) { plain(); return; }
+        if (p && p.then) p.then(onOk, function (e) { if (e && e.name === "NotSupportedError") plain(); else onFail(e); });
+    }
+    function guacEl() {
+        try { return client && client.getDisplay ? client.getDisplay().getElement() : null; } catch (e) { return null; }
+    }
+    function guacCapture() {
+        var el = guacEl();
+        if (!el || !el.requestPointerLock) { showToast(el ? "This browser cannot capture the mouse." : "Connect to a desktop first.", "err"); return; }
+        if (document.pointerLockElement === el) return;
+        requestLockPrefRaw(el, function () {}, function () { showToast("The browser refused to capture the mouse", "err"); });
+        try { $("display").focus(); } catch (e) { /* keep keys landing in the session */ }
+    }
+    function guacReleaseCapture() {
+        if (escHold) escHold.reset();
+        plActive = false;
+        try { if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock(); } catch (e) { /* ignore */ }
+        kbUnlock();
+    }
+    function plFix(st) {          // while locked the browser's x/y are frozen: substitute the relative position
+        if (!plActive) return st;
+        return new Guacamole.Mouse.State(plPos.x, plPos.y, st.left, st.middle, st.right, st.up, st.down);
+    }
+    function installCaptureListeners() {
+        escHold = createEscHold(ESC_HOLD_MS, function () { return Date.now(); },
+            function (f, ms) { return window.setTimeout(f, ms); }, function (t) { window.clearTimeout(t); },
+            function () { guacReleaseCapture(); });
+        function onFs() {
+            fsScrollApply(document);
+            if (!fsActive(document)) guacReleaseCapture();
+        }
+        document.addEventListener("fullscreenchange", onFs);
+        document.addEventListener("webkitfullscreenchange", onFs);
+        document.addEventListener("pointerlockchange", function () {
+            var el = guacEl();
+            if (el && document.pointerLockElement === el) {
+                var st = xmLastState || { x: 0, y: 0 };
+                plPos = { x: st.x, y: st.y }; plActive = true;
+                showToast(CAPTURE_TEXT);
+                kbLockEscape();
+            } else if (plActive) { plActive = false; escHold.reset(); kbUnlock(); }
+        });
+        document.addEventListener("wheel", function (e) { if (fsActive(document)) e.preventDefault(); }, { passive: false });
+        document.addEventListener("keydown", function (e) {
+            if (fsActive(document) && fsScrollKeyBlocked(e)) e.preventDefault();
+            if (plActive && e.code === "Escape") escHold.down();
+        }, true);
+        document.addEventListener("keyup", function (e) { if (e.code === "Escape") escHold.up(); }, true);
+        var box = $("display");
+        if (box) box.addEventListener("mousemove", function (e) {
+            if (!plActive || !client) return;
+            e.stopPropagation();       // Guacamole.Mouse only knows absolute (frozen) positions; feed it relative ones instead
+            var d = client.getDisplay(), s = curScale || 1;
+            plPos = plMove(plPos, e.movementX, e.movementY, d.getWidth() * s, d.getHeight() * s);
+            var b = xmLastState || {};
+            xmNoteState({ x: plPos.x, y: plPos.y, left: b.left, middle: b.middle, right: b.right });
+            client.sendMouseState(guestMouseState(new Guacamole.Mouse.State(plPos.x, plPos.y, !!b.left, !!b.middle, !!b.right, false, false)));
+        }, true);
+        fsScrollApply(document);       // already fullscreen at load
+    }
+    function addCaptureButton(bar) {
+        var b = document.createElement("button");
+        b.id = "capture"; b.type = "button"; b.className = "sec";
+        b.textContent = "Capture mouse";
+        b.title = "Capture the mouse (Pointer Lock) for an application that needs it, e.g. a fullscreen game. Press and hold Esc to release.";
+        b.addEventListener("click", function () {
+            if (selkiesActive() && window.GuacSelkiesUI.capture) window.GuacSelkiesUI.capture(); else guacCapture();
+        });
+        bar.appendChild(b);
+        return b;
+    }
     // A one-shot key TAP into the session (press then release), for keys the local
     // OS refuses to hand the browser -- above all the Windows/Super key, which
     // GNOME/Wayland (mutter) and Windows both reserve at the compositor/OS level
@@ -1316,6 +1451,7 @@
         var card = buildSessionCard();
         addSessionButton(bar, card);
         addFullscreenButton(bar);
+        addCaptureButton(bar);
         addSpecialKeysToggle(bar);
         addWinKeyButton(bar);
         addClipboardButtons(bar);
@@ -1455,6 +1591,7 @@
         var card = buildSessionCard();
         addSessionButton(bar, card);
         addFullscreenButton(bar);
+        addCaptureButton(bar);
         addSpecialKeysToggle(bar);
         addWinKeyButton(bar);
         addClipboardButtons(bar);
@@ -1485,6 +1622,7 @@
         var card = buildSessionCard();
         var sessionBtn = addSessionButton(bar, card);
         bar.insertBefore(sessionBtn, bar.firstChild);   // the primary entry point now; lead with it
+        addCaptureButton(bar);
         addClipboardButtons(bar);
         addViewLogsButton(bar);
         // Restore the active tab from the URL (?tab=sessions etc.), same as a
@@ -1892,6 +2030,7 @@
         // tick, indefinitely (found while verifying the focus-loss fix below,
         // pre-existing, not introduced by it).
         if (keyboard) { keyboard.reset(); keyboard.onkeydown = keyboard.onkeyup = null; keyboard = null; }
+        guacReleaseCapture();   // pointer lock + Escape keyboard lock end with the session
         resetShiftAdjust();   // a mid-press disconnect must not leak a stale add/remove into the next session
         var lockBox = $("display");
         if (lockBox && lockSyncHandler) lockBox.removeEventListener("keydown", lockSyncHandler, true);
@@ -2432,9 +2571,9 @@
         // Divide the mouse position by the live display scale (guestMouseState) so
         // clicks land on the right guest pixel at any zoom and after any resize.
         if (typeof mouse.onEach === "function")
-            mouse.onEach(["mousedown", "mouseup", "mousemove"], function (e) { xmNoteState(e.state); if (client) client.sendMouseState(guestMouseState(e.state)); });
+            mouse.onEach(["mousedown", "mouseup", "mousemove"], function (e) { var st = plFix(e.state); xmNoteState(st); if (client) client.sendMouseState(guestMouseState(st)); });
         else
-            mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = function (st) { xmNoteState(st); if (client) client.sendMouseState(guestMouseState(st)); };
+            mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = function (st) { st = plFix(st); xmNoteState(st); if (client) client.sendMouseState(guestMouseState(st)); };
         installExtraMouse(box);   // I87: thumb wheel + back/forward (capture phase, before Guacamole.Mouse)
         // Keyboard capture needs FOCUS. This plugin runs inside a Cockpit iframe,
         // and Guacamole.Keyboard only sees keydown/keyup while its target element
@@ -3960,8 +4099,10 @@
         $("popout").addEventListener("click", openSeatWindow);
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
             $: $, setStatus: setStatus,
+            capture: { toast: showToast, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); }
         });
+        installCaptureListeners();
         refreshUi();
         setStatus("Idle. Choose a session and connect.");
         // Pop-up modes: #monitor = a fresh virtual monitor (closes with the window);
