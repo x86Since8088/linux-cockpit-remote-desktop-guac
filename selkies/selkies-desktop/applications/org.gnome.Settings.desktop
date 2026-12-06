@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Settings (hidden in the Selkies desktop)
+Comment=Shadows the system entry of the same id inside the Selkies desktop only: it configures the physical GNOME session
+Exec=/bin/true
+NoDisplay=true

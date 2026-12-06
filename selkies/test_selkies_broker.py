@@ -1043,6 +1043,7 @@ class DesktopIsolationAndLogoff(unittest.TestCase):
         for v in ("GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb", "SDL_VIDEODRIVER=x11", "MOZ_ENABLE_WAYLAND=0",
                   "ELECTRON_OZONE_PLATFORM_HINT=x11", "CLUTTER_BACKEND=x11", "XDG_SESSION_TYPE=x11"):
             self.assertIn(v, code)
+        self.assertIn("export DISABLE_WAYLAND=1", code)          # snap desktop-launch skips its wayland-0 override
         self.assertRegex(code, r'export WAYLAND_DISPLAY="\$nowl"')
         self.assertIn('nowl="$rt/edy-rdp-selkies-no-wayland"', code)
         self.assertNotRegex(code, r"WAYLAND_DISPLAY=\S*wayland-\d")
@@ -1055,6 +1056,77 @@ class DesktopIsolationAndLogoff(unittest.TestCase):
         s, code = self._code("edy-rdp-selkies-start.sh")
         self.assertRegex(code, r'export XDG_DATA_DIRS="\$\{EDY_RDP_SELKIES_DATA_DIR:-/usr/share/edy-rdp/selkies-desktop\}:')
         self.assertLess(code.index("export XDG_DATA_DIRS"), code.index('exec "$BIN"'))
+
+    def _fn(self, name, start="# BEGIN pin_logoff_launcher", end="# END pin_logoff_launcher"):
+        s = open(os.path.join(self.here, name)).read()
+        return s[s.index(start):s.index(end)]
+
+    def _pin(self, initial):
+        d = tempfile.mkdtemp(); os.makedirs(os.path.join(d, "selkies-desktop"))
+        f = os.path.join(d, "selkies-desktop", "config")
+        if initial is not None:
+            open(f, "w").write(initial)
+        script = self._fn("edy-rdp-selkies-start.sh") + "\npin_logoff_launcher; pin_logoff_launcher\n"
+        subprocess.run(["bash", "-c", script], env=dict(os.environ, XDG_CONFIG_HOME=d), check=True)
+        return open(f).read(), sorted(os.listdir(os.path.join(d, "selkies-desktop")))
+
+    def test_run_pins_the_logoff_launcher_before_the_panel_starts(self):
+        s, code = self._code("edy-rdp-selkies-start.sh")
+        self.assertLess(code.index("pin_logoff_launcher || true"), code.index('exec "$BIN"'))
+        self.assertNotIn("SELKIES_DESKTOP_LAUNCHERS", code)      # selkies session does not pass it to the panel
+
+    def test_pin_logoff_launcher_adds_merges_and_is_idempotent(self):
+        out, files = self._pin(None)
+        self.assertEqual(out, "launchers = edy-rdp-selkies-logoff\n"); self.assertEqual(files, ["config"])
+        self.assertEqual(self._pin("files_hidden = true\n")[0], "files_hidden = true\nlaunchers = edy-rdp-selkies-logoff\n")
+        self.assertEqual(self._pin("launchers = firefox_firefox\nx = 1\n")[0],
+                         "launchers = firefox_firefox,edy-rdp-selkies-logoff\nx = 1\n")
+        self.assertEqual(self._pin("launchers=a, b.desktop ,\n")[0], "launchers = a, b.desktop,edy-rdp-selkies-logoff\n")
+        self.assertEqual(self._pin("launchers = edy-rdp-selkies-logoff.desktop\n")[0], "launchers = edy-rdp-selkies-logoff.desktop\n")
+
+    def test_pin_logoff_launcher_unparseable_value_falls_back_to_just_logoff(self):
+        for bad in ('launchers = a;"b"\n', "launchers = $(x)\n", "launchers =\n"):
+            self.assertEqual(self._pin(bad)[0], "launchers = edy-rdp-selkies-logoff\n", bad)
+
+    def _ff(self, ini_text, extra=()):
+        d = tempfile.mkdtemp(); log = os.path.join(d, "log")
+        ini = os.path.join(d, ".mozilla", "firefox", "profiles.ini")
+        os.makedirs(os.path.dirname(ini))
+        if ini_text is not None:
+            open(ini, "w").write(ini_text)
+        fake = os.path.join(d, "fakeff")
+        open(fake, "w").write('#!/bin/sh\necho "$@" >> %s\n[ "$1" = -CreateProfile ] && printf "[Profile1]\\nName=$2\\n" >> %s\nexit 0\n' % (log, ini))
+        os.chmod(fake, 0o755)
+        env = dict(os.environ, EDY_RDP_SELKIES_FF_BIN=fake, EDY_RDP_SELKIES_FF_HOME=d)
+        for _ in range(2):
+            subprocess.run([os.path.join(self.here, "edy-rdp-selkies-firefox.sh"), *extra], env=env, check=True)
+        return open(log).read().splitlines(), open(ini).read()
+
+    def test_firefox_wrapper_creates_the_profile_once_and_always_passes_p_selkies(self):
+        calls, ini = self._ff("[Profile0]\nName=default\n", ("https://x/",))
+        self.assertEqual(calls, ["-CreateProfile selkies", "-P selkies https://x/", "-P selkies https://x/"])
+        self.assertEqual(ini.count("Name=selkies"), 1)
+        calls, _ = self._ff("[Profile0]\nName=default\n[Profile1]\nName=selkies\n")
+        self.assertEqual(calls, ["-P selkies", "-P selkies"])                 # present: no -CreateProfile
+        code = self._code("edy-rdp-selkies-firefox.sh")[1]
+        self.assertIn('exec "$bin" -P "$PROFILE" "$@"', code)
+        self.assertNotIn("--new-instance", code)                              # a 2nd launch must reuse the instance
+
+    def test_firefox_entry_shadows_the_snap_id_only_inside_selkies(self):
+        root = os.path.dirname(self.here)
+        inst = open(os.path.join(root, "install.sh")).read()
+        a = os.path.join(self.here, "selkies-desktop", "applications")
+        for name in ("firefox_firefox.desktop", "org.gnome.Settings.desktop", "org.gnome.Shell.Extensions.desktop"):
+            line = [l for l in inst.splitlines() if "applications/" + name + ":/" in l]
+            self.assertTrue(line, name)
+            self.assertIn(":/usr/share/edy-rdp/selkies-desktop/applications/" + name, line[0])
+            self.assertNotIn(":/usr/share/applications", line[0]); self.assertNotIn("/var/lib/snapd", line[0])
+        d = open(os.path.join(a, "firefox_firefox.desktop")).read()
+        self.assertIn("Exec=@LIBEXEC@/edy-rdp-selkies-firefox %u", d)
+        self.assertNotIn("/snap/bin/firefox", d)
+        for n in ("org.gnome.Settings.desktop", "org.gnome.Shell.Extensions.desktop"):
+            self.assertIn("NoDisplay=true", open(os.path.join(a, n)).read())
+        self.assertIn("selkies/edy-rdp-selkies-firefox.sh:edy-rdp-selkies-firefox", inst)
 
     def test_logoff_entry_is_not_installed_into_the_system_applications_dir(self):
         root = os.path.dirname(self.here)

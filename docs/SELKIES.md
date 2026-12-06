@@ -261,6 +261,25 @@ account: Selkies still picks its X11 backend with that `WAYLAND_DISPLAY` set, an
 Selkies Xvfb (`xwininfo -root -tree`). Limit: a single-instance app (GApplication / D-Bus activated) that is ALREADY running on the
 physical desktop still opens there, because the session bus is shared on purpose (snap tracking, systemd scopes).
 
+**Snap apps (1.13.8).** `selkies session` does not pass our `WAYLAND_DISPLAY` sentinel through to `selkies-desktop` (GDK_BACKEND and
+XDG_SESSION_TYPE do survive), so the sentinel alone protected nothing. The snapcraft gnome `desktop-launch` (LibreOffice snap) then defaulted to
+`wayland-0`, found the physical session's socket and exported `GDK_BACKEND=wayland`, `QT_QPA_PLATFORM=wayland-egl`, `WAYLAND_DISPLAY=wayland-0`,
+so the app opened on the physical screen. `run` now also exports `DISABLE_WAYLAND=1`, which that launcher (and the kf6-core24 `desktop-launch6`) checks
+to skip the wayland detection. Already-running single-instance apps on the physical desktop still open there.
+
+**Firefox (1.13.8).** The Firefox snap that runs on the physical desktop shares the session bus, so a launch from Selkies opened a window in THAT
+instance. The Selkies-only entry `firefox_firefox.desktop` (same id as the snap's, so it shadows it only inside Selkies: menu, favorites, `xdg-open`
+and default-browser links) runs `edy-rdp-selkies-firefox`, which creates the Firefox profile `selkies` once and runs `firefox -P selkies`. The profile
+is separate: its own bookmarks, history and logins, unless the user signs in to Firefox Sync. The physical Firefox and its profile are untouched. A second
+launch opens a window in the running selkies instance (`--new-instance` would fail with "already running"). The snap cannot read the Selkies X cookie, so
+the wrapper copies it to `~/snap/firefox/common/.edy-rdp-selkies-xauthority` (0600) and points `XAUTHORITY` there.
+
+**Panel button and hidden entries (1.13.8).** `run` adds `edy-rdp-selkies-logoff` to `launchers` in `~/.config/selkies-desktop/config` (comma
+or space separated desktop-file ids, empty by default), keeping the user's own entries. `SELKIES_DESKTOP_LAUNCHERS` has no effect because
+`selkies session` starts the panel with its own environment. `org.gnome.Settings` and `org.gnome.Shell.Extensions` are shadowed with `NoDisplay=true`
+(they configure the physical GNOME session); no other menu entry runs a logout, shutdown or session-quit command. A terminal in the desktop can still
+run anything the user can, which is by design.
+
 **Log off.** The panel has no logout entry. `edy-rdp-selkies-logoff` (libexec) runs as the user inside the desktop, asks the broker
 (`/run/edy-rdp/selkies.sock`, peer credentials) for `list`, and sends `stop` by public handle for the entry whose uid is its own,
 never another user's; it does not call systemctl (the broker owns linger and secret cleanup). Its launcher

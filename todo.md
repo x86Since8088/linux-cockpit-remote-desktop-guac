@@ -21,6 +21,8 @@ do. Memory only points here.
 - Live check owed after deploy: the "Log off remote desktop" panel entry in a real browser (the broker op was verified live as a test account), and an owner click-test of the selector.
 
 ## Live verification still owed
+- **Firefox + panel Log off (1.13.8.20261206, built, not deployed).** Firefox `-P selkies` and the panel launcher were verified live (Firefox as the owner on the Selkies display; the launcher on a test account's panel with the same config line). Owed after deploy: the menu entry/xdg-open path with the installed wrapper path, and that the pinned button appears on a real restart.
+- **Snap apps vs the physical screen (1.13.8.20261206, built, not deployed).** `DISABLE_WAYLAND=1` is exported by `run`; verify LibreOffice (snap) opens on the Selkies display after a session restart. Single-instance apps already running on the physical desktop still open there.
 - **Pop-out uses the Session modal (1.13.7.20261206, built, not deployed).** Owed with a real browser: the Connect click in the modal really resumes audio and
   shows the clipboard-read prompt, a refresh/Reconnect of a chosen pop-out skips the modal, switching source in the modal while connected reconnects, and the
   hint with a real signed-in seat.
