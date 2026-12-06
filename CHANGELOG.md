@@ -1,3 +1,8 @@
+## 1.14.1.20261206 - 2026-12-06
+
+- **Companion provisioning units can create the home.** `ProtectHome=read-only` in `edy-rdp-selkies-companion-{enable,disable}@.service.in` overrode `ReadWritePaths=/home`, so `useradd --create-home` exited 12. Both units now use `ProtectHome=no` (`ProtectSystem=strict` and `ReadWritePaths=/home` stay); a template test forbids read-only/yes/tmpfs.
+- **A failed `useradd` no longer leaves a half-made account.** If `useradd` fails and the account (not there before the call) now exists, it is removed with `userdel --remove` (and `groupdel` if its user group remains) and `useradd-failed` is returned; a pre-existing account is never touched, so the next enable does not hit `name-collision`.
+
 ## 1.14.0.20261206 - 2026-12-06
 
 - **"Use companion account" for the Selkies desktop (phase 1 of docs/SELKIES-MODES.md).** A Session-modal toggle (Isolated + Selkies) runs the Selkies
