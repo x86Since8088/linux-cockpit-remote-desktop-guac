@@ -503,7 +503,7 @@ class Transport(unittest.TestCase):
         with open(pwf, "w") as fh:
             fh.write(self.password)
         os.chmod(pwf, 0o440)
-        self.fake = FakeSelkies(os.path.join(self.sockdir, str(ME), "selkies.sock"), B.BASIC_USER, self.password)
+        self.fake = FakeSelkies(os.path.join(self.sockdir, str(ME), B.SOCK_NAME), B.BASIC_USER, self.password)
         self.fake.start()
         c = B.Config(sock_dir=self.sockdir, secret_dir=self.secdir, secret_uid=ME, key_ttl=600.0, idle_ttl=900.0)
         self.sysd = FakeSysd()
@@ -559,7 +559,7 @@ class Transport(unittest.TestCase):
     def test_second_page_attach_supersedes_the_first_with_an_explicit_frame_and_no_ping_pong(self):
         # a multi-connection upstream (the default fake accepts one)
         self.fake.srv.close()
-        sp = os.path.join(self.sockdir, str(ME), "selkies.sock")
+        sp = os.path.join(self.sockdir, str(ME), B.SOCK_NAME)
         os.unlink(sp)
         self.fake = FakeSelkiesMany(sp, B.BASIC_USER, self.password); self.fake.start()
         st = self.rpc(op="start"); self.assertTrue(st["ok"])
@@ -592,7 +592,7 @@ class Transport(unittest.TestCase):
 
     def test_a_page_that_reconnects_alone_is_never_superseded(self):
         self.fake.srv.close()
-        sp = os.path.join(self.sockdir, str(ME), "selkies.sock")
+        sp = os.path.join(self.sockdir, str(ME), B.SOCK_NAME)
         os.unlink(sp)
         self.fake = FakeSelkiesMany(sp, B.BASIC_USER, self.password); self.fake.start()
         st = self.rpc(op="start")
@@ -688,9 +688,16 @@ class Misc(unittest.TestCase):
                     "--command-enabled=false", "--ui-show-sidebar=false"):
             self.assertIn(off, s)
         self.assertIn("--unix-socket=", s); self.assertNotIn("--port", s); self.assertNotIn("--public", s)
-        u = open(os.path.join(here, "..", "systemd", "edy-rdp-selkies@.service.in")).read()
-        for need in ("UMask=0077", "User=%i", "CPUQuota=", "MemoryMax=", "RuntimeDirectoryMode=0700"):
+        self.assertIn("--host", s)                                       # share the user's runtime dir and REAL session bus
+        self.assertIn("--unix-socket=", s)
+        u = open(os.path.join(here, "..", "systemd", "edy-rdp-selkies.user.service")).read()
+        for need in ("ExecStart=@LIBEXEC@/edy-rdp-selkies-start run %U", "ExecStopPost=", "KillMode=control-group"):
             self.assertIn(need, u)
+        # a login-equivalent desktop: none of the sandboxing that breaks snap, sudo, fusermount3, scopes (as DIRECTIVES, not prose)
+        directives = "\n".join(l for l in u.splitlines() if not l.lstrip().startswith("#"))
+        for gone in ("NoNewPrivileges", "RestrictSUIDSGID", "ProtectSystem", "PrivateTmp", "ProtectControlGroups",
+                     "RestrictAddressFamilies", "LockPersonality", "CPUQuota", "MemoryMax", "TasksMax", "User=", "RuntimeDirectory"):
+            self.assertNotIn(gone, directives)
 
 
 # ------------------------------------------------------------------ review round: new rules
@@ -760,6 +767,228 @@ class UidPolicy(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertEqual(os.listdir(d), [])                      # nothing was written
                 self.assertIn("denied", r.stderr)
+
+
+# ------------------------------------------------------------------ 1.13.0: the desktop runs in the user's own manager
+
+class FakeRun:
+    """Records every program the broker would run and answers from a table (rc, stdout, stderr)."""
+    def __init__(self):
+        self.calls = []
+        self.rc = {}                # first matching substring of the joined argv -> returncode
+        self.manager_active = True
+
+    def __call__(self, *argv, timeout=60):
+        line = " ".join(argv)
+        self.calls.append(line)
+        rc = 0
+        if "is-active --quiet user@" in line:
+            rc = 0 if self.manager_active else 3
+        if "enable-linger" in line and self.rc.get("enable-linger", 0) == 0:
+            self.manager_active = True
+        for k, v in self.rc.items():
+            if k in line:
+                rc = v
+        return subprocess.CompletedProcess(argv, rc, "", "boom" if rc else "")
+
+
+def user_sysd(tmp, **cfg):
+    c = B.Config(sock_dir=tmp, state_dir=os.path.join(tmp, "state"), linger_dir=os.path.join(tmp, "linger"),
+                 start_helper="/x/edy-rdp-selkies-start", getpwuid=lambda u: type("P", (), {"pw_name": "alice"})(),
+                 uid_min=1, uid_max=2 ** 31, relay_uid=None, **cfg)
+    sd = B.Systemd(c)
+    sd._run = FakeRun()
+    return sd, c
+
+
+class UserManagerMechanism(unittest.TestCase):
+    def test_limits_parse_and_reject_garbage(self):
+        P = B.parse_limits
+        self.assertEqual(P({}), ("", "infinity", "16384", None))                         # game-friendly defaults
+        self.assertEqual(P({"EDY_RDP_SELKIES_CPU_QUOTA": "400%", "EDY_RDP_SELKIES_MEMORY_MAX": "8G",
+                            "EDY_RDP_SELKIES_TASKS_MAX": "32768"}), ("400%", "8G", "32768", None))
+        self.assertEqual(P({"EDY_RDP_SELKIES_MEMORY_MAX": "50%"})[1], "50%")
+        self.assertEqual(P({"EDY_RDP_SELKIES_TASKS_MAX": ""})[2], "infinity")             # present but empty = no limit
+        for k, bad in (("CPU_QUOTA", "150"), ("CPU_QUOTA", "0%"), ("CPU_QUOTA", "10%; rm"), ("MEMORY_MAX", "2 G"),
+                       ("MEMORY_MAX", "-1"), ("MEMORY_MAX", "150%"), ("MEMORY_MAX", "2G\nExecStart=x"),
+                       ("TASKS_MAX", "lots"), ("TASKS_MAX", "0")):
+            with self.subTest(k=k, bad=bad):
+                r = P({"EDY_RDP_SELKIES_" + k: bad})
+                self.assertIsNotNone(r[3]); self.assertIn("EDY_RDP_SELKIES_" + k, r[3])
+
+    def test_garbage_limits_refuse_every_start_and_say_so(self):
+        c = B.Config.from_env({"EDY_RDP_SELKIES_CPU_QUOTA": "nonsense"})
+        self.assertIsNotNone(c.limits_error)
+        c.web_dir = tempfile.mkdtemp(); open(os.path.join(c.web_dir, "VERSION"), "w").write("2.3.0\n")
+        c.uid_min, c.uid_max, c.getpwuid = 1, 2 ** 31, fake_pw
+        b = B.Broker(c, sysd=FakeSysd(), secret=b"s" * 32, audit_fn=lambda l: None)
+        self.assertEqual(b.probe(ME)["reason"], "bad-limit-settings")
+        self.assertEqual(b.start(ME)["reason"], "bad-limit-settings")
+        self.assertEqual(B.Systemd(c).start(ME), False)                                  # and the real starter refuses too
+
+    def test_start_sequence_runs_in_the_users_manager(self):
+        sd, c = user_sysd(tempfile.mkdtemp(), cpu_quota="400%", memory_max="8G", tasks_max="32768")
+        self.assertTrue(sd.start(ME))
+        calls = sd._run.calls
+        self.assertEqual(calls[1], "/x/edy-rdp-selkies-start prepare %d" % ME)           # password first
+        self.assertEqual(calls[2], "systemctl --user -M alice@.host set-property --runtime edy-rdp-selkies.service "
+                                   "CPUQuota=400% MemoryMax=8G TasksMax=32768")
+        self.assertEqual(calls[-1], "systemctl --user -M alice@.host start edy-rdp-selkies.service")
+        self.assertFalse(any("enable-linger" in x for x in calls))                       # a running manager is never touched
+
+    def test_defaults_clear_any_earlier_limit(self):
+        sd, c = user_sysd(tempfile.mkdtemp())
+        self.assertTrue(sd.start(ME))
+        self.assertIn("CPUQuota= MemoryMax=infinity TasksMax=16384", sd._run.calls[2])
+
+    def test_requested_limit_that_cannot_be_applied_fails_closed_unrequested_does_not(self):
+        sd, c = user_sysd(tempfile.mkdtemp(), memory_max="8G")
+        sd._run.rc["set-property"] = 1
+        self.assertFalse(sd.start(ME))
+        self.assertFalse(any(x.endswith("start edy-rdp-selkies.service") for x in sd._run.calls))
+        sd2, _ = user_sysd(tempfile.mkdtemp())
+        sd2._run.rc["set-property"] = 1
+        self.assertTrue(sd2.start(ME))
+
+    def test_no_manager_enables_linger_for_the_desktop_only_and_undoes_it(self):
+        sd, c = user_sysd(tempfile.mkdtemp())
+        sd._run.manager_active = False
+        self.assertTrue(sd.start(ME))
+        self.assertIn("loginctl enable-linger %d" % ME, sd._run.calls)
+        self.assertTrue(os.path.exists(os.path.join(c.state_dir, "linger-%d" % ME)))
+        sd.stop(ME)
+        self.assertIn("loginctl disable-linger %d" % ME, sd._run.calls)
+        self.assertFalse(os.path.exists(os.path.join(c.state_dir, "linger-%d" % ME)))
+        self.assertEqual([x for x in sd._run.calls if "cleanup" in x], ["/x/edy-rdp-selkies-start cleanup %d" % ME])
+
+    def test_a_user_who_already_lingers_or_is_logged_in_is_left_alone(self):
+        tmp = tempfile.mkdtemp()
+        sd, c = user_sysd(tmp)
+        os.makedirs(c.linger_dir); open(os.path.join(c.linger_dir, "alice"), "w").close()
+        sd._run.manager_active = False
+        sd.start(ME)                                                                     # logind will bring the manager up
+        self.assertFalse(any("enable-linger" in x for x in sd._run.calls))
+        sd.stop(ME)
+        self.assertFalse(any("disable-linger" in x for x in sd._run.calls))
+
+    def test_a_failed_start_cleans_up_after_itself(self):
+        sd, c = user_sysd(tempfile.mkdtemp())
+        sd._run.manager_active = False
+        sd._run.rc["start edy-rdp-selkies.service"] = 1
+        self.assertFalse(sd.start(ME))
+        self.assertIn("/x/edy-rdp-selkies-start cleanup %d" % ME, sd._run.calls)
+        self.assertIn("loginctl disable-linger %d" % ME, sd._run.calls)
+
+    def test_a_manager_that_never_comes_up_undoes_the_linger(self):
+        sd, c = user_sysd(tempfile.mkdtemp(), manager_wait=0.2)
+        sd._run.manager_active = False
+        sd._run.rc["enable-linger"] = 0
+        real = sd._run
+        def run(*argv, timeout=60):
+            r = real(*argv, timeout=timeout)
+            if "enable-linger" in " ".join(argv):
+                real.manager_active = False           # logind "enabled" it but the manager is broken (as in a container without pam_systemd)
+            return r
+        sd._run = run
+        sd._run.calls = real.calls
+        self.assertFalse(sd.start(ME))
+        self.assertIn("loginctl disable-linger %d" % ME, real.calls)
+        self.assertFalse(os.path.exists(os.path.join(c.state_dir, "linger-%d" % ME)))
+
+    def test_reconcile_undoes_a_linger_whose_desktop_is_gone(self):
+        sd, c = user_sysd(tempfile.mkdtemp())
+        os.makedirs(c.state_dir); open(os.path.join(c.state_dir, "linger-%d" % ME), "w").close()
+        sd.reconcile()
+        self.assertIn("loginctl disable-linger %d" % ME, sd._run.calls)
+
+    def test_state_follows_the_listener_and_tolerates_one_missed_answer(self):
+        tmp = tempfile.mkdtemp()
+        sd, c = user_sysd(tmp)
+        path = B.sock_path(c, ME)
+        os.makedirs(os.path.dirname(path))
+        lsn = socket.socket(socket.AF_UNIX); lsn.bind(path); lsn.listen(4)
+        try:
+            active, ident = sd.state(ME)
+            self.assertTrue(active); self.assertRegex(ident, r"^\d+:\d+$")
+        finally:
+            lsn.close(); os.unlink(path)
+        self.assertEqual(sd.state(ME), (True, ident))                                   # miss 1, 2: still the same session
+        self.assertEqual(sd.state(ME), (True, ident))
+        self.assertEqual(sd.state(ME), (False, ""))                                     # miss 3: gone
+
+    def test_probe_rejects_a_symlinked_socket(self):
+        tmp = tempfile.mkdtemp()
+        sd, c = user_sysd(tmp)
+        path = B.sock_path(c, ME)
+        os.makedirs(os.path.dirname(path))
+        other = os.path.join(tmp, "elsewhere.sock")
+        lsn = socket.socket(socket.AF_UNIX); lsn.bind(other); lsn.listen(4)
+        try:
+            os.symlink(other, path)
+            self.assertIsNone(sd._probe(ME))
+        finally:
+            lsn.close()
+
+    def test_unusable_login_name_is_refused(self):
+        sd, c = user_sysd(tempfile.mkdtemp())
+        c.getpwuid = lambda u: type("P", (), {"pw_name": "a@b"})()
+        self.assertFalse(sd.start(ME))
+        self.assertEqual([x for x in sd._run.calls if "--user" in x], [])
+
+
+class StartScriptUserSession(unittest.TestCase):
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = os.path.join(here, "edy-rdp-selkies-start.sh")
+
+    def run_phase(self, phase, rtdir, **env):
+        e = dict(os.environ, EDY_RDP_SELKIES_RUNTIME_ROOT=rtdir, EDY_RDP_SELKIES_SECRET_DIR=self.secret,
+                 XDG_RUNTIME_DIR=env.pop("XDG_RUNTIME_DIR", os.path.join(rtdir, str(ME))), **env)
+        return subprocess.run(["bash", self.script, phase, str(ME)], capture_output=True, text=True, env=e, timeout=30)
+
+    def setUp(self):
+        self.secret = tempfile.mkdtemp()
+        self.rt = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.rt, str(ME)))
+        open(os.path.join(self.secret, "%d.pw" % ME), "w").write("pw")
+        self.fakebin = os.path.join(self.rt, "fake-selkies")
+        open(self.fakebin, "w").write("#!/bin/sh\nenv > \"$0.environ\"\necho \"$@\" > \"$0.args\"\n")
+        os.chmod(self.fakebin, 0o755)
+
+    def test_refuses_a_private_runtime_directory(self):
+        r = self.run_phase("run", self.rt, XDG_RUNTIME_DIR="/run/edy-rdp-selkies/%d" % ME, EDY_RDP_SELKIES_BIN=self.fakebin)
+        self.assertEqual(r.returncode, 3); self.assertIn("not the user's", r.stderr)
+
+    def test_refuses_without_the_users_session_bus(self):
+        r = self.run_phase("run", self.rt, EDY_RDP_SELKIES_BIN=self.fakebin)
+        self.assertEqual(r.returncode, 3); self.assertIn("no user session bus", r.stderr)
+
+    def test_runs_selkies_on_the_real_bus_with_host_and_a_clean_display_environment(self):
+        d = os.path.join(self.rt, str(ME))
+        sk = socket.socket(socket.AF_UNIX); sk.bind(os.path.join(d, "bus"))
+        try:
+            r = self.run_phase("run", self.rt, EDY_RDP_SELKIES_BIN=self.fakebin, INVOCATION_ID="inv123",
+                               DBUS_SESSION_BUS_ADDRESS="unix:path=/private/bus", WAYLAND_DISPLAY="wayland-0", DISPLAY=":0")
+        finally:
+            sk.close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = open(self.fakebin + ".environ").read().splitlines()
+        self.assertIn("DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus" % d, env)
+        self.assertIn("EDY_RDP_SELKIES_INVOCATION=inv123", env)
+        self.assertFalse([l for l in env if l.startswith(("WAYLAND_DISPLAY=", "DISPLAY="))])   # nothing opens on the local desktop
+        args = open(self.fakebin + ".args").read()
+        self.assertIn("session --host --desktop", args)
+        self.assertIn("--unix-socket=%s/edy-rdp-selkies.sock" % d, args)
+
+    def test_reap_kills_only_what_carries_this_invocation(self):
+        mine = subprocess.Popen(["sleep", "60"], env=dict(os.environ, EDY_RDP_SELKIES_INVOCATION="inv-reap"))
+        other = subprocess.Popen(["sleep", "60"], env=dict(os.environ, EDY_RDP_SELKIES_INVOCATION="inv-other"))
+        try:
+            r = self.run_phase("reap", self.rt, INVOCATION_ID="inv-reap")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            mine.wait(timeout=5)
+            self.assertIsNotNone(mine.returncode); self.assertIsNone(other.poll())
+        finally:
+            other.kill(); mine.kill(); other.wait(); mine.wait()
 
 
 class WsFragments(unittest.TestCase):
@@ -1028,7 +1257,7 @@ class SwappedUpstream(unittest.TestCase):
         os.makedirs(os.path.join(sockdir, str(OTHER)), mode=0o700); os.makedirs(secdir)
         pwf = os.path.join(secdir, "%d.pw" % OTHER)
         open(pwf, "w").write("SECRET-UPSTREAM-PW"); os.chmod(pwf, 0o440)
-        fake = FakeSelkies(os.path.join(sockdir, str(OTHER), "selkies.sock"), B.BASIC_USER, "SECRET-UPSTREAM-PW")
+        fake = FakeSelkies(os.path.join(sockdir, str(OTHER), B.SOCK_NAME), B.BASIC_USER, "SECRET-UPSTREAM-PW")
         fake.start()                                                     # a listener owned by ME, not by OTHER
         c = B.Config(sock_dir=sockdir, secret_dir=secdir, secret_uid=ME)
         srv = B.Server(B.Broker(c, sysd=FakeSysd()), socket.socket(socket.AF_UNIX))
@@ -1043,12 +1272,12 @@ class SwappedUpstream(unittest.TestCase):
     def test_wait_ready_applies_the_same_rule(self):
         tmp = tempfile.mkdtemp()
         os.makedirs(os.path.join(tmp, str(OTHER)), mode=0o700)
-        fake = FakeSelkies(os.path.join(tmp, str(OTHER), "selkies.sock"), "u", "p"); fake.start()
+        fake = FakeSelkies(os.path.join(tmp, str(OTHER), B.SOCK_NAME), "u", "p"); fake.start()
         c = B.Config(sock_dir=tmp, start_timeout=1.0)
         b = B.Broker(c, sysd=FakeSysd())
         self.assertFalse(b._wait_ready(OTHER))
         os.makedirs(os.path.join(tmp, str(ME)), mode=0o700)
-        fake2 = FakeSelkies(os.path.join(tmp, str(ME), "selkies.sock"), "u", "p"); fake2.start()
+        fake2 = FakeSelkies(os.path.join(tmp, str(ME), B.SOCK_NAME), "u", "p"); fake2.start()
         self.assertTrue(b._wait_ready(ME))
         fake.srv.close(); fake2.srv.close()
 

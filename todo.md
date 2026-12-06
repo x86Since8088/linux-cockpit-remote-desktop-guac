@@ -17,6 +17,13 @@ do. Memory only points here.
 ## Owner decisions
 
 ## Live verification still owed
+- **Selkies runs in the user's own login session (1.13.0.20261205, not deployed).** After deploy (restart `edy-rdp-selkies-broker.service`;
+  the relay is unchanged) live-verify as the owner: **Steam** (snap) starts and tracks its process, **Ptyxis** opens a working shell,
+  **`sudo`** works in a terminal, `xdg-document-portal` no longer logs a failed `fusermount3`, `systemctl --user is-system-running` and
+  `systemd-run --user --scope true` answer inside the desktop, and games get more than the old 150%/2G/1024 (defaults are now unlimited CPU/memory,
+  TasksMax 16384). Also check: no stray `linger` left after End session for a user who had no login, and note the accepted catch (a
+  single-instance app already open on the local GNOME desktop opens THERE). Optional follow-up: expose Selkies' `--session` desktop choice
+  (xfce/plasma/startlxqt) beyond today's `EDY_RDP_SELKIES_SESSION=desktop|<program>`.
 Live run 2026-12-05 (Playwright, `cockpit-e2e/tests/live-2026-12-05.spec.js`, user `cptest`, password in
 `~/.config/cockpit-e2e/cptest.pass`; screenshots `cockpit-e2e/artifacts/live-2026-12-05/`): 8 passed, 1 failed. The RDP test
 credential the old `guac-rdp.spec.js` read (`rdplocal`, from a /tmp scratchpad) was lost at the reboot, so every check that
@@ -33,7 +40,7 @@ needs a Guacamole/RDP session is BLOCKED until a test credential is re-provision
 - **Selkies streaming (1.12.0.20261205, optional, `docs/SELKIES.md`) is LIVE on edt1 since 2026-12-05.** Verified live: the
   broker probe answers usable, a session starts under its real-host hardening (MemoryMax 2G, TasksMax, UNIX socket only, no
   seccomp/AppArmor denials from the unit; closes item (a)), the sandboxed frame (`allow-scripts` only) streams, resizes and
-  survives 30 s idle, End session stops `edy-rdp-selkies@<uid>` within 5 s, and no AUDIT line carries a secret. Open:
+  survives 30 s idle, End session stops the desktop within 5 s, and no AUDIT line carries a secret. Open:
   (b0) clipboard through the sandboxed frame: the UI has no clipboard control, and in headless Chromium sync did nothing in
   either direction (click, Ctrl+V, focus, granted permissions). Harness limit or real defect is undecided; `selkies-core.js` gates
   sync on `document.hasFocus()` and a clipboard-read permission query. Needs a headed check in a real browser;

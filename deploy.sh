@@ -517,6 +517,9 @@ enable_selkies() {
     systemctl enable --now edy-rdp-selkies.socket \
         || die "could not start edy-rdp-selkies.socket (journalctl -u edy-rdp-selkies.socket)"
     say enabled "edy-rdp-selkies.socket (Selkies broker)"
+    # 1.12.x ran each desktop as a SYSTEM unit edy-rdp-selkies@<uid>.service (private bus). install.sh removed the
+    # template; stop the instances still running from it (their users' pages reconnect and get a user-manager desktop).
+    systemctl stop 'edy-rdp-selkies@*' 2>/dev/null || true
     # a broker already running keeps the OLD code until restarted; it holds only keys, which are re-issued
     systemctl try-restart edy-rdp-selkies-broker.service || true
 }

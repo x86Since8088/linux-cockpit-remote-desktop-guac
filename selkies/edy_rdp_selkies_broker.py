@@ -69,9 +69,14 @@ DENIED = {"ok": False, "error": "denied"}
 PINNED_VERSION = "2.3.0"            # the Selkies release deploy.sh --with-selkies installs
 MAX_CTRL_FRAME = 64 * 1024          # a JSON request is tiny
 MAX_DATA_FRAME = 8 * 1024 * 1024    # clipboard text is the biggest legitimate message
-SOCK_DIR = "/run/edy-rdp-selkies"          # <uid>/selkies.sock lives here (user-owned 0700)
+SOCK_DIR = "/run/user"                      # <uid>/edy-rdp-selkies.sock: the user's OWN runtime directory (0700, user-owned)
+SOCK_NAME = "edy-rdp-selkies.sock"
 SECRET_DIR = "/run/edy-rdp-selkies-secret"  # <uid>.pw lives here (root-owned dir)
-UNIT_FMT = "edy-rdp-selkies@%d.service"
+STATE_DIR = "/var/lib/edy-rdp-selkies"      # linger-<uid> markers: users whose manager WE started (survives a reboot)
+LINGER_DIR = "/var/lib/systemd/linger"      # logind's own linger files (read only, to tell "already lingering")
+START_HELPER = "/usr/libexec/edy-rdp/edy-rdp-selkies-start"
+USER_UNIT = "edy-rdp-selkies.service"       # a USER unit, run in the user's own systemd user manager
+DEFAULT_TASKS_MAX = "16384"
 BASIC_USER = "edy"
 RELAY_USER = "edy-relay"
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
@@ -120,6 +125,31 @@ def uid_ok(uid, uid_min, uid_max, relay=None, getpwuid=pwd.getpwuid):
     return base not in _BAD_SHELLS
 
 
+_CPU_RE = re.compile(r"^[1-9][0-9]{0,5}%\Z")
+_MEM_RE = re.compile(r"^(?:[1-9][0-9]{0,12}[KMGT]?|[1-9][0-9]?%|100%|infinity)\Z")
+_TASKS_RE = re.compile(r"^(?:[1-9][0-9]{0,8}|[1-9][0-9]?%|100%|infinity)\Z")
+_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,63}\Z")
+
+
+def parse_limits(env):
+    """(cpu_quota, memory_max, tasks_max, error) from the EDY_RDP_SELKIES_* settings, as the strings
+    systemd takes ("" cpu = no quota; "infinity" = no limit). A value that is not exactly one of the
+    accepted forms is an ERROR (the setting is named), never silently replaced: the broker refuses to
+    start desktops until it is fixed. Unset CPU/memory = no limit; unset tasks = 16384."""
+    def get(name, default=""):
+        v = env.get(name)
+        return default if v is None else v.strip()
+    cpu, mem = get("EDY_RDP_SELKIES_CPU_QUOTA"), get("EDY_RDP_SELKIES_MEMORY_MAX")
+    tasks = get("EDY_RDP_SELKIES_TASKS_MAX", DEFAULT_TASKS_MAX)
+    if cpu and not _CPU_RE.match(cpu):
+        return "", "infinity", "infinity", "EDY_RDP_SELKIES_CPU_QUOTA must be empty or N%% (e.g. 400%%), got %r" % cpu[:40]
+    if mem and not _MEM_RE.match(mem):
+        return "", "infinity", "infinity", "EDY_RDP_SELKIES_MEMORY_MAX must be empty, a size like 8G, a percentage like 50%% or infinity, got %r" % mem[:40]
+    if tasks and not _TASKS_RE.match(tasks):
+        return "", "infinity", "infinity", "EDY_RDP_SELKIES_TASKS_MAX must be empty, a number, a percentage or infinity, got %r" % tasks[:40]
+    return cpu, mem or "infinity", tasks or "infinity", None
+
+
 class Config:
     def __init__(self, **kw):
         self.key_ttl = 600.0            # seconds a key can START a stream
@@ -142,8 +172,14 @@ class Config:
         self.max_requests_per_conn = 8
         self.selkies_bin = "/opt/selkies/bin/selkies"
         self.web_dir = None             # the shipped client; its VERSION must match the server
-        self.cpu_quota = "150%"
-        self.memory_max = "2G"
+        self.cpu_quota = ""             # no quota: a desktop that plays games needs the machine
+        self.memory_max = "infinity"
+        self.tasks_max = DEFAULT_TASKS_MAX
+        self.limits_error = None        # set by from_env when a limit setting is garbage
+        self.manager_wait = 30.0        # seconds to wait for a user manager after enable-linger
+        self.state_dir = STATE_DIR
+        self.linger_dir = LINGER_DIR
+        self.start_helper = START_HELPER
         self.admin_group = "sudo"
         self.sock_dir = SOCK_DIR
         self.secret_dir = SECRET_DIR
@@ -164,12 +200,13 @@ class Config:
                 return v if v > 0 else float(default)
             except ValueError:
                 return float(default)
+        cpu, mem, tasks, err = parse_limits(env)
         return cls(key_ttl=max(30.0, f("EDY_RDP_SELKIES_AUTH_TTL", 600)),
                    idle_ttl=max(60.0, f("EDY_RDP_SELKIES_IDLE_TTL", 900)),
                    selkies_bin=env.get("EDY_RDP_SELKIES_BIN") or "/opt/selkies/bin/selkies",
                    web_dir=env.get("EDY_RDP_SELKIES_WEB") or None,
-                   cpu_quota=env.get("EDY_RDP_SELKIES_CPU_QUOTA") or "150%",
-                   memory_max=env.get("EDY_RDP_SELKIES_MEMORY_MAX") or "2G",
+                   cpu_quota=cpu, memory_max=mem, tasks_max=tasks, limits_error=err,
+                   start_helper=env.get("EDY_RDP_SELKIES_START") or START_HELPER,
                    admin_group=env.get("EDY_RDP_ADMIN_GROUP") or "sudo")
 
 
@@ -183,6 +220,11 @@ def bridge_identity(pid):
             return (pid, fh.read().rsplit(")", 1)[1].split()[19])
     except (OSError, IndexError, ValueError):
         return (pid, None)
+
+
+def sock_path(cfg, uid):
+    """The Selkies socket of `uid`: inside that user's own runtime directory."""
+    return os.path.join(cfg.sock_dir, str(uid), SOCK_NAME)
 
 
 def peercred(sock):
@@ -231,6 +273,8 @@ class Systemd:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self._last = {}                 # uid -> identity of the last answering listener
+        self._miss = {}                 # uid -> consecutive missed probes
 
     def _run(self, *argv, timeout=60):
         return subprocess.run(argv, capture_output=True, timeout=timeout, text=True)
@@ -247,27 +291,156 @@ class Systemd:
         m = _VER_RE.match(out.strip())
         return m.group(1) if m else None
 
-    def state(self, uid):
-        """(active, invocation-id). An inactive or unknown unit has no invocation."""
-        try:
-            out = self._run("systemctl", "show", "-p", "ActiveState", "-p", "InvocationID", UNIT_FMT % uid,
-                            timeout=15).stdout
-        except (OSError, subprocess.SubprocessError):
-            return False, ""
-        kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-        return kv.get("ActiveState") == "active", kv.get("InvocationID", "")
+    # -- the user's own systemd user manager ----------------------------------
+    def _name(self, uid):
+        """Login name of `uid`, only if it is a plain portable name (it goes into `user@.host`)."""
+        n = self.cfg.getpwuid(uid).pw_name
+        if not _USER_RE.match(n):
+            raise ValueError("unusable login name")
+        return n
 
-    def start(self, uid):
-        unit = UNIT_FMT % uid
-        # runtime limits from .env; the unit file carries the same defaults if this fails
-        self._run("systemctl", "set-property", "--runtime", unit,
-                  "CPUQuota=" + self.cfg.cpu_quota, "MemoryMax=" + self.cfg.memory_max, timeout=30)
-        r = self._run("systemctl", "start", unit, timeout=self.cfg.start_timeout + 15)
+    def _user_ctl(self, uid, *args, timeout=60):
+        """systemctl against the user's OWN manager. `-M <user>@.host` is systemd's supported way for
+        root to reach another user's manager (it needs no capability the broker lacks)."""
+        return self._run("systemctl", "--user", "-M", "%s@.host" % self._name(uid), *args, timeout=timeout)
+
+    def _helper(self, phase, uid):
+        r = self._run(self.cfg.start_helper, phase, str(uid), timeout=30)
+        if r.returncode != 0:
+            log.warning("start helper %s uid=%d failed rc=%d: %s", phase, uid, r.returncode, (r.stderr or "").strip()[:200])
         return r.returncode == 0
+
+    def _marker(self, uid):
+        return os.path.join(self.cfg.state_dir, "linger-%d" % uid)
+
+    def _manager_active(self, uid):
+        return self._run("systemctl", "is-active", "--quiet", "user@%d.service" % uid, timeout=15).returncode == 0
+
+    def _ensure_manager(self, uid):
+        """The user's manager must be running. If the user has none (no login, no linger), enable linger
+        for them FOR THE LIFE OF THE DESKTOP (logind would stop a manager nobody holds a session on) and
+        remember that we did, so release_manager undoes exactly that and nothing else."""
+        if self._manager_active(uid):
+            return True
+        if not os.path.exists(os.path.join(self.cfg.linger_dir, self._name(uid))):
+            os.makedirs(self.cfg.state_dir, mode=0o700, exist_ok=True)
+            with open(self._marker(uid), "w") as fh:        # first: a crash after enable-linger still leaves the marker
+                fh.write("1\n")
+            if self._run("loginctl", "enable-linger", str(uid), timeout=30).returncode != 0:
+                os.unlink(self._marker(uid))
+                return False
+        end = time.time() + self.cfg.manager_wait
+        while time.time() < end:                              # logind starts user@ itself once linger is on
+            if self._manager_active(uid):
+                return True
+            time.sleep(0.5)
+        self._run("systemctl", "start", "user@%d.service" % uid, timeout=60)
+        return self._manager_active(uid)
+
+    def release_manager(self, uid):
+        """Undo what _ensure_manager did: disable the linger WE enabled (which lets logind stop the manager
+        when the user has no session). A user who was logged in or lingering already is left exactly as found."""
+        m = self._marker(uid)
+        if not os.path.exists(m):
+            return
+        if self._run("loginctl", "disable-linger", str(uid), timeout=30).returncode == 0:
+            try:
+                os.unlink(m)
+            except OSError:
+                pass
+
+    def reconcile(self):
+        """At broker start: a marker whose desktop is gone (reboot, crash) is a linger nobody owns: undo it."""
+        try:
+            names = os.listdir(self.cfg.state_dir)
+        except OSError:
+            return
+        for n in names:
+            m = re.match(r"^linger-([0-9]+)\Z", n)
+            if m and not self._probe(int(m.group(1))):
+                self.release_manager(int(m.group(1)))
+
+    def limits_requested(self):
+        """True when the operator set a limit (the shipped defaults are best effort; a set limit is not)."""
+        return bool(self.cfg.cpu_quota) or self.cfg.memory_max != "infinity" or self.cfg.tasks_max != DEFAULT_TASKS_MAX
+
+    # -- liveness -----------------------------------------------------------------
+    def _probe(self, uid):
+        """Identity "pid:starttime" of the process listening on the user's Selkies socket, or None. It must be
+        a socket (not a link) whose listener is the session uid (SO_PEERCRED, the same rule as every attach)."""
+        path = sock_path(self.cfg, uid)
+        try:
+            if os.path.islink(path) or not stat.S_ISSOCK(os.lstat(path).st_mode):
+                return None
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(2)
+            try:
+                s.connect(path)
+                verify_upstream_peer(s, uid)
+                pid, _ = peercred(s)
+            finally:
+                s.close()
+        except (OSError, ValueError):
+            return None
+        return "%d:%s" % bridge_identity(pid)
+
+    def state(self, uid):
+        """(active, identity). Cheap and session-free (the sweeper asks every 2 s, and `systemctl -M` would open a
+        login session each time): the desktop is alive while its listener answers. One missed answer is not
+        the end of a session: three in a row are."""
+        ident = self._probe(uid)
+        if ident:
+            self._last[uid] = ident
+            self._miss[uid] = 0
+            return True, ident
+        self._miss[uid] = self._miss.get(uid, 0) + 1
+        if self._miss[uid] < 3 and uid in self._last:
+            return True, self._last[uid]
+        self._last.pop(uid, None)
+        return False, ""
+
+    # -- start / stop -------------------------------------------------------------
+    def start(self, uid):
+        """Prepare the password files, make sure the user's manager runs, apply the limits and start the user unit."""
+        try:
+            if self.cfg.limits_error:
+                return False
+            if not self._ensure_manager(uid):
+                log.warning("the user manager of uid %d did not come up", uid)
+                self.stop(uid)                       # undo a linger we enabled
+                return False
+            if not self._helper("prepare", uid):
+                self.stop(uid)
+                return False
+            lim = ["CPUQuota=" + self.cfg.cpu_quota, "MemoryMax=" + self.cfg.memory_max, "TasksMax=" + self.cfg.tasks_max]
+            r = self._user_ctl(uid, "set-property", "--runtime", USER_UNIT, *lim, timeout=30)
+            if r.returncode != 0 and self.limits_requested():
+                log.warning("could not apply the configured limits: %s", (r.stderr or "").strip()[:200])
+                self.stop(uid)
+                return False
+            self._user_ctl(uid, "reset-failed", USER_UNIT, timeout=15)
+            r = self._user_ctl(uid, "start", USER_UNIT, timeout=self.cfg.start_timeout + 15)
+            if r.returncode != 0:
+                log.warning("starting %s failed: %s", USER_UNIT, (r.stderr or "").strip()[:200])
+                self.stop(uid)
+                return False
+            self._miss[uid] = 0
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError, KeyError) as e:
+            log.warning("start failed: %s", e)
+            self.stop(uid)
+            return False
 
     def stop(self, uid):
         try:
-            self._run("systemctl", "stop", UNIT_FMT % uid, timeout=60)
+            self._user_ctl(uid, "stop", USER_UNIT, timeout=60)
+        except (OSError, ValueError, subprocess.SubprocessError, KeyError):
+            pass
+        self._last.pop(uid, None)
+        self._miss.pop(uid, None)
+        try:
+            self._helper("cleanup", uid)
+            self.release_manager(uid)
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -446,6 +619,8 @@ class Broker:
             reason = "client-version-mismatch"
         elif ver != PINNED_VERSION:
             reason = "unpinned-version"
+        elif self.cfg.limits_error:
+            reason = "bad-limit-settings"
         with self._lock:
             gen = self.by_uid.get(uid)
             live = bool(gen and gen in self.sessions)
@@ -476,8 +651,9 @@ class Broker:
                 if not self.sysd.start(uid):
                     self.audit("start", uid, "unavailable", reason="start-failed")
                     return {"ok": False, "error": "unavailable", "reason": "start-failed"}
+                ready = self._wait_ready(uid)                   # the socket first: state() is "the listener answers"
                 active, inv = self.sysd.state(uid)
-                if not active or not self._wait_ready(uid):
+                if not ready or not active:
                     self.sysd.stop(uid)
                     self.audit("start", uid, "unavailable", reason="not-ready")
                     return {"ok": False, "error": "unavailable", "reason": "not-ready"}
@@ -502,7 +678,7 @@ class Broker:
             return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl)}
 
     def _wait_ready(self, uid):
-        path = os.path.join(self.cfg.sock_dir, str(uid), "selkies.sock")
+        path = sock_path(self.cfg, uid)
         end = time.time() + self.cfg.start_timeout
         while time.time() < end:
             try:
@@ -1050,14 +1226,14 @@ class Server:
 
     def _upstream(self, sess, path, protocols):
         cfg = self.b.cfg
-        sock_path = os.path.join(cfg.sock_dir, str(sess.uid), "selkies.sock")
+        sock_path_ = sock_path(cfg, sess.uid)
         pw = _read_secret(os.path.join(cfg.secret_dir, "%d.pw" % sess.uid), cfg.secret_uid)
-        if os.path.islink(sock_path) or not stat.S_ISSOCK(os.lstat(sock_path).st_mode):
+        if os.path.islink(sock_path_) or not stat.S_ISSOCK(os.lstat(sock_path_).st_mode):
             raise ValueError("not a socket")
         up = socket.socket(socket.AF_UNIX)
         try:
             up.settimeout(15)
-            up.connect(sock_path)
+            up.connect(sock_path_)
             verify_upstream_peer(up, sess.uid)                  # BEFORE a single byte (the password) is sent
             key = base64.b64encode(os.urandom(16)).decode()
             auth = base64.b64encode((BASIC_USER + ":" + pw).encode()).decode()
@@ -1157,6 +1333,14 @@ def main(argv=None):
     log.info("selkies broker up: key ttl %ds, idle ttl %ds, uid range %d-%d, relay uid %s, selkies %s",
              cfg.key_ttl, cfg.idle_ttl, cfg.uid_min, cfg.uid_max, cfg.relay_uid,
              broker.sysd.installed_version() or "not installed")
+    if cfg.limits_error:
+        log.error("REFUSING to start desktops until this is fixed: %s", cfg.limits_error)
+    else:
+        log.info("limits: CPUQuota=%s MemoryMax=%s TasksMax=%s", cfg.cpu_quota or "(none)", cfg.memory_max, cfg.tasks_max)
+    try:
+        broker.sysd.reconcile()
+    except Exception:                                           # noqa: BLE001
+        log.exception("reconcile failed")
     Server(broker, _listener(a.socket)).serve_forever()
 
 

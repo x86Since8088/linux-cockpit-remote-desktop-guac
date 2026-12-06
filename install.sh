@@ -109,7 +109,7 @@ UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        # Optional Selkies streaming (deploy.sh --with-selkies). Always PLACED (so the files are
        # the same on every host and a later --with-selkies needs no re-install); only that flag
        # enables the socket, and nothing here is enabled by --with-units.
-       edy-rdp-selkies@.service edy-rdp-selkies.socket edy-rdp-selkies-broker.service)
+       edy-rdp-selkies.socket edy-rdp-selkies-broker.service)
 # System files that are COPIED (rendered where they carry a placeholder), because
 # the software that reads them - systemd-tmpfiles, dbus, polkit, nft - does not
 # follow a symlink out of its own configuration directory in every distro's
@@ -121,7 +121,13 @@ SYSFILES=(systemd/edy-rdp-tmpfiles.conf:/usr/lib/tmpfiles.d/edy-rdp.conf
           hardening/edy-rdp-headless.nft:/etc/nftables.d/edy-rdp-headless.nft
           # Reserves the headless session ports (33000-33999) from the ephemeral
           # allocator - KNOWN_ISSUES I61. Applied by edy-rdp-firewall.service.
-          hardening/edy-rdp-headless-sysctl.conf:/etc/sysctl.d/90-edy-rdp-headless.conf)
+          hardening/edy-rdp-headless-sysctl.conf:/etc/sysctl.d/90-edy-rdp-headless.conf
+          # The Selkies desktop is a USER unit (it runs in the user's own systemd user manager); a
+          # user manager reads units from /usr/lib/systemd/user, not from /etc/systemd/system.
+          systemd/edy-rdp-selkies.user.service:/usr/lib/systemd/user/edy-rdp-selkies.service)
+# Units of an OLDER payload that this one no longer ships (1.12.x ran the desktop as a system
+# template). Removed on install and uninstall so a stale template cannot start a private-bus desktop.
+OBSOLETE_UNITS=(edy-rdp-selkies@.service)
 SEEDS=()
 ENVDEFAULT=.envdefault
 REQUIRES=requires.txt          # OS prerequisites + guacd image (parsed by lib/edy-rdp-requires.sh)
@@ -859,6 +865,24 @@ $(sed 's/^/    /' <<<"$plan")"
     fi
 }
 
+# Stop every running edy-rdp-selkies.service in a user manager (the 1.13+ desktop). A user without a
+# running manager has nothing to stop. Nothing here enables, disables or touches linger.
+selkies_stop_user_desktops() {
+    local u
+    for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $2}'); do
+        [[ "$u" =~ ^[a-z_][a-z0-9_.-]*$ ]] || continue
+        systemctl --user -M "$u@.host" stop edy-rdp-selkies.service 2>/dev/null || true
+    done
+    # linger the broker enabled for a user who had no manager (markers: /var/lib/edy-rdp-selkies/linger-<uid>)
+    local m id
+    for m in /var/lib/edy-rdp-selkies/linger-*; do
+        [[ -f "$m" ]] || continue
+        id="${m##*/linger-}"; [[ "$id" =~ ^[0-9]+$ ]] || continue
+        loginctl disable-linger "$id" 2>/dev/null || true
+        rm -f -- "$m"
+    done
+}
+
 do_uninstall() {
     dev_install_notice
     local f n
@@ -868,13 +892,15 @@ do_uninstall() {
         systemctl stop 'edy-rdp-headless@*' 2>/dev/null || true
         systemctl stop 'edy-rdp-pulse-seat@*' 2>/dev/null || true
         systemctl stop 'edy-rdp-pulse-rebind@*' 2>/dev/null || true
-        systemctl stop 'edy-rdp-selkies@*' 2>/dev/null || true
+        systemctl stop 'edy-rdp-selkies@*' 2>/dev/null || true   # desktops of an older (system-unit) payload
+        # 1.13+ desktops are USER units: stop each one in its own user manager (the file below is removed after).
+        selkies_stop_user_desktops
         for f in edy-rdp-relay.socket edy-rdp-control.socket "${UNITS[@]}"; do
             systemctl stop    "$f" 2>/dev/null || true
             systemctl disable "$f" 2>/dev/null || true
         done
     fi
-    for f in "${UNITS[@]}"; do remove_file "$UNITDIR_D/$f"; done
+    for f in "${UNITS[@]}" "${OBSOLETE_UNITS[@]}"; do remove_file "$UNITDIR_D/$f"; done
     if [[ -z "$D" ]]; then
         systemctl daemon-reload || true
         systemctl reset-failed 2>/dev/null || true   # else a removed unit lingers as failed
@@ -1021,6 +1047,9 @@ do_install() {
                 die "unrendered placeholder in $f"; }
             chmod 0644 "$UNITDIR_D/$f.new"
             mv -f -- "$UNITDIR_D/$f.new" "$UNITDIR_D/$f"; say rendered "$UNITDIR_D/$f"
+        done
+        for f in "${OBSOLETE_UNITS[@]}"; do
+            [[ -e "$UNITDIR_D/$f" ]] && { rm -f -- "$UNITDIR_D/$f"; say removed "obsolete $UNITDIR_D/$f"; }
         done
         [[ -z "$D" ]] && systemctl daemon-reload
     fi

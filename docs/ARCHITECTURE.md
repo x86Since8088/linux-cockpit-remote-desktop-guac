@@ -134,6 +134,6 @@ KNOWN_ISSUES I33–I35 for the SSRF/injection/MITM analysis.
 
 Beside the Guacamole path above, `deploy.sh --with-selkies` adds a second delivery for the Isolated scenario:
 page (`selkies-client.js`) -> Cockpit `stream` channel -> `/run/edy-rdp/selkies.sock` (root broker,
-`SO_PEERCRED`, HMAC key store) -> the user's own `/run/edy-rdp-selkies/<uid>/selkies.sock` (Selkies, WebSocket
-mode, run as that user by `edy-rdp-selkies@<uid>.service`). It never touches guacd, the relay or the nftables
+`SO_PEERCRED`, HMAC key store) -> the user's own `/run/user/<uid>/edy-rdp-selkies.sock` (Selkies, WebSocket
+mode, run inside that user's systemd user manager by `edy-rdp-selkies.service`). It never touches guacd, the relay or the nftables
 gates, opens no port, and is documented in [SELKIES.md](SELKIES.md).
