@@ -1,3 +1,21 @@
+## 1.13.5.20261206 - 2026-12-06
+
+- **Selkies fullscreen no longer covers the controls.** "Fullscreen" now fullscreens a wrapper (`#selkies-fswrap`) holding the Selkies iframe and a
+  slim control strip (`#selkies-fsbar`: Capture mouse, Exit fullscreen, Disconnect, End session). The strip is an auto-hiding overlay at the top
+  edge: 6 px of it stay visible as a hot zone (the frame swallows mouse events, so the page cannot see "pointer near the top" otherwise);
+  hovering or focusing it slides it down. It only shows while the wrapper itself is fullscreen. The iframe fills the wrapper. Scroll lock and
+  the auto-capture are unchanged (they read "something containing the frame is fullscreen"). Disconnect and End session remove the wrapper, which
+  also leaves fullscreen. Guacamole needed no wrapper: its Fullscreen button (pop-outs only) fullscreens the whole page, so the pop-out's own top
+  strip stays inside it.
+- **Press-and-hold Esc in top-level pop-outs.** Pop-outs (`#seat`, `#monitor`) open `.../cockpit/@localhost/guac-rdp/index.html#...` directly, so
+  they are primary top-level browsing contexts (`window.top === window`) and Keyboard Lock is granted there, for Guacamole and for a Selkies
+  pop-out (the lock taken by the top document applies to the tab; keys still reach the nested frame and its pointer lock). In fullscreen +
+  pointer lock the page calls `keyboard.lock(["Escape"])`: a short Esc goes to the remote, press-and-hold leaves fullscreen / releases the mouse
+  (the 1.5 s hold timer stays as backup). Context detection `isTopLevelContext`.
+- **The capture toast says what will happen:** "press and hold Esc to release the mouse" only when the Escape lock was actually granted;
+  otherwise (main page in Cockpit's iframe, Selkies frame, lock refused) "press Esc to release the mouse".
+- Tests: context detection and toast selection in `tests/js/fullscreen_capture.test.js`.
+
 ## 1.13.4.20261206 - 2026-12-06
 
 - **Fullscreen scroll lock.** While any plugin element is fullscreen (Guacamole display or Selkies frame, main page or pop-out, `fullscreenchange`

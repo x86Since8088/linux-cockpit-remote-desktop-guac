@@ -15,7 +15,7 @@ const SRC = fs.readFileSync(path.join(ROOT, 'guac-rdp.js'), 'utf8');
 const b = SRC.indexOf('// TESTHOOK:FSCAPTURE:BEGIN'), e = SRC.indexOf('// TESTHOOK:FSCAPTURE:END');
 assert.ok(b !== -1 && e > b, 'TESTHOOK:FSCAPTURE sentinels not found');
 const ctx = vm.createContext({});
-vm.runInContext(SRC.slice(b, e) + '\nthis.api = { fsActive, fsScrollApply, fsScrollKeyBlocked, createEscHold, plMove, FS_SCROLL_CLASS, ESC_HOLD_MS };', ctx);
+vm.runInContext(SRC.slice(b, e) + '\nthis.api = { fsActive, fsScrollApply, fsScrollKeyBlocked, createEscHold, plMove, isTopLevelContext, captureToastText, FS_SCROLL_CLASS, ESC_HOLD_MS };', ctx);
 const A = ctx.api;
 const shell = require(path.join(ROOT, 'selkies', 'selkies-shell.js'));
 
@@ -115,4 +115,17 @@ test('auto grab: only in fullscreen, once per hidden edge, debounced, re-arms af
     g.suppress(); g.cursor(true); T.advance(1000); g.cursor(true); assert.strictEqual(grabs, 2, 'a manual release suppresses until the cursor shows again');
     g.cursor(false); g.cursor(true); T.advance(250); assert.strictEqual(grabs, 3);
     g.fullscreen(false); g.cursor(false); g.cursor(true); T.advance(1000); assert.strictEqual(grabs, 3);
+});
+
+test('context detection: only an unframed window is a top-level context (Keyboard Lock allowed)', () => {
+    const top = {}; top.top = top;
+    assert.strictEqual(A.isTopLevelContext(top), true);
+    assert.strictEqual(A.isTopLevelContext({ top: {} }), false);               // framed (Cockpit shell iframe, Selkies frame)
+    assert.strictEqual(A.isTopLevelContext({ get top() { throw new Error('x'); } }), false);
+    assert.strictEqual(A.isTopLevelContext(null), false);
+});
+test('toast text: press-and-hold only when Escape is really locked', () => {
+    assert.match(A.captureToastText(true), /press and hold Esc to release the mouse/);
+    assert.match(A.captureToastText(false), /press Esc to release the mouse/);
+    assert.doesNotMatch(A.captureToastText(false), /hold/);
 });
