@@ -21,12 +21,17 @@ do. Memory only points here.
 - Live check owed after deploy: the "Log off remote desktop" panel entry in a real browser (the broker op was verified live as a test account), and an owner click-test of the selector.
 
 ## Live verification still owed
+- **Fullscreen wrapper + pop-out Esc hold (1.13.5.20261206, built, branch-checked on cptest, not deployed).** Headless: Selkies Fullscreen fullscreens
+  `#selkies-fswrap`, the frame fills the viewport, the strip slides in on the top hot zone, its Capture mouse locks the pointer and Exit fullscreen works;
+  a pop-out is top-level and `keyboard.lock(["Escape"])` succeeds there (refused in the main page's iframe). Owed with a real browser: that a short Esc
+  really goes to the remote and a hold releases under the lock (CDP keys skip the browser's Esc handling), the strip with a real mouse, a Selkies pop-out
+  end to end (the probe's pop-out had not connected Selkies yet).
 - **Fullscreen scroll lock + mouse capture (1.13.4.20261206, built, branch-checked on cptest by request interception, not deployed).** Verified in
   headless Chromium: sandbox `allow-scripts allow-pointer-lock`, the button locks the pointer in the Selkies frame without fullscreen (postMessage
   gesture accepted), the toast shows, `fs-noscroll` is set in fullscreen and removed on exit. Owed with a real browser and mouse: capture in
   fullscreen (overlay click), the auto-capture on a real hidden-cursor application (a game), Guacamole relative motion under lock, and the
-  scroll lock on a page that really scrolls. Known gap: Keyboard Lock is refused in both iframes, so press-and-hold Esc is not available (plain
-  Esc releases). Open idea: make Cockpit's plugin frame top-level (pop-out as a top-level page) or fullscreen a wrapper that keeps the bar visible.
+  scroll lock on a page that really scrolls. Keyboard Lock is refused in the main page's iframes (plain Esc releases); pop-outs are top-level and
+  get press-and-hold Esc, the wrapper keeps the bar reachable (1.13.5).
 - **Selkies runs in the user's own login session (1.13.0.20261205, DEPLOYED on edt1 2026-12-06 00:09; broker restarted, relay
   untouched).** Verified live 2026-12-06 in the desktop's own environment (DISPLAY=:2, the real `/run/user/1000/bus`, unit in
   `user@1000.service/app.slice`, NoNewPrivs 0): `systemd-run --user --scope true` OK, a snap (`firefox --version`) runs (snap tracking

@@ -141,18 +141,51 @@
         if (typeof ev !== "string" || !Object.prototype.hasOwnProperty.call(CAP_EVENTS, ev)) return;   // fixed words only
         var cap = env && env.capture;
         if (!cap) return;
-        if (ev === "locked") { cap.captured(); cap.keyLock(); }
+        if (ev === "locked") { if (cap.locked) cap.locked(); else { cap.captured(); cap.keyLock(); } }
         else if (ev === "released" || ev === "esc-hold") cap.keyUnlock();
         else if (ev === "needclick-auto") cap.toast(cap.CLICK_TEXT);
         else if (ev === "needclick") cap.toast("Click the desktop to capture the mouse");
         else if (ev === "failed") cap.toast("The browser refused to capture the mouse", "err");
     }
     function onFsChange() {
-        var fe = global.document.fullscreenElement || global.document.webkitFullscreenElement;
+        var fe = global.document.fullscreenElement || global.document.webkitFullscreenElement;   // the wrapper, or the whole page in a pop-out
         toCap("fullscreen", { on: !!(fe && frame && (fe === frame || fe.contains(frame))) });
     }
     function forceCapture() { toCap("capture"); }
     function releaseCapture() { toCap("release"); if (env && env.capture) env.capture.keyUnlock(); }
+
+    // The element that goes fullscreen: the iframe PLUS a slim auto-hiding control strip, so the Selkies bar's buttons
+    // stay reachable (a fullscreen <iframe> alone covers everything else). The strip is an overlay at the top edge: 6 px
+    // of it stay visible as a hot zone (the frame swallows mouse events, so the parent cannot see "mouse near the top"
+    // any other way); hovering or focusing it slides it down. It only exists visually while the wrapper is fullscreen
+    // (CSS :fullscreen), so a pop-out that fullscreens the whole page keeps its own seat bar and never shows it.
+    var wrap = null;
+    function fsBtn(id, text, title, danger, fn) {
+        var b = document.createElement("button");
+        b.id = id; b.type = "button"; b.className = "sec" + (danger ? " danger" : ""); b.textContent = text; b.title = title;
+        b.addEventListener("click", function () { fn(); try { if (frame) frame.focus(); } catch (e) { /* keep keys in the desktop */ } });
+        return b;
+    }
+    function exitFs() {
+        var d = global.document;
+        try { var p = (d.exitFullscreen || d.webkitExitFullscreen).call(d); if (p && p.catch) p.catch(function () {}); } catch (e) { /* not fullscreen */ }
+    }
+    function buildWrap(f) {
+        var w = document.createElement("div"), bar = document.createElement("div");
+        w.className = "selkies-fswrap"; w.id = "selkies-fswrap";
+        bar.className = "selkies-fsbar"; bar.id = "selkies-fsbar"; bar.setAttribute("role", "toolbar"); bar.setAttribute("aria-label", "Fullscreen controls");
+        bar.appendChild(fsBtn("selkies-fs-capture", "Capture mouse", "Capture the mouse (Pointer Lock) for an application that needs it. Press Esc (hold it where the page says so) to release.", false, forceCapture));
+        bar.appendChild(fsBtn("selkies-fs-exit", "Exit fullscreen", "Leave fullscreen", false, exitFs));
+        bar.appendChild(fsBtn("selkies-fs-disconnect", "Disconnect", "Close the stream; your Selkies desktop keeps running for the idle limit", false, disconnect));
+        bar.appendChild(fsBtn("selkies-fs-end", "End session", "Stop your Selkies desktop and everything running in it", true, endSession));
+        w.appendChild(f); w.appendChild(bar);
+        return w;
+    }
+    function goFullscreen() {
+        var el = wrap || frame;
+        if (!el) return;
+        try { var p = (el.requestFullscreen || el.webkitRequestFullscreen).call(el); if (p && p.catch) p.catch(function () {}); } catch (e) { /* refused */ }
+    }
 
     function showFrame() {
         var box = $("display");
@@ -186,7 +219,8 @@
         global.addEventListener("message", msgListener);
         // socket_worker=false: the client would otherwise open its WebSocket in a Worker, where the shim cannot reach it.
         f.src = "../guac-rdp-selkies/index.html?socket_worker=false#" + nonce;
-        box.appendChild(f);
+        wrap = buildWrap(f);
+        box.appendChild(wrap);
     }
 
     function onStreamOpen() {
@@ -202,7 +236,7 @@
         superseded = true;
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
         closeBridge();
-        frame = null; capNonce = null;
+        frame = null; capNonce = null; wrap = null;
         var box = $("display");
         box.innerHTML = "";
         var n = document.createElement("div"), p = document.createElement("p"), b = document.createElement("button");
@@ -296,8 +330,9 @@
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
         closeBridge();
         releaseCapture();
-        if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
-        frame = null; capNonce = null;
+        if (wrap && wrap.parentNode) wrap.parentNode.removeChild(wrap);   // removing the fullscreen element also leaves fullscreen
+        else if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
+        frame = null; capNonce = null; wrap = null;
         if (release !== false) ctl.release();
         var bar = $("selkies-bar"); if (bar) bar.hidden = true;
         env.setBusy(false);
@@ -335,9 +370,7 @@
             if (st.phase !== lastPhase) { lastPhase = st.phase; tick(); }
         } });
         var f = $("selkies-fullscreen"), en = $("selkies-end");
-        if (f) f.addEventListener("click", function () {
-            if (frame && frame.requestFullscreen) frame.requestFullscreen().catch(function () {});
-        });
+        if (f) f.addEventListener("click", goFullscreen);
         var cp = $("selkies-capture");
         if (cp) cp.addEventListener("click", forceCapture);
         global.document.addEventListener("fullscreenchange", onFsChange);

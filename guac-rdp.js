@@ -774,7 +774,7 @@
         b.title = "Fill the screen (does NOT grab keys). 'Special keys' also goes fullscreen "
                 + "because capturing system keys like Alt+Tab / Super requires it.";
         b.addEventListener("click", function () {
-            if (!document.fullscreenElement) {
+            if (!document.fullscreenElement) {   // the whole page: the pop-out's own top strip stays inside fullscreen
                 try { var p = document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
                       if (p && p.catch) p.catch(function () {}); } catch (e) { /* ignore */ }
             } else {
@@ -831,18 +831,31 @@
         var y = Math.max(0, Math.min(Math.max(0, h - 1), pos.y + (dy || 0)));
         return { x: x, y: y };
     }
+    // Keyboard Lock is only granted to a PRIMARY top-level browsing context. A pop-out (window.open of this very page URL,
+    // which Cockpit serves directly, not through the shell's frames) is one; the main page inside Cockpit's shell iframe is not,
+    // and neither is the sandboxed Selkies frame. true = this window is not framed.
+    function isTopLevelContext(win) { try { return !!win && win.top === win; } catch (e) { return false; } }
+    // The toast must say what the browser will really do: with the Escape key locked it takes a long press to leave
+    // fullscreen / release the mouse and a short Esc goes to the remote; without the lock one Esc releases at once.
+    var CAPTURE_TEXT_HOLD = "Mouse captured for fullscreen app support — press and hold Esc to release the mouse";
+    var CAPTURE_TEXT_ESC = "Mouse captured for fullscreen app support — press Esc to release the mouse";
+    function captureToastText(escLocked) { return escLocked ? CAPTURE_TEXT_HOLD : CAPTURE_TEXT_ESC; }
     // TESTHOOK:FSCAPTURE:END
-    var CAPTURE_TEXT = "Mouse captured for fullscreen app support — press and hold Esc to release the mouse";
+    var CAPTURE_TEXT = CAPTURE_TEXT_ESC;
     var CAPTURE_CLICK_TEXT = "Click to capture the mouse for this app";
     var plActive = false, plPos = { x: 0, y: 0 }, escHold = null;
 
+    // Resolves true when Escape is now locked (top-level pop-out in fullscreen), false otherwise (framed, not fullscreen,
+    // refused): then the browser releases the mouse on a plain Esc and the toast says so.
     function kbLockEscape() {
         // A held "Special keys" toggle already locks EVERY key (a superset); never narrow it.
         var sk = document.getElementById("specialkeys");
-        if (sk && sk.getAttribute("aria-pressed") === "true") return;
-        try { if (fsActive(document) && navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock(["Escape"]).catch(function () {}); }
-        catch (e) { /* not available here (iframe / insecure): the Esc-hold fallback below still applies */ }
+        if (sk && sk.getAttribute("aria-pressed") === "true") return Promise.resolve(isTopLevelContext(window) && fsActive(document));
+        if (!isTopLevelContext(window) || !fsActive(document) || !navigator.keyboard || !navigator.keyboard.lock) return Promise.resolve(false);
+        try { return navigator.keyboard.lock(["Escape"]).then(function () { return true; }, function () { return false; }); }
+        catch (e) { return Promise.resolve(false); }   // insecure context etc.
     }
+    function captureLocked() { return kbLockEscape().then(function (ok) { showToast(captureToastText(ok)); }); }
     function kbUnlock() {
         var sk = document.getElementById("specialkeys");
         if (sk && sk.getAttribute("aria-pressed") === "true" && fsActive(document)) return;
@@ -891,8 +904,7 @@
             if (el && document.pointerLockElement === el) {
                 var st = xmLastState || { x: 0, y: 0 };
                 plPos = { x: st.x, y: st.y }; plActive = true;
-                showToast(CAPTURE_TEXT);
-                kbLockEscape();
+                captureLocked();
             } else if (plActive) { plActive = false; escHold.reset(); kbUnlock(); }
         });
         document.addEventListener("wheel", function (e) { if (fsActive(document)) e.preventDefault(); }, { passive: false });
@@ -4099,7 +4111,7 @@
         $("popout").addEventListener("click", openSeatWindow);
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
             $: $, setStatus: setStatus,
-            capture: { toast: showToast, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
+            capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); }
         });
         installCaptureListeners();

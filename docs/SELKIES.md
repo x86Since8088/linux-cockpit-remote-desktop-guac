@@ -388,18 +388,30 @@ element the client's own gaming mode locks, so the client switches to relative m
 control. Checked in Chromium 2026-12-06 (cptest, branch files served by request interception): a click on the page's button, forwarded by
 `postMessage`, DOES satisfy the lock's user-activation rule outside fullscreen. Where the browser refuses (no activation, e.g. fullscreen
 without a click), the shell shows an in-frame "Click to capture the mouse" overlay and that click locks. In Selkies fullscreen the page's bar is
-covered by the frame, so there the overlay (and the auto-capture below) is the way in.
+covered by the frame in versions before 1.13.5; since 1.13.5 the Fullscreen button fullscreens a wrapper holding the frame and an auto-hiding control strip (below), so the button stays reachable.
 Guacamole: `Guacamole.Mouse` only knows absolute positions, so while locked the page adds `movementX/Y` to a clamped virtual position, swallows
 the display's `mousemove` and sends that position (button events get the same position); one small block, so Guacamole IS supported.
-The toast "Mouse captured for fullscreen app support — press and hold Esc to release the mouse" shows on every lock (page `showToast`, also for
-the Selkies path).
+The toast "Mouse captured for fullscreen app support — press Esc to release the mouse" shows on every lock (page `showToast`, also for
+the Selkies path); it says "press and hold Esc" only when the Escape keyboard lock was granted (see below).
 
-**Esc and Keyboard Lock.** `navigator.keyboard.lock(["Escape"])` is attempted in fullscreen, but Chromium refuses it in both iframes ("must be
-called from a primary top-level browsing context"): Cockpit puts the plugin in an iframe, and the Selkies frame is one inside that. So a plain
-Esc releases the pointer lock at once (the browser's own rule) rather than being passed to the remote application, and the press-and-hold
-behaviour is not available. The 1.5 s Esc-hold timer (page and frame, `createEscHold`) is in place for the cases where the key does reach the
-page (a browser that grants the lock). The Selkies client's own gaming mode (Ctrl+Shift+G / X; fullscreen + pointer lock + Keyboard Lock, Esc three
-times to leave) is unchanged and is also top-level-only for the keyboard part.
+**Fullscreen wrapper (1.13.5).** The Selkies Fullscreen button fullscreens `#selkies-fswrap`: the iframe (fills the wrapper) plus
+`#selkies-fsbar` with Capture mouse, Exit fullscreen, Disconnect, End session. The strip is hidden above the screen edge except a 6 px hot zone
+(a frame swallows mouse events, so the page cannot detect "near the top" otherwise); hover or keyboard focus slides it down; it only displays under
+`:fullscreen` of the wrapper. Under pointer lock the mouse cannot reach it: release first (Esc). A pop-out fullscreens the whole page instead
+(its seat bar stays visible), so there the strip is never shown. Guacamole's Fullscreen button (pop-outs only) also fullscreens the whole page.
+
+**Esc and Keyboard Lock.** Chromium grants `navigator.keyboard.lock(["Escape"])` only to a primary top-level browsing context ("lock() must be
+called from a primary top-level browsing context" otherwise). Two cases:
+- Main page: Cockpit puts the plugin in an iframe, and the Selkies frame is one inside that. Refused in both, so a plain Esc releases the pointer
+  lock at once (the browser's own rule) and press-and-hold is not available. The toast says "press Esc".
+- Pop-outs (`#seat`, `#monitor`): `window.open` of the plugin's own URL (`/cockpit/@localhost/guac-rdp/index.html#...`), which cockpit-ws serves as a
+  page of its own, not inside the shell: `window.top === window`. In fullscreen with the pointer locked the page takes the Escape lock
+  (`kbLockEscape`; `isTopLevelContext`): a short Esc goes to the remote, a press-and-hold leaves fullscreen / releases the mouse, and the toast says
+  "press and hold Esc". For a Selkies pop-out the lock belongs to the top document and applies to the tab; checked in headless Chromium that the nested
+  sandboxed frame still receives key events and keeps its pointer lock, while its own `keyboard.lock()` is still refused. (CDP-injected keys do not
+  go through the browser's own Esc handling, so the browser-level hold/short behaviour itself needs a real browser.)
+The 1.5 s Esc-hold timer (page and frame, `createEscHold`) stays as the backup where the key reaches the page. The Selkies client's own gaming mode
+(Ctrl+Shift+G / X; fullscreen + pointer lock + Keyboard Lock, Esc three times to leave) is unchanged.
 
 **Remote pointer grab.** Selkies has no "pointer grabbed" message. The nearest signal is the server's `cursor,<json>` message: an application that
 grabs the pointer normally hides its cursor, and the message then has no image (`curdata` empty) or handle 0. `selkies-shell.js` watches the
