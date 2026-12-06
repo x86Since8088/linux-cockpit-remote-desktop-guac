@@ -356,10 +356,9 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
 #streamnote { padding:0; max-width:18rem; }
 #selkies-bar #selkies-state { flex:1; align-self:center; font-size:.8125rem; }
 
-/* Pop-out Source picker: the local-login hint rides at the end of the bar and truncates (full text in its title). */
-html.monitor #seatbar [hidden] { display:none; }
-html.monitor #seatbar .seathint { margin-left:auto; flex:0 1 auto; min-width:6rem; overflow:hidden;
-  text-overflow:ellipsis; white-space:nowrap; color:#cfe8ff; font-size:.75rem; }
+/* Session modal: the local-login hint under #target, and the pop-out's Physical monitor picker. */
+#sessioncard [hidden] { display:none; }
+#sessioncard #sessionhint { margin:0; font-size:.8rem; color:var(--muted); min-height:1.2em; }
 /* "Click to enable sound and clipboard": non-modal, bottom centre, never over the top strip. */
 #mediabanner { position:fixed; left:50%; bottom:.8rem; transform:translateX(-50%); z-index:30;
   display:flex; flex-direction:column; align-items:center; gap:.25rem; max-width:90vw;
@@ -385,17 +384,3 @@ html.fs-noscroll, body.fs-noscroll { overflow: hidden !important; }
 .selkies-fswrap:-webkit-full-screen .selkies-fsbar:hover, .selkies-fswrap:-webkit-full-screen .selkies-fsbar:focus-within { transform:none; }
 .selkies-fsbar button { padding:.1rem .6rem; font-size:.8rem; white-space:nowrap; }
 
-/* Pop-out source chooser: a fresh #seat window asks before it connects (go=1 skips it). */
-html.seat-choosing #seatbar, html.seat-choosing #display { display:none; }
-#seatchooser { position:fixed; inset:0; z-index:2147482000; display:flex; align-items:center;
-  justify-content:center; background:var(--bg, #111); }
-#seatchooser .sc-card { width:min(34rem, calc(100vw - 2rem)); padding:1.5rem 1.75rem; background:var(--panel);
-  color:var(--ink); border:1px solid var(--line); border-top:4px solid var(--accent, #3b82f6);
-  border-radius:4px; box-shadow:0 8px 32px rgba(0,0,0,.5); }
-#seatchooser h2 { margin:0 0 .5rem; font-size:1.25rem; }
-#seatchooser .sc-hint { margin:0 0 1rem; color:var(--ink); min-height:1.3em; }
-#seatchooser .sc-note { margin:.4rem 0 .8rem; color:var(--muted); font-size:.85rem; }
-#seatchooser .sc-field { display:flex; flex-direction:column; gap:.25rem; margin:.5rem 0; }
-#seatchooser .sc-field[hidden] { display:none; }
-#seatchooser select { font:inherit; padding:.35rem .4rem; }
-#seatchooser button { font:inherit; padding:.5rem 1.4rem; margin-top:.5rem; }

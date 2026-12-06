@@ -49,7 +49,7 @@ test('Architecture tab has the Selkies radio, lane, nodes and prose', () => {
     assert.match(html, /\/run\/edy-rdp\/selkies\.sock/);
     assert.match(html, /edy_rdp_selkies_&lt;uid&gt;/);
     assert.match(html, /never opens a TCP port/);
-    assert.match(html, /asks which source to show before it connects/);
+    assert.match(html, /with the Session window open first/);
     // ours solid, stock dashed
     assert.match(html, /<g class="n-ours seq seq-3" id="arch-n-sk-broker">/);
     assert.match(html, /<g class="n-stock seq seq-5" id="arch-n-sk-selkies">/);

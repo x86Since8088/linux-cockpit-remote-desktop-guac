@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Pop-out source chooser decisions (guac-rdp.js, TESTHOOK:SEATCHOOSER): a fresh window asks, go=1 connects at once.
+// Pop-out source choice (guac-rdp.js, TESTHOOK:SESSIONHINT): a brand-new window opens the existing Session modal;
+// a window that already chose (sessionStorage) or Reconnect (go=1) connects at once.
 'use strict';
 
 const assert = require('node:assert');
@@ -15,16 +16,18 @@ function block(name) {
     return SRC.slice(b, e);
 }
 const ctx = vm.createContext({});
-['SECDECIDE', 'SOURCEPICK', 'SEATCHOOSER'].forEach((n) => vm.runInContext(block(n), ctx));
+['SECDECIDE', 'SOURCEPICK', 'SESSIONHINT'].forEach((n) => vm.runInContext(block(n), ctx));
 const J = (x) => JSON.parse(JSON.stringify(x));
 const ALL = ['isolated', 'virtual', 'console', 'greeter', 'wayland-vnc'];
 
-test('fresh window (no go) shows the chooser; only go=1 auto-connects', () => {
-    assert.strictEqual(ctx.seatShouldAutoConnect(null), false);
-    assert.strictEqual(ctx.seatShouldAutoConnect(''), false);
-    assert.strictEqual(ctx.seatShouldAutoConnect('0'), false);
-    assert.strictEqual(ctx.seatShouldAutoConnect('true'), false);
-    assert.strictEqual(ctx.seatShouldAutoConnect('1'), true);
+test('decision: fresh window (no go, no stored choice) opens the modal; go=1 or a stored choice auto-connects', () => {
+    assert.strictEqual(ctx.seatShouldAutoConnect(null, null), false);
+    assert.strictEqual(ctx.seatShouldAutoConnect('', null), false);
+    assert.strictEqual(ctx.seatShouldAutoConnect('0', null), false);
+    assert.strictEqual(ctx.seatShouldAutoConnect('true', ''), false);
+    assert.strictEqual(ctx.seatShouldAutoConnect('1', null), true);
+    assert.strictEqual(ctx.seatShouldAutoConnect(null, '{"target":"console","stream":null,"monitor":null}'), true);
+    assert.strictEqual(ctx.seatShouldAutoConnect('1', '{"target":"console"}'), true);
 });
 
 test('go flag: added once, removed cleanly, other segments kept', () => {
@@ -32,12 +35,10 @@ test('go flag: added once, removed cleanly, other segments kept', () => {
     assert.strictEqual(ctx.withGoFlag('#seat&go=1&target=console'), '#seat&target=console&go=1');
     assert.strictEqual(ctx.withGoFlag(''), '#go=1');
     assert.strictEqual(ctx.withoutGoFlag('#seat&target=console&go=1'), '#seat&target=console');
-    assert.strictEqual(ctx.withoutGoFlag('#seat&go=1&target=console'), '#seat&target=console');
-    assert.strictEqual(ctx.withoutGoFlag('#seat&target=console'), '#seat&target=console');
-    assert.strictEqual(ctx.withoutGoFlag('#seat&gone=1'), '#seat&gone=1');   // only the go key
+    assert.strictEqual(ctx.withoutGoFlag('#seat&gone=1'), '#seat&gone=1');
 });
 
-test('someone signed in: console preselected; a different main-window source is flagged', () => {
+test('someone signed in: console preselected; a different hash source is flagged', () => {
     const a = ctx.localLoginAdvice({ ok: true, active_graphical_sessions: 1, active_graphical_users: ['eddie'] });
     assert.deepStrictEqual(J(ctx.seatPreselect(a, 'console', ALL)), { value: 'console', requested: 'console', differs: false });
     assert.deepStrictEqual(J(ctx.seatPreselect(a, 'isolated', ALL)), { value: 'console', requested: 'isolated', differs: true });
@@ -46,46 +47,44 @@ test('someone signed in: console preselected; a different main-window source is 
 test('nobody signed in: the login screen is preselected', () => {
     const a = ctx.localLoginAdvice({ ok: true, active_graphical_sessions: 0 });
     assert.deepStrictEqual(J(ctx.seatPreselect(a, 'console', ALL)), { value: 'greeter', requested: 'console', differs: true });
-    // the first recommended source that is offered wins
     assert.strictEqual(ctx.seatPreselect(a, 'console', ['console', 'isolated']).value, 'isolated');
 });
 
-test('no advice (probe pending or failed): the main window choice stands; unoffered request falls back to console', () => {
+test('no advice: the hash target stands; an unoffered request falls back to console', () => {
     const none = ctx.localLoginAdvice(null);
     assert.deepStrictEqual(J(ctx.seatPreselect(none, 'virtual', ALL)), { value: 'virtual', requested: 'virtual', differs: false });
-    assert.deepStrictEqual(J(ctx.seatPreselect(null, 'isolated-selkies', ALL)), { value: 'console', requested: 'console', differs: false });
+    assert.deepStrictEqual(J(ctx.seatPreselect(null, 'remote', ALL)), { value: 'console', requested: 'console', differs: false });
 });
 
-test('wiring: no unconditional connect in enterSeatMode; Reconnect sets go; chooser connects on a click', () => {
+test('"(recommended)" is appended to the #target option the advice names', () => {
+    const a = ctx.localLoginAdvice({ ok: true, active_graphical_sessions: 1 });
+    assert.strictEqual(ctx.recommendedLabel('Console', 'console', a), 'Console (recommended)');
+    assert.strictEqual(ctx.recommendedLabel('Login screen', 'greeter', a), 'Login screen');
+    assert.strictEqual(ctx.recommendedLabel('Console', 'console', null), 'Console');
+});
+
+test('wiring: fresh pop-out opens the Session modal without connecting; Connect click unlocks media; one chooser removed', () => {
+    assert.ok(!/seatchooser|showSeatChooser|seat-choosing/.test(SRC), 'the separate chooser is gone');
     const seat = SRC.slice(SRC.indexOf('function enterSeatMode()'), SRC.indexOf('// ---- the main Connect panel'));
-    assert.ok(/if \(auto\) \{ startPopoutMedia\(\); connect\(fp\.target\); \}\s*else showSeatChooser\(first, sel\);/.test(seat));
-    assert.ok(!/\n\s*connect\(fp\.target\);\s*\n\s*\}\s*\/\/ The chooser/.test(seat));
+    assert.ok(/if \(auto\) \{ startPopoutMedia\(\); seatMediaStarted = true; connect\(fp\.target\); return; \}[\s\S]*card\.showModal\(\);/.test(seat));
+    assert.ok(!/\n\s*connect\(fp\.target\);/.test(seat.replace(/if \(auto\)[^\n]*\n/, '')), 'no other unconditional connect');
+    assert.ok(/seatShouldAutoConnect\(hashParam\("go"\), raw\)/.test(seat));
     assert.ok(/writeHash\(withoutGoFlag\(location\.hash\)\)/.test(seat));
     assert.ok(/if \(SEAT_MODE\) \{ try \{ history\.replaceState\(history\.state, "", withGoFlag\(location\.hash\)\)/.test(SRC));
-    const ch = SRC.slice(SRC.indexOf('function showSeatChooser'), SRC.indexOf('var seatChooserSync = null;'));
-    assert.ok(/unlockMediaFromGesture\(\);[\s\S]{0,1200}connect\(m\.target\)/.test(ch), 'Connect click unlocks media then connects');
-    assert.ok(/go\.addEventListener\("click", start\)/.test(ch));
-    assert.ok(/ev\.key === "Enter"/.test(ch));
-    assert.ok(/sel\.focus\(\)/.test(ch));
-    assert.ok(/role", "dialog"/.test(ch));
-    assert.ok(!/connect\(/.test(ch.replace(/connect\(m\.target\)/, '')), 'the chooser connects in exactly one place');
-    // Add Monitor windows do not share the flow
-    assert.ok(/connect\("virtual"\);\s*\}/.test(SRC));
+    assert.ok(/\$\("go"\)\.addEventListener\("click", function \(\) \{\s*unlockMediaFromGesture\(\);/.test(SRC));
+    assert.ok(/rememberSeatChoice\(\);\s*if \(dlg && dlg\.open\) dlg\.close\(\);\s*\}\s*connect\(\);/.test(SRC), 'Connect records the choice then connects');
+    assert.ok(/connect\("virtual"\);\s*\}/.test(SRC), 'Add Monitor unchanged');
+    assert.ok(/sessionStorage\.setItem\(SEAT_CHOSEN_KEY/.test(SRC) && /SEAT_CHOSEN_KEY = "edy-seat-chosen"/.test(SRC));
 });
 
 test('hint: checking until the probe settles; a null/failed/timed-out probe settles to an explicit message', () => {
-    const none = ctx.localLoginAdvice(null);                 // what a timeout or failure resolves to
-    assert.strictEqual(ctx.seatChooserHint(none, false), ctx.SEAT_HINT_CHECKING);
-    assert.ok(/^Checking/.test(ctx.SEAT_HINT_CHECKING));
-    const settled = ctx.seatChooserHint(none, true);
+    const none = ctx.localLoginAdvice(null);
+    assert.strictEqual(ctx.sessionSourceHint(none, false), ctx.SEAT_HINT_CHECKING);
+    const settled = ctx.sessionSourceHint(none, true);
     assert.ok(/Couldn.t tell who is signed in on this computer.s screen/.test(settled) && /pick the source you want/.test(settled));
     assert.notStrictEqual(settled, ctx.SEAT_HINT_CHECKING);
-    // real advice wins in both states
     const a = ctx.localLoginAdvice({ ok: true, active_graphical_sessions: 1, active_graphical_users: ['eddie'] });
-    assert.strictEqual(ctx.seatChooserHint(a, true), a.text);
-    // main window's choice stays preselected when settled with nothing
-    assert.strictEqual(ctx.seatPreselect(none, 'virtual', ['console', 'virtual']).value, 'virtual');
-    // wiring: the settled flag is set after the race resolves, and the chooser uses the helper
+    assert.strictEqual(ctx.sessionSourceHint(a, true), a.text);
     assert.ok(/seatAdvice = localLoginAdvice\(r\);\s*seatAdviceSettled = true;/.test(SRC));
-    assert.ok(/hint\.textContent = seatChooserHint\(seatAdvice, seatAdviceSettled\)/.test(SRC));
+    assert.ok(/h\.textContent = sessionSourceHint\(seatAdvice, seatAdviceSettled\)/.test(SRC));
 });

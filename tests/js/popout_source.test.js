@@ -46,8 +46,8 @@ test('someone signed in: the hint names them and recommends the console mirror',
     assert.strictEqual(a.text, 'eddie is signed in on this computer’s screen — Console (mirror) is recommended');
     assert.deepStrictEqual(J(a.recommend), ['console']);
     const src = ctx.SEAT_SOURCES.find((s) => s.value === 'console');
-    assert.ok(/\(recommended\)$/.test(ctx.seatSourceLabel(src, a)));
-    assert.ok(!/recommended/.test(ctx.seatSourceLabel(ctx.SEAT_SOURCES.find((s) => s.value === 'greeter'), a)));
+    assert.ok(/\(recommended\)$/.test(ctx.recommendedLabel('X', src.value, a)));
+    assert.ok(!/recommended/.test(ctx.recommendedLabel('X', 'greeter', a)));
 });
 
 test('someone signed in but the relay gave no name: still advises, without inventing one', () => {
@@ -59,22 +59,24 @@ test('nobody signed in: the hint recommends the login screen or Isolated', () =>
     const a = ctx.localLoginAdvice({ ok: true, active_graphical_sessions: 0 });
     assert.strictEqual(a.signedIn, false);
     assert.ok(/Login screen or Isolated is recommended/.test(a.text));
-    assert.ok(/\(recommended\)$/.test(ctx.seatSourceLabel(ctx.SEAT_SOURCES.find((s) => s.value === 'greeter'), a)));
-    assert.ok(/\(recommended\)$/.test(ctx.seatSourceLabel(ctx.SEAT_SOURCES.find((s) => s.value === 'isolated'), a)));
-    assert.ok(!/recommended/.test(ctx.seatSourceLabel(ctx.SEAT_SOURCES.find((s) => s.value === 'console'), a)));
+    assert.ok(/\(recommended\)$/.test(ctx.recommendedLabel('X', 'greeter', a)));
+    assert.ok(/\(recommended\)$/.test(ctx.recommendedLabel('X', 'isolated', a)));
+    assert.ok(!/recommended/.test(ctx.recommendedLabel('X', 'console', a)));
 });
 
 test('unknown (failed probe, null count) gives no advice and no recommended label', () => {
     [null, { ok: false }, { ok: true, active_graphical_sessions: null }, { ok: true }].forEach((r) => {
         const a = ctx.localLoginAdvice(r);
         assert.strictEqual(a.text, ''); assert.strictEqual(a.signedIn, null);
-        assert.ok(ctx.SEAT_SOURCES.every((s) => !/recommended/.test(ctx.seatSourceLabel(s, a))));
+        assert.ok(ctx.SEAT_SOURCES.every((s) => !/recommended/.test(ctx.recommendedLabel('X', s.value, a))));
     });
 });
 
-test('the page wires the picker: change reconnects and persists; Pop-out passes the target', () => {
-    assert.ok(/src\.addEventListener\("change", function \(\) \{ switchSeatSource\(src\.value\); \}\)/.test(SRC));
-    assert.ok(/saveControls\(\);[^\n]*\n[\s\S]{0,200}teardown\(true\);[\s\S]{0,200}connect\(m\.target\)/.test(SRC));
+test('the page wires the source choice into the Session modal: no Source select, switching reconnects and persists', () => {
+    assert.ok(!/seatsource/.test(SRC), 'the bar has no duplicate Source select');
+    assert.ok(/saveControls\(\);[^\n]*\n[\s\S]{0,200}rememberSeatChoice\(\);[\s\S]{0,300}teardown\(true\);[\s\S]{0,200}connect\(seatSourceParts\(value\)\.target\)/.test(SRC) ||
+              /function applySeatSource[\s\S]{0,700}saveControls\(\);/.test(SRC) && /function switchSeatSource[\s\S]{0,500}connect\(seatSourceParts\(value\)\.target\)/.test(SRC));
+    assert.ok(/if \(seatSwitchPending\(\)\) \{ switchSeatSource\(currentSeatSource\(\)\)/.test(SRC), 'Connect while connected switches source in-page');
     assert.ok(/"target=" \+ encodeURIComponent\(seatSourceParts\(cs\)\.target\)/.test(SRC));
     assert.ok(!/\$\("target"\)\.value = "console";\s*refreshUi\(\);\s*connect\("console"\)/.test(SRC), 'enterSeatMode must not force console');
 });

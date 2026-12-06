@@ -21,9 +21,9 @@ do. Memory only points here.
 - Live check owed after deploy: the "Log off remote desktop" panel entry in a real browser (the broker op was verified live as a test account), and an owner click-test of the selector.
 
 ## Live verification still owed
-- **Pop-out source chooser (1.13.6.20261206, built, branch-checked headless on cptest, not deployed).** Owed with a real browser: the Connect click
-  really resumes audio and shows the clipboard-read prompt, Reconnect after a real drop skips the chooser, and the chooser's local-login hint with a
-  real signed-in seat.
+- **Pop-out uses the Session modal (1.13.7.20261206, built, not deployed).** Owed with a real browser: the Connect click in the modal really resumes audio and
+  shows the clipboard-read prompt, a refresh/Reconnect of a chosen pop-out skips the modal, switching source in the modal while connected reconnects, and the
+  hint with a real signed-in seat.
 - **Fullscreen wrapper + pop-out Esc hold (1.13.5.20261206, built, branch-checked on cptest, not deployed).** Headless: Selkies Fullscreen fullscreens
   `#selkies-fswrap`, the frame fills the viewport, the strip slides in on the top hot zone, its Capture mouse locks the pointer and Exit fullscreen works;
   a pop-out is top-level and `keyboard.lock(["Escape"])` succeeds there (refused in the main page's iframe). Owed with a real browser: that a short Esc
