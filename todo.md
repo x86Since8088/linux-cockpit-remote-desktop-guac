@@ -6,7 +6,7 @@ and add a line when new open work appears. `docs/KNOWN_ISSUES.md` holds the per-
 do. Memory only points here.
 
 ## Deploy state
-- **edt1 runs 1.12.0.20261205** (`origin/main` 5daa09c, #55), payload deployed 2026-12-05 with `deploy.sh --with-selkies`. The
+- **edt1 runs 1.12.0.20261205 (1.12.1.20261205 = b1/b2 fixes, not yet deployed)** (`origin/main` 5daa09c, #55), payload deployed 2026-12-05 with `deploy.sh --with-selkies`. The
   relay picked up the 1.12.0 code at the owner's host reboot (2026-12-05 10:12; PID-stable since). Selkies 2.3.0 was installed
   10:30 (SHA-256 verified) and `edy-rdp-selkies.socket` is enabled. Check with `cat /opt/cockpit-guac-rdp/payload/VERSION`.
   The kept rollback payload is `payload-1.11.10.20261129` (`ln -sfn payload-1.11.10.20261129 /opt/cockpit-guac-rdp/payload.new`
@@ -37,12 +37,7 @@ needs a Guacamole/RDP session is BLOCKED until a test credential is re-provision
   (b0) clipboard through the sandboxed frame: the UI has no clipboard control, and in headless Chromium sync did nothing in
   either direction (click, Ctrl+V, focus, granted permissions). Harness limit or real defect is undecided; `selkies-core.js` gates
   sync on `document.hasFocus()` and a clipboard-read permission query. Needs a headed check in a real browser;
-  (b1) NEW: two Cockpit logins of the same uid share one Selkies session (same public handle) and fight for the primary client
-  ("KILL: a new primary client connected", attach/detach ping-pong in the audit). Decide: refuse a second attach, take over
-  cleanly with a notice, or allow a viewer role;
-  (b2) NEW: the frame logs CSP refusals on every load for the Inter font files (`font-src data:`), `manifest.json`, self-fetches
-  of `index.html` and `api/websockets`; only the `api/status` probe refusals are documented as expected. Allow or stub the fonts
-  and silence the rest. Also "Error initializing Playback AudioWorklet" (audio is off in v1; harmless, but noisy);
+  (b1, b2: CLOSED in 1.12.1.20261205: the newest attach of the same uid now takes over with an explicit `superseded` frame and a "Take it back" notice; the frame logs no CSP refusal but the documented `api/status` probe and no AudioWorklet error. See CHANGELOG.)
   (c) the Selkies session is not listed in the Active Sessions tab and has no Terminate row (the broker has `list`/`stop` by public handle for it; no UI yet);
   (d) unproven: GPU/NVENC, audio (deliberately off), mobile browsers, Firefox/Safari clipboard prompts, many concurrent sessions per host, long runs, a slow link; the desktop is ephemeral (lives in the unit);
   (e) file transfer, the Apps panel and sharing are off; turning any on needs the `/api/*` fetch shim over `http-stream2` channels (not built);

@@ -338,6 +338,9 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
 /* Optional "Streaming: Selkies" (selkies-ui.js). The Selkies client is an iframe of the separate
    guac-rdp-selkies package (its own CSP); the guac-rdp page itself keeps Cockpit's default CSP. */
 #display iframe.selkies-frame { display:block; width:100%; height:100%; border:0; background:#000; }
+/* shown instead of the frame when another window/tab of the same user took the desktop; no auto-reattach */
+#display .selkies-superseded { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1rem;
+                               height:100%; padding:2rem; text-align:center; background:#111; color:#ddd; }
 #streamnote:empty { display:none; }
 #streamnote { padding:0; max-width:18rem; }
 #selkies-bar #selkies-state { flex:1; align-self:center; font-size:.8125rem; }

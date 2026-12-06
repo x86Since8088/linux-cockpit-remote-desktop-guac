@@ -103,9 +103,10 @@ SHA-256 in the CSP) that receives everything over a **MessagePort** the page han
 | stream slots | `check_attach` reserves the slot under the broker lock; after the upstream connects the slot is re-validated against the live session generation, and a session that ended in between closes the reservation (nothing attaches to a dead session) |
 | upstream peer | after `connect()` and BEFORE any byte (the password) is sent, `SO_PEERCRED` of the upstream socket must be the session uid and its pid must belong to that uid (the same check guards the readiness probe), so a user cannot swap a socket of another uid into their runtime directory |
 | WebSocket parsing | fragment state survives interleaved control frames; masked server frames, reserved bits, oversize or fragmented control frames, stray continuations and nested data frames are protocol errors that close the stream cleanly |
+| supersede | **the newest attach takes over** (see "One desktop, one window" below): other pages' streams of the same uid and session get an explicit `superseded` control frame and are closed; audited as `supersede`, no secret in it |
 | revoke | on `pagehide`/Disconnect the page sends a best-effort `revoke` for its key |
 | upstream | the broker connects to the user's Selkies socket and injects HTTP basic auth read from a per-start random password file; that password never reaches the browser |
-| audit | `AUDIT event=... uid=... result=...` lines (issue, renew, attach, detach, start, stop, session-end, lockout, bridge-exit) with only a uid, a **public handle**, a bridge pid and fixed words; never a key, handle or password |
+| audit | `AUDIT event=... uid=... result=...` lines (issue, renew, attach, detach, supersede, start, stop, session-end, lockout, bridge-exit) with only a uid, a **public handle**, a bridge pid and fixed words; never a key, handle or password |
 | handles | session ids/handles are stored only as an HMAC. The admin surface (`list`, `stop`) speaks *public handles* (a different HMAC), never the secret handle |
 
 The upstream password file `/run/edy-rdp-selkies-secret/<uid>.pw` is owned by **root:root**, mode 0600, with a
@@ -113,6 +114,31 @@ The upstream password file `/run/edy-rdp-selkies-secret/<uid>.pw` is owned by **
 root-owned directory. It is deliberately not group-readable: a user's primary group can be shared (domain hosts), an ACL
 entry cannot. Selkies (the user) can read it, the broker (root) can read it, and the user can neither replace it nor point
 it at another file. The broker opens it with `O_NOFOLLOW` and checks owner and mode on every attach.
+
+## One desktop, one window (two logins of the same user)
+
+A user has ONE Selkies session (one public handle), however many Cockpit logins or tabs open it, and Selkies itself allows one
+primary client ("KILL: a new primary client connected"). Left alone, two pages fight: each reconnect kicks the other. The rule
+is: **the newest attach takes over cleanly; the page that lost it does not come back by itself.**
+
+- Each page generates a random `client` id (not a secret; 18 random bytes in a closure, never logged or shown) and sends it with
+  every `attach`. The broker validates it (`[A-Za-z0-9_-]{8,64}`; anything else counts as "no id").
+- `check_attach` (under the broker lock) marks every other live stream of the same uid and session whose id is present and
+  different as superseded and audits `AUDIT event=supersede uid=.. result=ok pub=<public handle> bridge=<old pid> by=<new pid>`.
+  After the new attach is accepted and BEFORE its upstream connects, the transport writes the control frame
+  `{"superseded": true}` to each old stream (bounded to one second; writes to a page's connection are serialised so the notice
+  cannot interleave with a data frame) and closes it. If Selkies drops the old upstream first, the stream's reader still sends
+  the notice (the mark is set before the new upstream connects).
+- A page's own reconnects and renewals carry the same id and never supersede anything. A legacy page (no id) neither supersedes
+  nor is superseded, which is the old behaviour. Renew and issue never touch streams, so key renewal is not a re-attach.
+- The page (`selkies-client.js`) turns the frame into a close with code 4001 / reason `superseded` and sets `state().superseded`.
+  From then on `openStream` refuses locally, without any broker traffic, which also stops the Selkies client's own reconnect
+  loop. `selkies-ui.js` tears the frame down and shows "This Selkies desktop was opened in another window or tab" with a
+  **Take it back** button. The key keeps renewing. Clicking it clears the flag and opens a fresh frame; that attach supersedes
+  the other page in the same way (newest wins again). Disconnect and End session work as before.
+- Caveat: the old stream is closed before the new upstream is connected, so if the new attach then fails (Selkies unreachable),
+  the older page has already been told it lost the desktop and offers Take it back.
+- The broker's `Stream` objects carry the id only in memory; nothing about it reaches a log.
 
 ## The per-session unit
 
@@ -159,7 +185,21 @@ Left on: `--enable-resize=true` (the remote screen follows the browser window) a
   needed (the spike assumed otherwise); no `ws:`/`wss:`/`http:` anywhere (the only transport is the port). What has to
   stay: `style-src 'unsafe-inline'` (the client sets style attributes; without it the console fills with violations
   and styling is lost) and `blob:`/`data:` for the modules the shell builds, workers, video frames and images. The
-  client's own probes (`api/status`, fonts) are now blocked by CSP instead of answering 404; it falls back the same way.
+  client's `api/status` probe is blocked by CSP instead of answering 404 and it falls back the same way; this is the ONE
+  refusal a normal load still logs (documented, expected). Everything else the client would try that the CSP refuses is
+  handled in the shell, not by widening the CSP and not by editing the third-party bundle (it stays byte for byte as
+  released; `NOTICE.txt` is accurate):
+  - the Inter `@font-face` rules (font files that are not shipped) are removed when the shell injects the stylesheets, so the
+    client falls back to system fonts and nothing asks for a font;
+  - the client's `manifest.json`, self-`index.html` (update probe) and `/api/websockets` (pre-reconnect probe) fetches are
+    failed locally by a `fetch` stand-in with the same outcome the CSP gave (a rejected promise, which the client treats as
+    "ignore / no update / retry"), but without a network attempt and so without a refusal in the console. Only those three
+    shapes on the document's own host are caught; `api/status` and everything else reach the browser unchanged;
+  - the client builds its audio worklets from `data:text/javascript` URLs, which `script-src` refuses ("Unable to load a
+    worklet's module", logged as "Error initializing Playback AudioWorklet" even though audio is off). `AudioWorklet.addModule`
+    is wrapped so such a URL is decoded and loaded from a `blob:` URL instead (same hash-verified source, `blob:` is already
+    allowed). No `data:` was added to `script-src`.
+  `tests/selkies-e2e` asserts that a normal load logs no CSP refusal except `api/status` and no AudioWorklet error.
 - **Version match.** `selkies-web/VERSION` must equal the installed server version and the plugin's pinned
   release. The broker's `probe` checks all three; on a mismatch the field is shown disabled with the reason, and
   the Dependencies tab shows the versions. Never copy a client from one Selkies release to a server of another.
@@ -197,9 +237,11 @@ Settings (`.env`, see `.envdefault`): `EDY_RDP_SELKIES_AUTH_TTL`, `EDY_RDP_SELKI
   revocation (stop, unit gone, restart, bridge exit, idle), no secrets in logs, a real-socket relay against a fake
   Selkies (including upstream password injection), secret-file checks.
 - `tests/js/selkies_client.test.js` (in `run_tests.sh`): framing, half-TTL renewal, re-issue, nothing touches
-  storage/cookies/URL, the facade exposes no secret.
+  storage/cookies/URL, the facade exposes no secret, supersede handling (no local re-attach, Take it back, renewals are not
+  attaches). `tests/js/selkies_shell.test.js`: the shell helpers (self-fetch filter, font stripping, data: worklets), hashes.
 - `tests/selkies-e2e/run-container-e2e.sh`: a throwaway rootless-podman container with Cockpit, `deploy.sh
-  --with-selkies`, and Playwright: Session modal, desktop, typing, TTL renewal, a second user, leak scan.
+  --with-selkies`, and Playwright: Session modal, desktop, typing, TTL renewal, a second user, leak scan, no CSP refusal / AudioWorklet error on load, a second login of the same
+  user superseding the first (no ping-pong, Take it back).
 
 ## Known limits
 

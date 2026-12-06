@@ -9,6 +9,8 @@
     var ctl = null, env = null, probeInfo = null, isActive = false, intentional = false;
     var frame = null, tickTimer = null, reconnectTimer = null, tries = 0, lastPhase = "idle";
     var MAX_TRIES = 6;
+    var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
+    var SUPERSEDED_TEXT = "This Selkies desktop was opened in another window or tab";
     var REASONS = {
         "not-installed": "Selkies is not installed on this host.",
         "client-version-mismatch": "The installed Selkies and the web client shipped with this plugin differ in version.",
@@ -52,7 +54,8 @@
         if (!isActive || !ctl) return;
         var st = ctl.state();
         if (reconnectTimer) return;
-        if (st.phase === "error") setBar("Session key problem: " + why(st.error));
+        if (superseded) setBar(SUPERSEDED_TEXT + ".");
+        else if (st.phase === "error") setBar("Session key problem: " + why(st.error));
         else setBar("Connected. Session key renews in " + fmt(Math.max(0, st.ttlMs / 2 - (st.ttlMs - st.expInMs)))
                     + " (renewed " + st.renewals + "x)");
     }
@@ -147,8 +150,39 @@
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
         env.setStatus("Selkies desktop connected.");
     }
+    // The broker said a newer attach for this user's session took over (explicit control frame, surfaced by the
+    // controller as a close with reason "superseded"). Tear the frame down so the Selkies client cannot reconnect
+    // by itself, and wait for an explicit click.
+    function showSuperseded() {
+        if (superseded) return;
+        superseded = true;
+        if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
+        closeBridge();
+        frame = null;
+        var box = $("display");
+        box.innerHTML = "";
+        var n = document.createElement("div"), p = document.createElement("p"), b = document.createElement("button");
+        n.className = "selkies-superseded"; n.id = "selkies-superseded"; n.setAttribute("role", "status");
+        p.textContent = SUPERSEDED_TEXT + ". It is shown there now; this page has stopped streaming so the two do not fight over it.";
+        b.type = "button"; b.id = "selkies-takeback"; b.className = "sec"; b.textContent = "Take it back";
+        b.addEventListener("click", takeBack);
+        n.appendChild(p); n.appendChild(b); box.appendChild(n);
+        setBar(SUPERSEDED_TEXT + ".");
+        env.setStatus(SUPERSEDED_TEXT + ".");
+    }
+    function takeBack() {
+        if (!isActive || !superseded) return;
+        superseded = false; tries = 0;
+        $("display").innerHTML = "";
+        env.setStatus("Taking this Selkies desktop back…");
+        ctl.takeBack();
+        var p = ctl.state().haveKey ? Promise.resolve() : ctl.begin();
+        p.then(function () { if (isActive && !intentional) showFrame(); },
+               function (e) { env.setStatus("Could not take it back: " + why(e && e.message), "err"); finish(false); });
+    }
     function onStreamClose(info) {
-        if (!isActive || intentional) return;
+        if (info && info.reason === "superseded" && isActive && !intentional) { showSuperseded(); return; }
+        if (!isActive || intentional || superseded) return;
         if (reconnectTimer) return;
         // grace period: the Selkies client reconnects by itself; only reload its frame when it does not
         reconnectTimer = global.setTimeout(function () {
@@ -177,7 +211,7 @@
     }
 
     function connect() {
-        intentional = false; isActive = true; tries = 0;
+        intentional = false; isActive = true; tries = 0; superseded = false;
         var dlg = global.document && global.document.getElementById("sessioncard");   // get the Session modal out of the way
         if (dlg && dlg.open && dlg.close) dlg.close();
         env.setStatus("Starting your Selkies desktop… (the first start takes a few seconds)");
@@ -195,7 +229,7 @@
     }
 
     function finish(release) {
-        isActive = false; intentional = true;
+        isActive = false; intentional = true; superseded = false;
         if (tickTimer) { global.clearInterval(tickTimer); tickTimer = null; }
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
         closeBridge();

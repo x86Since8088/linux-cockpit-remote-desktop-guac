@@ -70,6 +70,15 @@
         var clrT = opts.clearTimeout || function (t) { return global.clearTimeout(t); };
         var now = opts.now || function () { return Date.now(); };
         var onstate = opts.onstate || function () {};
+        // A random id for THIS page (not a secret, not an authenticator): it lets the broker tell a second
+        // page/tab of the same user from this page's own reconnects, so the newest attach can take over.
+        var clientId = opts.clientId || (function () {
+            var a = new Uint8Array(18);
+            if (global.crypto && global.crypto.getRandomValues) global.crypto.getRandomValues(a);
+            else for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256);
+            return Array.prototype.map.call(a, function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
+        })();
+        var superseded = false;      // the broker told us another page took the desktop: no attach until takeBack()
 
         // ---- the secrets: closure variables only --------------------------------
         var handle = null, key = null, expMs = 0, ttlMs = 0;
@@ -86,7 +95,7 @@
         function state() {
             return { phase: phase, haveKey: !!key, expInMs: key ? Math.max(0, expMs - now()) : 0,
                      ttlMs: ttlMs, renewals: renewals, reissues: reissues, error: lastError,
-                     streams: streams.length };
+                     streams: streams.length, superseded: superseded };
         }
 
         // ---- one request/response over a fresh short channel --------------------
@@ -132,6 +141,7 @@
         function probe() { return rpc({ op: "probe" }, 15000); }
 
         function begin() {
+            superseded = false;
             setPhase("starting", "");
             return rpc({ op: "start" }, 90000).then(function (r) {
                 if (!r || !r.ok) {
@@ -195,8 +205,13 @@
                 try { h.close({ code: opened ? code : 1006, reason: reason, wasClean: opened && code === 1000 }); } catch (e) { /* handler error */ }
             }
             streams.push(self);
+            if (superseded) {            // never auto-reattach after losing the desktop (that is the ping-pong)
+                Promise.resolve().then(function () { fin(4001, "superseded"); });
+                return self;
+            }
             ensureKey().then(function (k) {
                 if (closed) return;
+                if (superseded) { fin(4001, "superseded"); return; }
                 ch = mkChannel();
                 timer = setT(function () { fin(1006, "handshake timeout"); }, 20000);
                 ch.addEventListener("message", function (ev, data) {
@@ -206,6 +221,10 @@
                         if (closed) return;
                         if (f.type === 0) {
                             var m; try { m = JSON.parse(dec.decode(f.payload)); } catch (e) { fin(1002, "protocol error"); return; }
+                            if (m && m.superseded === true && opened) {      // the broker's explicit signal
+                                superseded = true; setPhase("superseded", "superseded");
+                                fin(4001, "superseded"); return;
+                            }
                             if (m && m.ok && !opened) { opened = true; clrT(timer); try { h.open(); } catch (e) { /* handler error */ } }
                             else if (!opened) { fin(1006, (m && m.error) || "refused"); }
                         } else if (opened && (f.type === 1 || f.type === 2)) {
@@ -214,7 +233,7 @@
                     });
                 });
                 ch.addEventListener("close", function (ev, o) { fin(1006, (o && o.problem) || "closed"); });
-                ch.send(ctrlFrame({ op: "attach", key: k, path: path, protocols: protocols || "" }));
+                ch.send(ctrlFrame({ op: "attach", key: k, path: path, protocols: protocols || "", client: clientId }));
             }).catch(function (e) { fin(1006, (e && e.message) || "no key"); });
             return self;
         }
@@ -233,7 +252,7 @@
         function dropSecrets(revoke) {
             if (revoke) revokeKey();
             clrT(renewTimer); renewTimer = null;
-            key = null; handle = null; expMs = 0;
+            key = null; handle = null; expMs = 0; superseded = false;
             streams.slice().forEach(function (s) { s.close(); });
         }
         // Disconnect: close the streams and forget the credentials; the desktop keeps running
@@ -251,9 +270,13 @@
             global.addEventListener("pagehide", function () { dropSecrets(true); });
         }
 
+        // The user pressed "Take it back": allow attaching again. The caller then opens a fresh frame, whose
+        // attach supersedes the other page the same way (newest wins).
+        function takeBack() { superseded = false; setPhase("ready", ""); }
+
         // NOTE: no accessor returns the key or the handle; openStream() is the only consumer.
         return { probe: probe, begin: begin, refresh: refresh, openStream: openStream,
-                 release: release, end: end, state: state };
+                 release: release, end: end, state: state, takeBack: takeBack };
     }
 
     // ---- the MessagePort bridge to the SANDBOXED Selkies frame -------------------------------------
@@ -269,13 +292,13 @@
     function createPortBridge(ctl, port, opts) {
         opts = opts || {};
         var maxStreams = opts.maxStreams || 4, streams = {}, count = 0, dead = false;
-        function kill(why) {
+        function kill(why, quiet) {
             if (dead) return;
             dead = true;
             Object.keys(streams).forEach(function (id) { try { streams[id].close(); } catch (e) { /* closed */ } });
             streams = {}; count = 0;
             try { port.onmessage = null; port.close(); } catch (e) { /* closed */ }
-            if (opts.onViolation) opts.onViolation(why);
+            if (opts.onViolation && !quiet) opts.onViolation(why);     // a close by the page itself is not a violation
         }
         function bad(why) { kill(why); }
         port.onmessage = function (ev) {
@@ -315,7 +338,7 @@
                 return bad("unknown message type");
             }
         };
-        return { close: function () { kill("closed by the page"); }, streams: function () { return count; } };
+        return { close: function () { kill("closed by the page", true); }, streams: function () { return count; } };
     }
 
     var api = { create: create, createPortBridge: createPortBridge, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
