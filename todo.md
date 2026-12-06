@@ -16,6 +16,10 @@ do. Memory only points here.
 
 ## Owner decisions
 
+## Selkies desktop follow-ups (1.13.2.20261206, not yet deployed)
+- **Verify what the panel's Lock and Suspend call** (`/opt/selkies/bin/selkies-desktop`; no `login1`/`loginctl` string, no documented key to hide them). The desktop shares the user's real session bus and logind, so they may lock the physical GNOME session or suspend the host. Test on a throwaway account before the owner uses them; if unsafe, shadow them (PATH shim) or hide via a panel config key if one exists.
+- Live check owed after deploy: the "Log off remote desktop" panel entry in a real browser (the broker op was verified live as a test account), and an owner click-test of the selector.
+
 ## Live verification still owed
 - **Selkies runs in the user's own login session (1.13.0.20261205, DEPLOYED on edt1 2026-12-06 00:09; broker restarted, relay
   untouched).** Verified live 2026-12-06 in the desktop's own environment (DISPLAY=:2, the real `/run/user/1000/bus`, unit in

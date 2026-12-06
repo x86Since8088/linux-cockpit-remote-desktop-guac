@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Log off remote desktop
+Comment=End this Selkies desktop only (your own GNOME session is not touched)
+Icon=system-log-out
+Exec=@LIBEXEC@/edy-rdp-selkies-logoff
+Terminal=false
+Categories=System;

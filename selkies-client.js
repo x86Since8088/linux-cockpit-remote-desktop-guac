@@ -275,8 +275,18 @@
         function takeBack() { superseded = false; setPhase("ready", ""); }
 
         // NOTE: no accessor returns the key or the handle; openStream() is the only consumer.
+        // Is the desktop gone? The broker answers a fresh `issue` for our handle: refused = no such session any more
+        // (logged off from inside the desktop, ended elsewhere, idle-stopped). A broker that cannot be reached is
+        // NOT "gone" (the caller keeps its normal retry). Never starts anything.
+        function sessionGone() {
+            if (!handle) return Promise.resolve(true);
+            return rpc({ op: "issue", session: handle }, 15000).then(function (r) {
+                if (r && r.ok) { adopt(r); return false; }
+                return true;
+            }, function () { return false; });
+        }
         return { probe: probe, begin: begin, refresh: refresh, openStream: openStream,
-                 release: release, end: end, state: state, takeBack: takeBack };
+                 release: release, end: end, state: state, takeBack: takeBack, sessionGone: sessionGone };
     }
 
     // ---- the MessagePort bridge to the SANDBOXED Selkies frame -------------------------------------

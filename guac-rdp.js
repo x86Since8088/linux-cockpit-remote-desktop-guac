@@ -1746,7 +1746,7 @@
             // Reload the guac web element: tear the old canvas out so a fresh
             // connect starts clean (the display is re-created on next connect).
             var box = $("display"); if (box) box.innerHTML = "";
-            $("go").disabled = false; $("stop").disabled = true;
+            setConnButtons("idle");
             if ($("pass")) $("pass").value = "";
         }
 
@@ -1933,8 +1933,15 @@
     }
     // TESTHOOK:DCMODAL:END
 
+    // ONE place for Connect (#go) / Disconnect (#stop). Rule: never both disabled. Idle = Connect enabled,
+    // Disconnect disabled; busy (connecting, connected, reconnecting) = Connect disabled, Disconnect enabled
+    // (it cancels whatever is in progress).
+    function setConnButtons(state) {
+        var busy = state === "busy";
+        $("go").disabled = busy; $("stop").disabled = !busy;
+    }
     function connect(forceKey) {
-        $("go").disabled = true;
+        setConnButtons("busy");
         resolveConsoleFallback(forceKey || $("target").value).then(connectAs);
     }
 
@@ -1953,7 +1960,7 @@
                 setStatus((key === "console" ? "Console" : "This session")
                     + " needs administrative access — turn on Administrative access "
                     + "in Cockpit's header, then retry.", "err");
-                $("go").disabled = false;
+                setConnButtons("idle");
                 return;
             }
             var creds;
@@ -1967,8 +1974,8 @@
                 var vh = $("host").value.trim();
                 var vp = ($("port").value || "").toString().trim();
                 var vpw = $("pass").value;
-                if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(vh)) { setStatus("Enter the VNC host as an IPv4 address (e.g. 192.0.2.20).", "err"); $("go").disabled = false; return; }
-                if (vp && !/^\d{1,5}$/.test(vp)) { setStatus("Port must be a number between 1 and 65535.", "err"); $("go").disabled = false; return; }
+                if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(vh)) { setStatus("Enter the VNC host as an IPv4 address (e.g. 192.0.2.20).", "err"); setConnButtons("idle"); return; }
+                if (vp && !/^\d{1,5}$/.test(vp)) { setStatus("Port must be a number between 1 and 65535.", "err"); setConnButtons("idle"); return; }
                 // A password is optional: a VNC server may have auth disabled.
                 creds = cockpit.resolve({ username: "", password: vpw });
             } else if (key === "remote") {
@@ -1978,13 +1985,13 @@
                 var rh = $("host").value.trim();
                 var rp = ($("port").value || "").toString().trim();
                 var ru = $("user").value.trim(), rpw = $("pass").value;
-                if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(rh)) { setStatus("Enter the remote host as an IPv4 address (e.g. 192.0.2.20).", "err"); $("go").disabled = false; return; }
-                if (rp && !/^\d{1,5}$/.test(rp)) { setStatus("Port must be a number between 1 and 65535.", "err"); $("go").disabled = false; return; }
-                if (!ru || !rpw) { setStatus("Enter the RDP username and password for the remote host.", "err"); $("go").disabled = false; return; }
+                if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(rh)) { setStatus("Enter the remote host as an IPv4 address (e.g. 192.0.2.20).", "err"); setConnButtons("idle"); return; }
+                if (rp && !/^\d{1,5}$/.test(rp)) { setStatus("Port must be a number between 1 and 65535.", "err"); setConnButtons("idle"); return; }
+                if (!ru || !rpw) { setStatus("Enter the RDP username and password for the remote host.", "err"); setConnButtons("idle"); return; }
                 creds = cockpit.resolve({ username: ru, password: rpw });
             } else if ($("authmode").value === "manual") {
                 var u = $("user").value.trim(), pw = $("pass").value;
-                if (!u || !pw) { setStatus("Enter the RDP username and password, or switch to automatic sign-in.", "err"); $("go").disabled = false; return; }
+                if (!u || !pw) { setStatus("Enter the RDP username and password, or switch to automatic sign-in.", "err"); setConnButtons("idle"); return; }
                 creds = cockpit.resolve({ username: u, password: pw });
             } else {
                 setStatus("Fetching the session key from the server…");
@@ -2002,7 +2009,7 @@
                     if (/not-authorized|access-denied|superuser|not permitted|permission denied/i.test(msg))
                         msg = "this key is held by the server and reading it needs administrative access. " +
                               "Turn on Administrative access, or sign in as a specific user.";
-                    setStatus("Could not start: " + msg, "err"); $("go").disabled = false;
+                    setStatus("Could not start: " + msg, "err"); setConnButtons("idle");
                 });
         });
     }
@@ -2373,7 +2380,7 @@
             updateLockButtons();
         };
         box.addEventListener("keydown", lockSyncHandler, true);
-        $("stop").disabled = false;
+        setConnButtons("busy");
         if ($("numlock")) $("numlock").disabled = false;
         updateLockButtons();
     }
@@ -3733,7 +3740,7 @@
         $("popout").addEventListener("click", openSeatWindow);
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
             $: $, setStatus: setStatus,
-            setBusy: function (b) { $("go").disabled = !!b; $("stop").disabled = !b; }
+            setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); }
         });
         refreshUi();
         setStatus("Idle. Choose a session and connect.");

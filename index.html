@@ -39,9 +39,10 @@
         </select>
       </div>
       <!-- Streaming engine for the Isolated desktop (selkies-ui.js). Hidden unless Selkies is installed
-           (deploy.sh --with-selkies); disabled, with the reason beside it, for every other session. -->
+           (deploy.sh --with-selkies). Always selectable; selkies-ui.js relabels the options per target
+           (Selkies is enabled for Isolated only, its option text says why it is not elsewhere). -->
       <div class="f" id="streamwrap" hidden>
-        <label for="streaming" title="How the Isolated desktop is delivered to your browser. Guacamole is the default and shows your own GNOME desktop. Selkies shows a separate lightweight private desktop, streamed over this same Cockpit connection.">Streaming</label>
+        <label for="streaming" title="How the session is delivered to your browser. Guacamole is the default for every session type. Selkies (Isolated only) shows a separate lightweight private desktop, streamed over this same Cockpit connection.">Streaming</label>
         <select id="streaming">
           <option value="guac">Guacamole (default)</option>
           <option value="selkies">Selkies</option>
@@ -552,6 +553,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.13.1.20261206</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.13.2.20261206</span></footer>
 </body>
 </html>

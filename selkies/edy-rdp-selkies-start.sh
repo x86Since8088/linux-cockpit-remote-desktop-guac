@@ -141,6 +141,17 @@ case "$phase" in
           XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_CURRENT_DESKTOP XDG_VTNR XDG_SEAT DESKTOP_SESSION GDMSESSION \
           GNOME_SETUP_DISPLAY GNOME_DESKTOP_SESSION_ID
     export EDY_RDP_SELKIES_INVOCATION="${INVOCATION_ID:-}"      # lets `reap` find what escaped the cgroup
+    # X11 ONLY. The user's runtime directory also holds the PHYSICAL GNOME session's wayland-0 socket, and
+    # libwayland falls back to that default name when WAYLAND_DISPLAY is unset, so a GTK4/libadwaita app
+    # (Ptyxis, Resources) would open on the host's monitor. Force every toolkit to X11 and point
+    # WAYLAND_DISPLAY at a path that is never a socket: a raw libwayland client then fails instead of reaching wayland-0.
+    export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb SDL_VIDEODRIVER=x11 MOZ_ENABLE_WAYLAND=0 \
+           ELECTRON_OZONE_PLATFORM_HINT=x11 CLUTTER_BACKEND=x11 XDG_SESSION_TYPE=x11
+    nowl="$rt/edy-rdp-selkies-no-wayland"
+    rm -rf -- "$nowl"; : > "$nowl"                              # a regular empty file: connect() on it fails
+    export WAYLAND_DISPLAY="$nowl"
+    # The "Log off remote desktop" entry lives in a data dir ONLY this desktop sees (never in /usr/share/applications).
+    export XDG_DATA_DIRS="${EDY_RDP_SELKIES_DATA_DIR:-/usr/share/edy-rdp/selkies-desktop}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
     sock="$rt/$SOCK_NAME"
     rm -f -- "$sock"                                            # a stale socket of a crashed run
     if [[ "$SESSION" == desktop ]]; then sess=(--desktop); else sess=(--session "$SESSION"); fi
