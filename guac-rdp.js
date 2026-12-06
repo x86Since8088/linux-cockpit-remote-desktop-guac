@@ -1521,6 +1521,7 @@
     var seatSourceSync = null;        // set by enterSeatMode: re-reads $("target") into the picker + monitor visibility
     var seatAdvice = null;            // last localLoginAdvice() result
     var seatAdviceSeq = 0;
+    var seatAdviceSettled = false;    // the deskui-status probe has answered, failed or timed out
     function selkiesUsable() { return !!(window.GuacSelkiesUI && window.GuacSelkiesUI.usable && window.GuacSelkiesUI.usable()); }
     function currentSeatSource() {
         // selkiesOk=true: show the engine the user chose even before the Selkies probe has answered
@@ -1534,7 +1535,9 @@
             .then(function (r) {
                 if (seq !== seatAdviceSeq) return;
                 seatAdvice = localLoginAdvice(r);
+                seatAdviceSettled = true;
                 if (seatSourceSync) seatSourceSync();
+                if (seatChooserSync) seatChooserSync();
             });
     }
     function switchSeatSource(value) {
@@ -1621,9 +1624,90 @@
         seatSourceSync();
         refreshSeatAdvice();
         window.setTimeout(seatSourceSync, 2500);   // the Selkies probe has answered by now: offer its option
-        startPopoutMedia();
-        connect(fp.target);
+        // go=1 = the user already chose (Reconnect reload): connect now. Anything else: ask first.
+        var auto = seatShouldAutoConnect(hashParam("go"));
+        if (hashParam("go") !== null) writeHash(withoutGoFlag(location.hash));   // consumed: a manual reload asks again
+        if (auto) { startPopoutMedia(); connect(fp.target); }
+        else showSeatChooser(first, sel);
     }
+    // The chooser a fresh pop-out opens with: nothing connects until Connect (button or Enter).
+    function showSeatChooser(requested, barMon) {
+        var root = document.documentElement;
+        root.classList.add("seat-choosing");
+        trackClipboardPermission();             // so the Connect click can ask for clipboard-read
+        document.title = "Choose a source \u2014 " + location.hostname;
+        var wrap = document.createElement("div"); wrap.id = "seatchooser";
+        var card = document.createElement("div"); card.className = "sc-card";
+        card.setAttribute("role", "dialog"); card.setAttribute("aria-modal", "true");
+        card.setAttribute("aria-labelledby", "sc-title"); card.setAttribute("aria-describedby", "sc-hint");
+        var h = document.createElement("h2"); h.id = "sc-title"; h.textContent = "Choose what this window shows";
+        var hint = document.createElement("p"); hint.id = "sc-hint"; hint.className = "sc-hint";
+        hint.setAttribute("role", "status"); hint.setAttribute("aria-live", "polite");
+        var f1 = document.createElement("div"); f1.className = "sc-field";
+        var l1 = document.createElement("label"); l1.htmlFor = "sc-source"; l1.textContent = "Source";
+        var sel = document.createElement("select"); sel.id = "sc-source";
+        f1.appendChild(l1); f1.appendChild(sel);
+        var note = document.createElement("p"); note.id = "sc-note"; note.className = "sc-note";
+        var f2 = document.createElement("div"); f2.className = "sc-field"; f2.hidden = true;
+        var l2 = document.createElement("label"); l2.htmlFor = "sc-mon"; l2.textContent = "Physical monitor";
+        var mon = document.createElement("select"); mon.id = "sc-mon";
+        f2.appendChild(l2); f2.appendChild(mon);
+        var go = document.createElement("button"); go.type = "button"; go.id = "sc-connect"; go.textContent = "Connect";
+        var foot = document.createElement("p"); foot.className = "sc-note";
+        foot.textContent = "Nothing connects until you click Connect.";
+        [h, hint, f1, note, f2, go, foot].forEach(function (n) { card.appendChild(n); });
+        wrap.appendChild(card); document.body.appendChild(wrap);
+        var touched = false, connected = false;
+        function offeredValues() {
+            return SEAT_SOURCES.filter(function (x) { return !x.selkies || selkiesUsable() || sel.value === x.value; })
+                               .map(function (x) { return x.value; });
+        }
+        function sync() {
+            if (connected) return;
+            var offered = offeredValues(), pre = seatPreselect(seatAdvice, requested, offered);
+            var want = touched && offered.indexOf(sel.value) >= 0 ? sel.value : pre.value;
+            sel.innerHTML = "";
+            SEAT_SOURCES.forEach(function (x) {
+                if (offered.indexOf(x.value) < 0) return;
+                var o = document.createElement("option"); o.value = x.value;
+                o.textContent = seatSourceLabel(x, seatAdvice) + (pre.differs && x.value === pre.requested ? " (selected in the main window)" : "");
+                sel.appendChild(o);
+            });
+            sel.value = want;
+            hint.textContent = seatChooserHint(seatAdvice, seatAdviceSettled);
+            note.textContent = pre.differs ? "The main window had " + (SEAT_SOURCES.filter(function (x) { return x.value === pre.requested; })[0] || {}).label + " selected." : "";
+            f2.hidden = sel.value !== "console";
+        }
+        function start() {
+            if (connected) return;
+            connected = true;
+            var m = seatSourceParts(sel.value);
+            if (!f2.hidden && mon.value) barMon.value = mon.value;
+            unlockMediaFromGesture();           // the click is the gesture: resume audio, ask for clipboard-read
+            $("target").value = m.target;
+            if (m.stream && $("streaming")) { $("streaming").value = m.stream; $("streaming").dispatchEvent(new Event("change")); }
+            applyClipboardDefault(m.target);
+            refreshUi();
+            saveControls();
+            document.title = "Physical Monitor \u2014 " + location.hostname;
+            root.classList.remove("seat-choosing");
+            if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+            seatSourceSync();
+            startPopoutMedia();
+            connect(m.target);
+        }
+        sel.addEventListener("change", function () { touched = true; sync(); });
+        go.addEventListener("click", start);
+        card.addEventListener("keydown", function (ev) {
+            if (ev.key === "Enter" && ev.target !== go) { ev.preventDefault(); start(); }
+        });
+        populateSeatMonitors(mon);
+        seatChooserSync = sync;
+        sync();
+        window.setTimeout(sync, 2500);          // the Selkies probe has answered by now
+        sel.focus();
+    }
+    var seatChooserSync = null;
 
     // ---- the main Connect panel -------------------------------------------------
     // Same consolidation as the pop-outs: the full connect controls move into the
@@ -2189,6 +2273,34 @@
         return src.label + (rec && !src.selkies ? " (recommended)" : "");
     }
     // TESTHOOK:SOURCEPICK:END
+    // TESTHOOK:SEATCHOOSER:BEGIN -- tests/js/popout_chooser.test.js extracts this block (pure helpers only).
+    // A fresh pop-out shows a source chooser and connects only on the Connect click. A pop-out reloaded by the
+    // I88 Reconnect button carries go=1 in its hash: the user already chose, so it connects at once. The page
+    // reads the flag and removes it (withoutGoFlag + replaceState), so a manual reload shows the chooser again.
+    function seatShouldAutoConnect(goParam) { return goParam === "1"; }
+    function _hashSegsWithoutGo(hash) {
+        return String(hash || "").replace(/^#/, "").split("&").filter(function (x) { return x && x !== "go" && x.indexOf("go=") !== 0; });
+    }
+    function withGoFlag(hash) { return "#" + _hashSegsWithoutGo(hash).concat(["go=1"]).join("&"); }
+    function withoutGoFlag(hash) { return "#" + _hashSegsWithoutGo(hash).join("&"); }
+    // advice: localLoginAdvice() result (or null); requested: the source the main page had (hash); offered: values in the list.
+    // The first recommended source that is offered wins; with no advice the main page's choice stands.
+    function seatPreselect(advice, requested, offered) {
+        var req = offered.indexOf(requested) >= 0 ? requested : "console";
+        var rec = advice && advice.recommend ? advice.recommend : [];
+        for (var i = 0; i < rec.length; i++)
+            if (offered.indexOf(rec[i]) >= 0) return { value: rec[i], requested: req, differs: rec[i] !== req };
+        return { value: req, requested: req, differs: false };
+    }
+    // The chooser's hint line: the advice when there is some; otherwise "checking" until the probe has settled
+    // (answered, failed or timed out), then a settled message so it never says "Checking" forever.
+    var SEAT_HINT_CHECKING = "Checking who is signed in on this computer\u2019s screen\u2026";
+    var SEAT_HINT_UNKNOWN = "Couldn\u2019t tell who is signed in on this computer\u2019s screen \u2014 pick the source you want.";
+    function seatChooserHint(advice, settled) {
+        if (advice && advice.text) return advice.text;
+        return settled ? SEAT_HINT_UNKNOWN : SEAT_HINT_CHECKING;
+    }
+    // TESTHOOK:SEATCHOOSER:END
     var greeterFollowArmed = false;
     var greeterFollows = 0;
     var greeterStableTimer = null;
@@ -2212,8 +2324,8 @@
     // channel closed, tunnel/guacd/RDP error, or a bare unexpected disconnect), a
     // full-viewport, undismissable alertdialog says so and offers Reconnect. It
     // stays until the page is reloaded: Reconnect immediately calls
-    // location.reload() (the hash keeps the auto-connect parameters; it holds no
-    // secrets). If the page somehow reconnects on its own the modal is hidden.
+    // location.reload() (the hash keeps the auto-connect parameters and, in a seat pop-out, gains go=1 so the
+    // reload skips the source chooser; it holds no secrets). If the page somehow reconnects on its own the modal is hidden.
     // Never shown for a deliberate Disconnect/window close (teardown() is then
     // already running: `disposing`) nor for a failure before the first success.
     // TESTHOOK:DCMODAL:BEGIN -- tests/js/popout_reconnect_modal.test.js extracts this block
@@ -2297,7 +2409,9 @@
         if (!dcShown || dcReconnecting) return;            // double-click / concurrent guard
         dcReconnecting = true;
         dcBtn.disabled = true; dcBtn.textContent = "Reconnecting…";
-        location.reload();                                 // fresh page, same hash parameters
+        // fresh page, same hash parameters; a seat pop-out also gets go=1 so it reconnects without the chooser
+        if (SEAT_MODE) { try { history.replaceState(history.state, "", withGoFlag(location.hash)); } catch (e) { /* ignore */ } }
+        location.reload();
     }
     // TESTHOOK:DCMODAL:END
 

@@ -278,7 +278,7 @@
   <section id="panel-architecture" class="panel" hidden>
     <div class="arch">
       <h2>How a connection reaches a desktop</h2>
-      <p>Opening this tab leaves a live connection on Connect running. The browser opens no network connection to guacd or to a desktop. Cockpit's HTTPS session carries the frames to a local relay, and a firewall rule lets only the relay's user (and root) open guacd. Before some connections this page does read or set gnome-remote-desktop settings through Cockpit: the port-3389 sharing mode and, in automatic sign-in, the door key (port 3389's from your own keyring; port 3390's, for the login screen, with administrative access).</p>
+      <p>Opening this tab leaves a live connection on Connect running. The browser opens no network connection to guacd or to a desktop. Cockpit's HTTPS session carries the frames to a local relay (Selkies streams over that same Cockpit connection to a UNIX socket and never opens a TCP port), and a firewall rule lets only the relay's user (and root) open guacd. Before some connections this page does read or set gnome-remote-desktop settings through Cockpit: the port-3389 sharing mode and, in automatic sign-in, the door key (port 3389's from your own keyring; port 3390's, for the login screen, with administrative access).</p>
       <div class="arch-flow">
         <ul class="arch-key">
           <li><span class="swatch ours"></span> Code in this plugin</li>
@@ -292,15 +292,16 @@
           <label class="arch-mode"><input type="radio" name="arch-path" id="arch-virtual"> Virtual monitor</label>
           <label class="arch-mode"><input type="radio" name="arch-path" id="arch-isolated"> Isolated</label>
           <label class="arch-mode"><input type="radio" name="arch-path" id="arch-wayland"> Wayland</label>
+          <label class="arch-mode"><input type="radio" name="arch-path" id="arch-selkies"> Selkies</label>
           <label class="arch-mode"><input type="radio" name="arch-path" id="arch-rrdp"> Remote RDP</label>
           <label class="arch-mode"><input type="radio" name="arch-path" id="arch-vnc"> Remote VNC</label>
         </div>
         <div class="arch-scroll" tabindex="0" role="region" aria-label="Architecture diagram; scrolls sideways on narrow screens">
-        <svg class="arch-svg" viewBox="0 0 860 480" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
+        <svg class="arch-svg" viewBox="0 0 860 768" role="img" aria-labelledby="arch-svg-title arch-svg-desc">
           <!--
           Architecture flow SVG. Update this comment when you move a node.
 
-          Grid (viewBox 0 0 860 480, origin top-left, y grows down):
+          Grid (viewBox 0 0 860 768, origin top-left, y grows down):
             Row 1 y=36 h=64 w=136. x = 16, 180, 344, 508, 672.
             Right edges (x+136): 152, 316, 480, 644, 808. Midline y=68.
             Row-1 wires run on y=68 from (right edge + 4) to (next x - 4).
@@ -313,6 +314,12 @@
             VNC slot: x=492 y=390 w=220 h=52. wayvnc for Wayland, their server for Remote VNC.
             Wayland starter: x=252 y=390 w=220 h=52, level with the slot.
             VNC rail: x=844, from guacd's right edge (808, 68) down to (844, 416), then left to (716, 416), 4 px short of the slot's right edge (x=712).
+            Selkies frame: x=16 y=484 w=800 h=268 (bottom y=752). Nodes w=170 h=52 at x = 32, 225, 418, 611.
+              Row A y=520 (midline y=546), left to right: Sandboxed frame (32), Cockpit channel (225), Broker (418), User unit (611).
+              Row B y=604 (midline y=630), right to left: Selkies 2.3.0 (611), Xvfb and x264 (418), Selkies desktop (225), Audio sink (32).
+              Row C y=688: Logoff (x=32), not on the streaming path; a note sits beside it.
+              Selkies rail: x=6, from the page's left edge (16, 68) up to x=6, down to y=546, then right to (28, 546), 4 px short of the frame node.
+              Row A wires run on y=546 between nodes (gap 23); the Row A to B wire is x=696 from y=572 to y=604; Row B wires run on y=630 leftward.
 
           Classes (CSS in guac-rdp.css, keyed off the radios above):
             n-ours    code this repository ships and runs
@@ -324,11 +331,13 @@
                       The label is static text (patches/ is not shipped).
             lane-rdp  the FreeRDP bridge and the desktop it reaches
             lane-vnc  Wayland and remote VNC, which never start the bridge
+            lane-selkies  the Selkies path (arch-lane-selkies). It never touches the relay, the firewall rule, guacd or the bridge.
+            wire-gu / wire-selkies  row-1 wires that lead to guacd (dim in the Selkies view) / the Selkies rail and lane wires
             wire-common  always on the path (page through guacd)
             wire-rdp / wire-vnc  one of these two is the live tail
 
           Ids arch-n-* and the radio ids (arch-greeter, arch-console, arch-virtual,
-          arch-isolated, arch-wayland, arch-rrdp, arch-vnc) are the contract.
+          arch-isolated, arch-wayland, arch-rrdp, arch-selkies, arch-vnc) are the contract.
           Do not rename them without updating guac-rdp.css.
 
           Timeline: .seq glows in order. animation-delay is 0.4s times the hop
@@ -338,9 +347,14 @@
           arch-n-grd and shows arch-n-remote-rdp in that same slot. In the VNC lane,
           arch-n-wayvnc and arch-n-remote-vnc share one slot (Remote VNC shows theirs).
           seq follows the key path (page to desktop), not the start-up order.
+          Selkies dims the relay, firewall rule, guacd, row-1 Cockpit, both other lanes and every row-1 wire, and lights lane-selkies.
+          Its lane has its own Cockpit channel node (the same Cockpit as row 1; the page's channel to the broker).
+          Selkies nodes: arch-n-sk-frame (seq-1), arch-n-sk-cockpit (seq-2), arch-n-sk-broker (seq-3), arch-n-sk-unit (seq-4),
+          arch-n-sk-selkies (seq-5), arch-n-sk-xvfb (seq-6), arch-n-sk-desktop (seq-7), arch-n-sk-audio (seq-7), arch-n-sk-logoff (seq-7).
+          Ours (solid): frame shell, broker, start script and unit, logoff. Stock (dashed): Cockpit, Selkies, Xvfb, PipeWire, the desktop.
           -->
           <title id="arch-svg-title">How a Remote Desktop connection is built</title>
-          <desc id="arch-svg-desc">Solid boxes are code in this plugin. Dashed boxes are programs this plugin does not change: distro packages, one third-party guacd image pinned by digest, and other people's servers. The amber box is gnome-remote-desktop, which on a patched host is a locally rebuilt daemon carrying a handover patch; other hosts run the stock package. A pulse travels from this page through Cockpit, the relay, the firewall rule, and guacd. Login screen, console, virtual monitor, isolated, and remote RDP continue through the bridge. Wayland and remote VNC stop at guacd.</desc>
+          <desc id="arch-svg-desc">The Selkies view takes a separate path: the sandboxed Selkies frame, Cockpit, the Selkies broker, your own user unit and Selkies 2.3.0 on a private Xvfb; it never uses the relay, the firewall rule, guacd or the bridge. Solid boxes are code in this plugin. Dashed boxes are programs this plugin does not change: distro packages, one third-party guacd image pinned by digest, and other people's servers. The amber box is gnome-remote-desktop, which on a patched host is a locally rebuilt daemon carrying a handover patch; other hosts run the stock package. A pulse travels from this page through Cockpit, the relay, the firewall rule, and guacd. Login screen, console, virtual monitor, isolated, and remote RDP continue through the bridge. Wayland and remote VNC stop at guacd.</desc>
           <defs>
             <marker id="arch-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M 0 1 L 10 5 L 0 9 z" fill="context-stroke"/>
@@ -348,10 +362,10 @@
           </defs>
 
           <!-- Row 1 wires. Endpoints are the row-1 edges listed in the header comment. -->
-          <path class="wire wire-common" marker-end="url(#arch-arrow)" d="M156 68 H176"/>
-          <path class="wire wire-common" marker-end="url(#arch-arrow)" d="M320 68 H340"/>
-          <path class="wire wire-common" marker-end="url(#arch-arrow)" d="M484 68 H504"/>
-          <path class="wire wire-common" marker-end="url(#arch-arrow)" d="M648 68 H668"/>
+          <path class="wire wire-common wire-gu" marker-end="url(#arch-arrow)" d="M156 68 H176"/>
+          <path class="wire wire-common wire-gu" marker-end="url(#arch-arrow)" d="M320 68 H340"/>
+          <path class="wire wire-common wire-gu" marker-end="url(#arch-arrow)" d="M484 68 H504"/>
+          <path class="wire wire-common wire-gu" marker-end="url(#arch-arrow)" d="M648 68 H668"/>
           <!-- guacd bottom (740,100) into the bridge frame above x11vnc (x=102). -->
           <path class="wire wire-rdp" marker-end="url(#arch-arrow)" d="M740 100 V116 H102 V128"/>
           <!-- bridge right edge (516,203) into the grd slot (536,203), level with the xfreerdp3 chip. -->
@@ -360,6 +374,9 @@
           <path class="wire wire-rdp" marker-end="url(#arch-arrow)" d="M676 214 V230"/>
           <!-- guacd right edge, down the rail x=844 to the VNC slot (716,416). -->
           <path class="wire wire-vnc" marker-end="url(#arch-arrow)" d="M808 68 H844 V416 H716"/>
+
+          <!-- Selkies rail: the page's left edge, down x=6 to the sandboxed frame (32,546). -->
+          <path class="wire wire-selkies" marker-end="url(#arch-arrow)" d="M16 68 H6 V546 H28"/>
 
           <!-- seq-0. This page. OURS. -->
           <g id="arch-n-page" class="n-ours seq seq-0">
@@ -475,6 +492,64 @@
               <text x="602" y="430" text-anchor="middle" class="sub">not ours, not checked</text>
             </g>
           </g>
+
+          <!-- lane-selkies. Not the relay, not guacd, not the bridge: the page talks to the broker, which talks to a user unit. -->
+          <g class="lane-selkies" id="arch-lane-selkies">
+            <rect class="n-frame-quiet" x="16" y="484" width="800" height="268" rx="10"/>
+            <text x="32" y="508">Selkies path. No relay, no guacd, no bridge. A UNIX socket, never a TCP port.</text>
+            <path class="wire wire-selkies" marker-end="url(#arch-arrow)" d="M206 546 H221"/>
+            <path class="wire wire-selkies" marker-end="url(#arch-arrow)" d="M399 546 H414"/>
+            <path class="wire wire-selkies" marker-end="url(#arch-arrow)" d="M592 546 H607"/>
+            <path class="wire wire-selkies" marker-end="url(#arch-arrow)" d="M696 572 V604"/>
+            <path class="wire wire-selkies" marker-end="url(#arch-arrow)" d="M611 630 H592"/>
+            <path class="wire wire-selkies" marker-end="url(#arch-arrow)" d="M418 630 H399"/>
+            <path class="wire wire-selkies" marker-end="url(#arch-arrow)" d="M225 630 H206"/>
+            <g class="n-ours seq seq-1" id="arch-n-sk-frame">
+              <rect x="32" y="520" width="170" height="52" rx="8"/>
+              <text x="117" y="542" text-anchor="middle">Sandboxed frame</text>
+              <text x="117" y="560" text-anchor="middle" class="sub">guac-rdp-selkies, strict CSP</text>
+            </g>
+            <g class="n-stock seq seq-2" id="arch-n-sk-cockpit">
+              <rect x="225" y="520" width="170" height="52" rx="8"/>
+              <text x="310" y="542" text-anchor="middle">Cockpit channel</text>
+              <text x="310" y="560" text-anchor="middle" class="sub">unmodified</text>
+            </g>
+            <g class="n-ours seq seq-3" id="arch-n-sk-broker">
+              <rect x="418" y="520" width="170" height="52" rx="8"/>
+              <text x="503" y="542" text-anchor="middle">Selkies broker</text>
+              <text x="503" y="560" text-anchor="middle" class="sub">root, peer creds, keys</text>
+            </g>
+            <g class="n-ours seq seq-4" id="arch-n-sk-unit">
+              <rect x="611" y="520" width="170" height="52" rx="8"/>
+              <text x="696" y="542" text-anchor="middle">edy-rdp-selkies.service</text>
+              <text x="696" y="560" text-anchor="middle" class="sub">your own user systemd</text>
+            </g>
+            <g class="n-stock seq seq-5" id="arch-n-sk-selkies">
+              <rect x="611" y="604" width="170" height="52" rx="8"/>
+              <text x="696" y="626" text-anchor="middle">Selkies 2.3.0</text>
+              <text x="696" y="644" text-anchor="middle" class="sub">unmodified</text>
+            </g>
+            <g class="n-stock seq seq-6" id="arch-n-sk-xvfb">
+              <rect x="418" y="604" width="170" height="52" rx="8"/>
+              <text x="503" y="626" text-anchor="middle">Xvfb and x264</text>
+              <text x="503" y="644" text-anchor="middle" class="sub">unmodified</text>
+            </g>
+            <g class="n-stock seq seq-7" id="arch-n-sk-desktop">
+              <rect x="225" y="604" width="170" height="52" rx="8"/>
+              <text x="310" y="626" text-anchor="middle">Selkies desktop</text>
+              <text x="310" y="644" text-anchor="middle" class="sub">X11 only</text>
+            </g>
+            <g class="n-stock seq seq-7" id="arch-n-sk-audio">
+              <rect x="32" y="604" width="170" height="52" rx="8"/>
+              <text x="117" y="626" text-anchor="middle">PipeWire sink</text>
+              <text x="117" y="644" text-anchor="middle" class="sub">edy_rdp_selkies_&lt;uid&gt;</text>
+            </g>
+            <g class="n-ours seq seq-7" id="arch-n-sk-logoff">
+              <rect x="32" y="688" width="170" height="40" rx="8"/>
+              <text x="117" y="713" text-anchor="middle">Log off</text>
+            </g>
+            <text x="218" y="713" class="sub">The broker starts and stops the unit. Selkies reads the sink above for sound.</text>
+          </g>
         </svg>
         </div>
         <div class="arch-caps" aria-live="polite" aria-atomic="true">
@@ -483,11 +558,15 @@
           <p class="arch-cap cap-virtual">A virtual monitor uses the same bridge and asks port 3389 for an extra monitor inside your own session; this page sets that port's screen-share mode to extend before it connects, so switching between Console and Virtual monitor changes what the one per-user daemon delivers. Port 3389 is served by the signed-in user's own gnome-remote-desktop; on a patched host it is the same rebuilt file as the login-screen door, but the handover patch is not used on this path. The programs inside the bridge are unmodified distro packages.</p>
           <p class="arch-cap cap-isolated">Isolated uses the same bridge to your own headless desktop, a second GNOME with its own gnome-remote-desktop, on port 33000 + (uid − 1000), for uids 1000 to 1999. It is refused while you are signed in at the machine's own screen. The relay starts it on demand through a starter that is this plugin and is not drawn here. Xvfb, x11vnc, and xfreerdp3 are unmodified distro packages; guacd is the pinned third-party build. On a patched host the headless gnome-remote-desktop is the same rebuilt file as on the login screen, but the handover patch is not used on this path.</p>
           <p class="arch-cap cap-wayland">Wayland stops at guacd. guacd speaks VNC, so the bridge stays dark. The relay starts the desktop through the Wayland starter, which is this plugin. sway and wayvnc are unmodified, on port 34000 + (uid − 1000). wayvnc listens on loopback with no password, and no firewall rule covers its port, so any local user on this host can connect to it directly; the relay only decides who is told the port.</p>
+          <p class="arch-cap cap-selkies">Selkies is a second way to show an Isolated desktop; it skips the relay, the firewall rule, guacd and the bridge. This page loads a sandboxed frame (the guac-rdp-selkies package, its modules loaded from blob: URLs under a strict content security policy). The frame's traffic rides this page's Cockpit connection to the Selkies broker, a root service on the UNIX socket <code>/run/edy-rdp/selkies.sock</code>. The broker takes your uid from SO_PEERCRED, issues keys, lets the newest window supersede older ones, and keeps your user's systemd running (linger). It starts the user unit <code>edy-rdp-selkies.service</code> in your own systemd (<code>user@uid</code>). That runs Selkies 2.3.0 unmodified, with Xvfb and x264 for video, and pcmflux reading the private sink <code>edy_rdp_selkies_&lt;uid&gt;</code> for sound. The desktop is X11 only. Frame shell, broker, start script, unit and log-off are this plugin; Selkies, Xvfb and PipeWire are not.</p>
           <p class="arch-cap cap-rrdp">Remote RDP still uses the bridge. Unmodified xfreerdp3 dials the address you typed. The relay, which is this plugin, checks that address and port against the allow-list before anything is started. Their RDP server is whatever runs there; it is not our patched gnome-remote-desktop.</p>
           <p class="arch-cap cap-vnc">Remote VNC stops at guacd, the same way Wayland does. guacd dials their VNC server. The bridge is not started. The relay checks the address and port against the allow-list; an entry with no port means 3389, so a VNC server on 5900 needs :5900 or :*.</p>
         </div>
       </div>
       <p>Each RDP connection gets its own bridge. <code>xfreerdp3</code> speaks to gnome-remote-desktop and draws into a private <code>Xvfb</code>, and <code>x11vnc</code> publishes that screen on a loopback port with a per-connection password. guacd dials x11vnc over VNC, and xfreerdp3 dials gnome-remote-desktop. The bridge exists because the guacd RDP client this design started with (the official image, FreeRDP 2) could not complete the RDSTLS redirect on port 3390 (KNOWN_ISSUES I26) or connect to gnome-remote-desktop's port 3389 (requires.txt), and an earlier FreeRDP 3 guacd regressed port-3389 rendering (I29). The pinned guacd image now links FreeRDP 3, but this plugin does not use its RDP client. Closing the connection removes the bridge. Your desktop session keeps running: a seated desktop indefinitely, an isolated or Wayland desktop for about 15 minutes after the last connection, and a login screen that nobody signed in to is closed after about a minute.</p>
+
+      <h2>Pop-out windows</h2>
+      <p>Pop-out opens a new window that asks which source to show before it connects. The recommended source is preselected, and nothing starts until you click Connect. After a dropped connection, Reconnect in that window reconnects without asking again.</p>
 
       <h2>Session choices</h2>
       <table>
@@ -517,6 +596,11 @@
             <td>Wayland desktop</td>
             <td><code>127.0.0.1</code>, port <code>34000 + (uid − 1000)</code></td>
             <td>Your own sway desktop over VNC. No door key and no VNC password: it listens on a loopback port that any local user on this host can reach, and guacd connects to it directly.</td>
+          </tr>
+          <tr>
+            <td>Selkies (Isolated, streaming: Selkies)</td>
+            <td>The Selkies broker's UNIX socket <code>/run/edy-rdp/selkies.sock</code>, through Cockpit; no TCP port</td>
+            <td>Your own Isolated X11 desktop streamed by Selkies 2.3.0 instead of guacd. See docs/SELKIES.md.</td>
           </tr>
           <tr>
             <td>Remote host (RDP)</td>
@@ -555,6 +639,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.13.5.20261206</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.13.6.20261206</span></footer>
 </body>
 </html>
