@@ -76,6 +76,8 @@ BASIC_USER = "edy"
 RELAY_USER = "edy-relay"
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
 _PROTO_RE = re.compile(r"^[A-Za-z0-9_.=+/, -]{0,512}\Z")      # no CR, LF or other control bytes
+_CLIENT_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}\Z")             # a page's random, NON-secret id (supersede detection)
+SUPERSEDED = {"superseded": True}                                # the control frame sent to the page that lost the desktop
 _VER_RE = re.compile(r"^selkies (\d+\.\d+\.\d+)")
 _BAD_SHELLS = ("nologin", "false")
 
@@ -285,12 +287,30 @@ class Stream:
     activated after re-validation. close() is safe from any thread, repeatedly; a close that happens
     BEFORE bind() fires the closer as soon as it is bound."""
 
-    def __init__(self, uid, gen, bridge, closer=None):
+    def __init__(self, uid, gen, bridge, closer=None, client=None):
         self.uid, self.gen, self.bridge = uid, gen, bridge
+        self.client = client            # the attaching page's random id (not a secret); None = legacy page
         self._closer = closer
         self.closed = False
         self.active = closer is not None
+        self.superseded = False         # a newer attach by ANOTHER page of the same uid+session took the desktop
+        self.supersedes = []            # (on the newer stream) the older streams it superseded
+        self.notifier = None            # callable that writes the `superseded` control frame to this stream's page
+        self.wlock = threading.Lock()   # serialises writes to the page's connection (data frames vs the notice)
+        self._notified = False
         self._lock = threading.Lock()
+
+    def notify_superseded(self):
+        """Tell the page, once, that it lost the desktop (best effort; the stream is closed right after)."""
+        with self._lock:
+            if self._notified or self.notifier is None:
+                return
+            self._notified = True
+            n = self.notifier
+        try:
+            n()
+        except Exception:               # noqa: BLE001 -- the page may already be gone
+            pass
 
     def bind(self, closer):
         with self._lock:
@@ -623,9 +643,15 @@ class Broker:
         self.audit("renew", uid, "ok", pub=sess.public, bridge=bridge[0])
         return {"ok": True, "key": nkey, "exp": exp, "ttl": int(self.cfg.key_ttl)}
 
-    def check_attach(self, uid, bridge, key, path, protocols):
+    def check_attach(self, uid, bridge, key, path, protocols, client=None):
         """The ONLY place a key's expiry is checked. On success the stream slot is RESERVED here,
-        under the same lock: returns (session, stream, None); else (None, None, denied)."""
+        under the same lock: returns (session, stream, None); else (None, None, denied).
+
+        `client` is the attaching page's random id (not a secret, never logged). The NEWEST attach takes
+        over: every other live stream of this uid+session that belongs to a DIFFERENT page (both ids
+        present and different) is marked superseded (audit `supersede`) and listed in `stream.supersedes`
+        for the transport to notify and close. A page's own reconnects, renewals and re-issues carry the
+        same id and never supersede anything."""
         with self._lock:
             if self._locked(uid):
                 return None, None, dict(DENIED)
@@ -635,7 +661,16 @@ class Broker:
                 return None, None, self._fail(uid, "attach")
             if sum(1 for s in self.streams if s.uid == uid and not s.closed) >= self.cfg.max_streams_per_uid:
                 return None, None, self._fail(uid, "attach", why="stream-limit")
-            st = Stream(uid, sess.gen, tuple(bridge))
+            if not isinstance(client, str) or not _CLIENT_RE.match(client):
+                client = None
+            st = Stream(uid, sess.gen, tuple(bridge), client=client)
+            if client is not None:
+                for old in self.streams:
+                    if old.uid == uid and old.gen == sess.gen and not old.closed and not old.superseded \
+                       and old.client is not None and old.client != client:
+                        old.superseded = True
+                        st.supersedes.append(old)
+                        self.audit("supersede", uid, "ok", pub=sess.public, bridge=old.bridge[0], by=bridge[0])
             self.streams.append(st)                             # reserved: counts against the cap, closed with the session
             sess.last_active = self.now()
             return sess, st, None
@@ -954,10 +989,13 @@ class Server:
 
     def _attach(self, conn, uid, bridge, req):
         b = self.b
-        sess, st, denied = b.check_attach(uid, bridge, req.get("key"), req.get("path"), req.get("protocols"))
+        sess, st, denied = b.check_attach(uid, bridge, req.get("key"), req.get("path"), req.get("protocols"),
+                                          req.get("client"))
         if denied:
             ctrl(conn, denied)
             return
+        st.notifier = lambda: self._write(st, conn, 0, json.dumps(SUPERSEDED).encode())
+        self._retire_superseded(st)
         up = None
         try:
             try:
@@ -993,6 +1031,22 @@ class Server:
                     up.close()
                 except OSError:
                     pass
+
+    @staticmethod
+    def _write(st, conn, typ, payload):
+        with st.wlock:
+            write_frame(conn, typ, payload)
+
+    @staticmethod
+    def _retire_superseded(new):
+        """Tell each stream the newest attach superseded, then close it (before the new upstream connects, so
+        Selkies' own "a new primary client connected" kick cannot race the notice). Bounded: a page that does
+        not read is cut off after a second."""
+        for old in new.supersedes:
+            t = threading.Thread(target=old.notify_superseded, daemon=True)
+            t.start()
+            t.join(timeout=1.0)
+            old.close()
 
     def _upstream(self, sess, path, protocols):
         cfg = self.b.cfg
@@ -1051,7 +1105,7 @@ class Server:
                     break
                 op, p = m
                 if op in (1, 2):
-                    write_frame(conn, op, p)
+                    self._write(st, conn, op, p)
                 elif op == 9:
                     up.sendall(ws_frame(10, p))
                 elif op == 8:
@@ -1059,6 +1113,8 @@ class Server:
         except Exception:                                       # noqa: BLE001 -- protocol error / reset: close cleanly
             pass
         finally:
+            if st.superseded:                                   # Selkies dropped us first: still say why
+                st.notify_superseded()
             st.close()
 
 

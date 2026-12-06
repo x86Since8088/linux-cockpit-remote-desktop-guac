@@ -105,3 +105,38 @@ test("the shell checks the sender of the port: parent window and the real origin
     assert.ok(/accepted = true/.test(src));
     assert.ok(!/cockpit/.test(src.replace(/\/\/[^\n]*/g, "")), "the shell never references cockpit");
 });
+
+test("b2: only the known-refused self requests are failed locally; api/status and foreign hosts are not touched", () => {
+    const doc = "https://h:9090/cockpit/@localhost/guac-rdp-selkies/index.html?socket_worker=false";
+    const d = (u) => shell.selfFetchDenied(u, doc);
+    assert.strictEqual(d("manifest.json"), true);
+    assert.strictEqual(d(doc), true, "the document's own URL (the HEAD update probe)");
+    assert.strictEqual(d("https://h:9090/cockpit/@localhost/guac-rdp-selkies/api/websockets"), true);
+    assert.strictEqual(d({ url: "https://h:9090/cockpit/@localhost/guac-rdp-selkies/index.html" }), true, "a Request-like object");
+    assert.strictEqual(d("api/status"), false, "the documented probe keeps going to the network layer");
+    assert.strictEqual(d("https://evil.example/manifest.json"), false);
+    assert.strictEqual(d("https://h:9091/cockpit/@localhost/guac-rdp-selkies/manifest.json"), false, "other port = other host");
+    assert.strictEqual(d("http://h:9090/cockpit/@localhost/guac-rdp-selkies/manifest.json"), false);
+    assert.strictEqual(d("/cockpit/login"), false);
+    assert.strictEqual(d("http://[bad"), false);
+});
+
+test("b2: @font-face rules are dropped, every other rule is kept byte for byte", () => {
+    const css = '@font-face{font-family:Inter Variable;src:url(./inter-latin.woff2)format("woff2-variations");unicode-range:U+??}a{color:red}@font-face{font-family:x;src:url(y.woff2)}.b{margin:0}';
+    assert.strictEqual(shell.stripFontFaces(css), "a{color:red}.b{margin:0}");
+    const real = fs.readFileSync(path.join(WEB, "assets", "src-e5BndWGk.css"), "utf8");
+    assert.ok(/@font-face/.test(real) && !/@font-face/.test(shell.stripFontFaces(real)));
+    assert.ok(!/woff2?/.test(shell.stripFontFaces(real).replace(/data:[^)]*/g, "")), "no font file reference is left");
+});
+
+test("b2: the client's data: worklet URLs are decoded to source text; nothing else is", () => {
+    const src = "class P extends AudioWorkletProcessor{process(){return true}}\nregisterProcessor('p', P);";
+    assert.strictEqual(shell.dataJsText("data:text/javascript;charset=utf-8," + encodeURIComponent(src)), src);
+    assert.strictEqual(shell.dataJsText("data:text/javascript," + encodeURIComponent(src)), src);
+    assert.strictEqual(shell.dataJsText("blob:null/abc"), null);
+    assert.strictEqual(shell.dataJsText("https://h/x.js"), null);
+    assert.strictEqual(shell.dataJsText("data:text/html,<b>"), null);
+    assert.strictEqual(shell.dataJsText("data:text/javascript,%E0%A4%A"), null, "malformed escapes do not throw");
+    const core = fs.readFileSync(path.join(WEB, "selkies-core.js"), "utf8");
+    assert.ok(/`data:text\/javascript;charset=utf-8,\$\{encodeURIComponent\(e\)\}`/.test(core), "the shipped client still builds worklets this way");
+});

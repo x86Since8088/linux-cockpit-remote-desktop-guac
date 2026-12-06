@@ -102,7 +102,7 @@ test("begin: start then issue; state never carries the key or the handle", async
     assert.strictEqual(st.phase, "ready"); assert.strictEqual(st.haveKey, true);
     const dump = JSON.stringify(c.state()) + JSON.stringify(Object.keys(c)) + String(c.begin);
     assert.ok(!/K\d|H\d/.test(JSON.stringify(c.state())));
-    assert.deepStrictEqual(Object.keys(c).sort(), ["begin", "end", "openStream", "probe", "refresh", "release", "state"]);
+    assert.deepStrictEqual(Object.keys(c).sort(), ["begin", "end", "openStream", "probe", "refresh", "release", "state", "takeBack"]);
     assert.deepStrictEqual(r.log.map((x) => x.op), ["start", "issue"]);
     void dump;
 });
@@ -296,4 +296,84 @@ test("pagehide / release best-effort revoke the key at the broker", async () => 
     await c.begin();
     c.release(); await tick();
     assert.ok(r.log.some((x) => x.op === "revoke" && /^K\d+$/.test(x.key)), "release sends revoke");
+});
+
+// ---- b1: the newest attach takes over; the superseded page never re-attaches by itself ------------------
+function openOne(c, r) {
+    const ev = { open: 0, close: [] };
+    const s = c.openStream("/api/websockets", "", { open() { ev.open++; }, message() {}, close(i) { ev.close.push(i); } });
+    return { s, ev };
+}
+const attachCount = (r) => r.log.filter((x) => x.op === "attach").length;
+
+test("attach carries a random non-secret client id, the same one on every attach of a page", async () => {
+    const r = rig(); const c = mk(r), c2 = mk(r);
+    await c.begin(); await c2.begin();
+    openOne(c, r); await tick(); await tick(); openOne(c, r); await tick(); await tick();
+    const ch = r.channels.filter((x) => x.attached);
+    assert.strictEqual(ch.length, 2);
+    assert.ok(/^[A-Za-z0-9_-]{8,64}$/.test(ch[0].attached.client));
+    assert.strictEqual(ch[0].attached.client, ch[1].attached.client, "one id per page");
+    openOne(c2, r); await tick(); await tick();
+    const other = r.channels.filter((x) => x.attached).pop().attached.client;
+    assert.notStrictEqual(other, ch[0].attached.client, "a second page has its own id");
+    assert.ok(!JSON.stringify(c.state()).includes(ch[0].attached.client), "the id is not exposed in state either");
+});
+
+test("the broker's superseded frame closes the stream with reason 'superseded' and blocks every re-attach", async () => {
+    const r = rig(); const c = mk(r);
+    await c.begin();
+    const a = openOne(c, r); await tick(); await tick();
+    assert.strictEqual(a.ev.open, 1);
+    const ch = r.channels.filter((x) => x.attached)[0];
+    ch.push(0, enc.encode(JSON.stringify({ superseded: true })));
+    assert.strictEqual(a.ev.close.length, 1);
+    assert.strictEqual(a.ev.close[0].reason, "superseded"); assert.strictEqual(a.ev.close[0].code, 4001);
+    assert.strictEqual(c.state().superseded, true); assert.strictEqual(c.state().phase, "superseded");
+    const before = attachCount(r);
+    // the Selkies client reconnecting by itself (through the bridge) is refused locally, with no broker traffic
+    const b = openOne(c, r); await tick(); await tick();
+    assert.strictEqual(b.ev.open, 0); assert.strictEqual(b.ev.close[0].reason, "superseded");
+    assert.strictEqual(attachCount(r), before, "no attach reached the broker while superseded");
+    assert.strictEqual(c.state().streams, 0);
+});
+
+test("renewals and re-issues while superseded are not a re-attach, and do not clear the notice", async () => {
+    const r = rig({ ttl: 60 }); const c = mk(r);
+    await c.begin(); openOne(c, r); await tick(); await tick();
+    r.channels.filter((x) => x.attached)[0].push(0, enc.encode(JSON.stringify({ superseded: true })));
+    const before = attachCount(r);
+    r.clock.advance(31000); await tick(); await tick();
+    r.broker.denyRenew = true; r.clock.advance(31000); await tick(); await tick(); await tick();
+    assert.ok(c.state().renewals + c.state().reissues >= 1, "the key kept being renewed");
+    assert.strictEqual(attachCount(r), before);
+    assert.strictEqual(c.state().superseded, true);
+    assert.strictEqual(c.state().phase, "superseded");
+});
+
+test("takeBack allows exactly one explicit re-attach", async () => {
+    const r = rig(); const c = mk(r);
+    await c.begin(); openOne(c, r); await tick(); await tick();
+    r.channels.filter((x) => x.attached)[0].push(0, enc.encode(JSON.stringify({ superseded: true })));
+    c.takeBack();
+    assert.strictEqual(c.state().superseded, false);
+    const before = attachCount(r);
+    const b = openOne(c, r); await tick(); await tick();
+    assert.strictEqual(b.ev.open, 1); assert.strictEqual(attachCount(r), before + 1);
+});
+
+test("a malformed or non-true superseded flag is ignored", async () => {
+    const r = rig(); const c = mk(r);
+    await c.begin(); openOne(c, r); await tick(); await tick();
+    const ch = r.channels.filter((x) => x.attached)[0];
+    ch.push(0, enc.encode(JSON.stringify({ superseded: "yes" })));
+    ch.push(0, enc.encode(JSON.stringify({ superseded: false })));
+    assert.strictEqual(c.state().superseded, false);
+});
+
+test("a bridge close by the page is not reported as a violation", () => {
+    const log = [], port = fakePort(); let why = null;
+    const br = lib.createPortBridge(fakeCtl(log), port, { onViolation: (w) => { why = w; } });
+    br.close();
+    assert.strictEqual(why, null);
 });

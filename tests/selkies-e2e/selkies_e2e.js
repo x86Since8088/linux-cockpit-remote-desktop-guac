@@ -79,6 +79,7 @@ const decodeFrames = (frames) => frames.map((f) => {
     check("choice persists across a reload", (await A.page.inputValue("#streaming")) === "selkies");
 
     // ---- 3. connect: a real desktop ----
+    const logMark = A.logs.length;                       // console output of THIS load only (b2 check below)
     await A.page.click("#go");
     await A.page.waitForSelector("#selkies-frame", { timeout: 90000 });
     const frame = A.page.frameLocator("#selkies-frame");
@@ -91,6 +92,15 @@ const decodeFrames = (frames) => frames.map((f) => {
         return c ? [c.videoWidth || c.width, c.videoHeight || c.height] : null; });
     check("Selkies client video surface is live in the iframe", !!cv && cv[0] > 100 && cv[1] > 100, JSON.stringify(cv));
     check("toolbar shows connected + key renewal info", /Connected\. Session key renews in/.test(await A.page.textContent("#selkies-state")), await A.page.textContent("#selkies-state"));
+    // ---- 3a. b2: a normal load logs no CSP refusal except the documented api/status probe, and no AudioWorklet error ----
+    const loadLogs = A.logs.slice(logMark);
+    const csp = loadLogs.filter((l) => /Content Security Policy|violates the (following|document)|Refused to (connect|load|apply|execute)/i.test(l));
+    const cspOther = csp.filter((l) => !/\/api\/status/.test(l));
+    check("no CSP refusal on a normal Selkies load except the documented api/status probe (" + csp.length + " refusal lines, all api/status)",
+        cspOther.length === 0, cspOther.slice(0, 4).join(" || "));
+    const aw = loadLogs.filter((l) => /AudioWorklet/.test(l) && /error|unable|abort/i.test(l));
+    check("no \"Error initializing Playback AudioWorklet\" (the data: worklet is loaded from a blob: URL)", aw.length === 0, aw.join(" || "));
+    check("no uncaught page error while loading the Selkies frame", !loadLogs.some((l) => /^PAGEERROR/.test(l)), loadLogs.filter((l) => /^PAGEERROR/.test(l)).join(" || "));
     const listeners = sh("ss -H -tulnp | grep -v ':9090 ' || true").trim();
     check("no extra TCP/UDP listener (only Cockpit's 9090; Selkies is a unix socket)", listeners === "", listeners);
     check("Selkies socket is 0700 user-owned dir + 0600 socket",
@@ -227,6 +237,38 @@ const decodeFrames = (frames) => frames.map((f) => {
     const polRelay = sh("runuser -u edy-relay -- python3 /tmp/bclient.py '{\"op\":\"start\"}'").trim();
     check("the relay account (edy-relay): start -> denied", /"error":\s*"denied"/.test(polRelay), polRelay);
     check("none of them got a unit", sh("systemctl list-units 'edy-rdp-selkies@*' --no-legend | grep -cE '@(0|1|[0-9]{1,3})\\.service' || true").trim() === "0");
+
+    // ---- 6c. b1: a second login of the SAME uid takes the desktop over cleanly; no ping-pong ----
+    const brokerCount = (ev) => Number(sh("journalctl -u edy-rdp-selkies-broker --no-pager | grep -c 'event=" + ev + " uid=1002 result=ok' || true").trim());
+    const sup0 = brokerCount("supersede"), att0 = brokerCount("attach");
+    await A2.page.click("#sessionbtn");
+    await A2.page.waitForFunction(() => !document.getElementById("streamwrap").hidden, null, { timeout: 15000 });
+    await A2.page.selectOption("#streaming", "selkies"); await A2.page.click("#go");
+    await A2.page.waitForSelector("#selkies-frame", { timeout: 90000 });
+    await A2.page.frameLocator("#selkies-frame").locator("video:visible, canvas:visible").first().waitFor({ timeout: 60000 });
+    await A.page.waitForSelector("#selkies-superseded", { timeout: 20000 });
+    check("b1: the first page shows the notice \"opened in another window or tab\" with a Take it back button",
+        /This Selkies desktop was opened in another window or tab/.test(await A.page.textContent("#selkies-superseded")) && await A.page.isVisible("#selkies-takeback"),
+        await A.page.textContent("#selkies-superseded"));
+    check("b1: the superseded page dropped its frame and its stream", (await A.page.$("#selkies-frame")) === null && (await A.page.evaluate(() => window.GuacSelkiesUI._state())).streams === 0);
+    await A.page.screenshot({ path: path.join(OUT, "05b-superseded-notice.png") });
+    const att1 = brokerCount("attach"), renew1 = (await A.page.evaluate(() => window.GuacSelkiesUI._state())).renewals;
+    await sleep(Number(process.env.PINGPONG_WAIT_MS || 35000));        // > the 3 s grace + backoffs + one key renewal (TTL 30 s)
+    const st1 = await A.page.evaluate(() => window.GuacSelkiesUI._state());
+    check("b1: no ping-pong: the superseded page did NOT re-attach on its own (attach lines " + att0 + " -> " + att1 + " -> " + brokerCount("attach") + ")",
+        brokerCount("attach") === att1 && att1 === att0 + 1 && (await A.page.$("#selkies-frame")) === null);
+    check("b1: exactly one supersede audit line, with no key or handle", brokerCount("supersede") === sup0 + 1 &&
+        !sh("journalctl -u edy-rdp-selkies-broker --no-pager | grep 'event=supersede' || true").match(/key=|session=|[A-Za-z0-9_-]{43}/));
+    check("b1: key renewal kept running while superseded and is not a re-attach (renewals " + renew1 + " -> " + st1.renewals + ")", st1.renewals + st1.reissues > renew1 && st1.superseded === true);
+    check("b1: the newest page still owns a live stream", (await A2.page.evaluate(() => window.GuacSelkiesUI._state())).streams >= 1 && (await A2.page.$("#selkies-superseded")) === null);
+    await A.page.click("#selkies-takeback");
+    await A.page.waitForSelector("#selkies-frame", { timeout: 60000 });
+    await A.page.frameLocator("#selkies-frame").locator("video:visible, canvas:visible").first().waitFor({ timeout: 60000 });
+    await A2.page.waitForSelector("#selkies-superseded", { timeout: 20000 });
+    check("b1: Take it back re-attaches on the click and supersedes the other page the same way", brokerCount("supersede") === sup0 + 2 && (await A.page.$("#selkies-superseded")) === null);
+    const att2 = brokerCount("attach"); await sleep(15000);
+    check("b1: no ping-pong after the take-back either", brokerCount("attach") === att2 && (await A2.page.$("#selkies-frame")) === null);
+    await A2.ctx.close();
 
     // ---- 7. leak scan: storage, cookies, frames, URLs, console ----
     const upstream = sh("cat /run/edy-rdp-selkies-secret/1002.pw").trim();

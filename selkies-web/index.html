@@ -80,8 +80,38 @@
     }
     var PATH_OK = /^\/api\/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?$/;
 
+    // The package CSP (connect-src blob: data:) refuses every network fetch, and each refusal is a console error.
+    // These requests are known to be refused and harmless, so the shim fails them locally, the same way the
+    // browser would (a rejected fetch), without ever reaching the network layer: no CSP report, no console noise.
+    // /api/status is deliberately NOT listed: it is the documented, expected probe refusal.
+    //   * <doc dir>/manifest.json   the client's title lookup (it ignores a failure)
+    //   * the document's own URL    the client's "was the page updated" HEAD probe (a failure means "no")
+    //   * /api/websockets           the client's pre-reconnect endpoint probe (a failure means "retry"; the page
+    //                               reloads the frame itself when the stream is really gone)
+    function selfFetchDenied(input, docUrl) {
+        try {
+            var raw = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : String(input));
+            var u = new URL(raw, docUrl), d = new URL(docUrl);
+            if (u.protocol !== d.protocol || u.host !== d.host) return false;
+            return u.pathname === d.pathname || /\/manifest\.json$/.test(u.pathname) || /\/api\/websockets$/.test(u.pathname);
+        } catch (e) { return false; }
+    }
+    // The client's @font-face rules point at Inter font files that are not shipped (and could not be loaded: the
+    // frame cannot fetch subresources, and font-src is data: only). Dropping them lets the client's own font stack
+    // fall back to system fonts and silences one CSP refusal per font file.
+    function stripFontFaces(css) { return String(css).replace(/@font-face\s*\{[^{}]*\}/g, ""); }
+    // The client builds its audio worklets from data:text/javascript URLs, which script-src (hash + blob:) refuses
+    // ("Unable to load a worklet's module"). Decode such a URL to its source text so the shim can load it from a
+    // blob: URL instead (same code, no CSP widening). null = not that kind of URL.
+    var DATA_JS = /^data:text\/javascript(?:;charset=utf-8)?,/i;
+    function dataJsText(url) {
+        var u = String(url);
+        if (!DATA_JS.test(u)) return null;
+        try { return decodeURIComponent(u.replace(DATA_JS, "")); } catch (e) { return null; }
+    }
+
     var api = { memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
-                PATH_OK: PATH_OK };
+                PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
         if (typeof module !== "undefined" && module.exports) module.exports = api;
         return;
@@ -96,6 +126,30 @@
     try {
         Object.defineProperty(document, "cookie", { get: function () { return ""; }, set: function () {}, configurable: true });
     } catch (e) { /* keep going */ }
+
+    // ---- 1b. quiet the CSP-refused self requests and the data: worklets (see the helpers above) -----
+    if (typeof window.fetch === "function") {
+        var nativeFetch = window.fetch;
+        window.fetch = function (input, init) {
+            if (selfFetchDenied(input, window.location.href))
+                return Promise.reject(new TypeError("Failed to fetch (not available inside the sandboxed frame)"));
+            return nativeFetch.apply(window, arguments);
+        };
+    }
+    try {
+        if (window.AudioWorklet && window.AudioWorklet.prototype && window.AudioWorklet.prototype.addModule) {
+            var nativeAddModule = window.AudioWorklet.prototype.addModule;
+            window.AudioWorklet.prototype.addModule = function (url, options) {
+                var text = dataJsText(url);
+                if (text === null) return nativeAddModule.call(this, url, options);
+                var blobUrl = URL.createObjectURL(new Blob([text], { type: "text/javascript" }));
+                var done = function () { try { URL.revokeObjectURL(blobUrl); } catch (e) { /* gone */ } };
+                var p = nativeAddModule.call(this, blobUrl, options);
+                p.then(done, done);
+                return p;
+            };
+        }
+    } catch (e) { /* no AudioWorklet here: nothing to patch */ }
 
     // ---- 2. the port, and the WebSocket replacement ------------------------------------------------
     var port = null, nextId = 1, sockets = {};
@@ -198,7 +252,7 @@
         var modules = m.modules, entry = m.entry;
         if (!modules || typeof modules !== "object" || !Array.isArray(entry)) throw new Error("bad boot message");
         (m.styles || []).forEach(function (css) {
-            var st = document.createElement("style"); st.textContent = String(css); document.head.appendChild(st);
+            var st = document.createElement("style"); st.textContent = stripFontFaces(css); document.head.appendChild(st);
         });
         document.title = "Selkies";
         window.__SELKIES_DEFER_INITIALIZATION = true;           // what the client's own index.html sets inline

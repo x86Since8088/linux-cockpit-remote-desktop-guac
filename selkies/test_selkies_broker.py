@@ -87,9 +87,9 @@ def make(web_version="2.3.0", **cfg):
     return b, sysd, clock, lines, alive
 
 
-def attach(b, uid, bridge, key, path, protocols):
+def attach(b, uid, bridge, key, path, protocols, client=None):
     """(session, denied) view of check_attach; the reserved stream is returned as .st for tests that need it."""
-    sess, st, denied = b.check_attach(uid, bridge, key, path, protocols)
+    sess, st, denied = b.check_attach(uid, bridge, key, path, protocols, client)
     attach.st = st
     return sess, denied
 
@@ -331,6 +331,73 @@ class Policy(unittest.TestCase):
         self.assertTrue(b.issue(ME, BR1, hs[4])["ok"])
 
 
+class Supersede(unittest.TestCase):
+    """b1: two pages of the SAME uid share one Selkies session; the newest attach takes over cleanly."""
+    CA, CB = "pageAAAAAAAA1", "pageBBBBBBBB2"
+
+    def two_keys(self, b, alive):
+        h = started(b, alive); alive.add(BR2)
+        return b.issue(ME, BR1, h)["key"], b.issue(ME, BR2, h)["key"]
+
+    def live_attach(self, b, bridge, key, client):
+        sess, denied = attach(b, ME, bridge, key, "/api/websockets", "", client)
+        self.assertIsNone(denied)
+        return live(b, lambda: None)
+
+    def test_newest_attach_from_another_page_supersedes_the_older_stream(self):
+        b, _, _, lines, alive = make()
+        k1, k2 = self.two_keys(b, alive)
+        old = self.live_attach(b, BR1, k1, self.CA)
+        self.assertFalse(old.superseded)
+        new = self.live_attach(b, BR2, k2, self.CB)
+        self.assertTrue(old.superseded); self.assertFalse(new.superseded)
+        self.assertEqual(new.supersedes, [old])
+        sup = [l for l in lines if "event=supersede" in l]
+        self.assertEqual(len(sup), 1)
+        self.assertIn("uid=%d" % ME, sup[0]); self.assertIn("bridge=%d" % BR1[0], sup[0]); self.assertIn("by=%d" % BR2[0], sup[0])
+        for secret in (k1, k2, self.CA, self.CB):
+            self.assertFalse(any(secret in l for l in lines), "no key / page id in the audit")
+
+    def test_the_same_page_reattaching_never_supersedes_itself(self):
+        b, _, _, lines, alive = make()
+        k1, _ = self.two_keys(b, alive)
+        a = self.live_attach(b, BR1, k1, self.CA)
+        r = b.renew(ME, BR1, k1)                                    # a renewal is not an attach
+        a2 = self.live_attach(b, BR1, r["key"], self.CA)            # the page's own reconnect
+        self.assertFalse(a.superseded); self.assertEqual(a2.supersedes, [])
+        self.assertFalse(any("event=supersede" in l for l in lines))
+        # the same page with a second bridge (re-login) is still the same page id
+        self.assertEqual(self.live_attach(b, BR1, b.issue(ME, BR1, started(b, alive))["key"], self.CA).supersedes, [])
+
+    def test_legacy_or_malformed_client_ids_keep_the_old_behaviour(self):
+        b, _, _, lines, alive = make()
+        k1, k2 = self.two_keys(b, alive)
+        a = self.live_attach(b, BR1, k1, None)
+        n = self.live_attach(b, BR2, k2, "bad id!")                 # fails the pattern: treated as no id
+        self.assertFalse(a.superseded); self.assertEqual(n.supersedes, [])
+        self.assertIsNone(n.client)
+        n2 = self.live_attach(b, BR2, b.issue(ME, BR2, started(b, alive))["key"], self.CB)
+        self.assertEqual(n2.supersedes, [], "a legacy stream (no id) is never superseded")
+        self.assertFalse(any("event=supersede" in l for l in lines))
+
+    def test_a_third_page_supersedes_only_the_stream_still_live(self):
+        b, _, _, lines, alive = make()
+        k1, k2 = self.two_keys(b, alive)
+        a = self.live_attach(b, BR1, k1, self.CA)
+        bb = self.live_attach(b, BR2, k2, self.CB)
+        c = self.live_attach(b, BR1, b.issue(ME, BR1, started(b, alive))["key"], "pageCCCCCCCC3")
+        self.assertEqual(c.supersedes, [bb], "A was already superseded and is not announced twice")
+        self.assertEqual(len([l for l in lines if "event=supersede" in l]), 2)
+        self.assertTrue(a.superseded and bb.superseded)
+
+    def test_denied_attach_supersedes_nothing(self):
+        b, _, _, lines, alive = make()
+        k1, _ = self.two_keys(b, alive)
+        a = self.live_attach(b, BR1, k1, self.CA)
+        _, d = attach(b, ME, BR2, "not-a-key", "/api/websockets", "", self.CB)
+        self.assertEqual(d, B.DENIED); self.assertFalse(a.superseded)
+
+
 class NoSecretsInLogs(unittest.TestCase):
     def test_audit_and_python_logging_never_contain_secrets(self):
         stream = io.StringIO()
@@ -375,6 +442,9 @@ class FakeSelkies(threading.Thread):
 
     def run(self):
         c, _ = self.srv.accept()
+        self.serve(c)
+
+    def serve(self, c):
         head = b""
         while b"\r\n\r\n" not in head:
             head += c.recv(1)
@@ -409,6 +479,17 @@ def _ws_read_masked(sock):
     p = bytes(b ^ mask[i % 4] for i, b in enumerate(B._recvn(sock, n) if n else b""))
     return op, p
 B.ws_read_masked = _ws_read_masked
+
+
+class FakeSelkiesMany(FakeSelkies):
+    """Same upstream, but it keeps accepting: one thread per connection."""
+    def run(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
 
 
 class Transport(unittest.TestCase):
@@ -474,6 +555,57 @@ class Transport(unittest.TestCase):
         self.assertNotIn(self.password, seen)
         self.assertFalse(any(self.password in l for l in self.lines))
         s.close()
+
+    def test_second_page_attach_supersedes_the_first_with_an_explicit_frame_and_no_ping_pong(self):
+        # a multi-connection upstream (the default fake accepts one)
+        self.fake.srv.close()
+        sp = os.path.join(self.sockdir, str(ME), "selkies.sock")
+        os.unlink(sp)
+        self.fake = FakeSelkiesMany(sp, B.BASIC_USER, self.password); self.fake.start()
+        st = self.rpc(op="start"); self.assertTrue(st["ok"])
+        k1 = self.rpc(op="issue", session=st["session"])["key"]
+        k2 = self.rpc(op="issue", session=st["session"])["key"]
+        a = self.conn()
+        B.ctrl(a, {"op": "attach", "key": k1, "path": "/api/websockets", "client": "pageAAAAAAAA1"})
+        self.assertEqual(json.loads(B.read_frame(a)[1]), {"ok": True})
+        B.write_frame(a, 1, b"from A"); self.assertEqual(B.read_frame(a), (1, b"from A"))
+        b = self.conn()
+        B.ctrl(b, {"op": "attach", "key": k2, "path": "/api/websockets", "client": "pageBBBBBBBB2"})
+        self.assertEqual(json.loads(B.read_frame(b)[1]), {"ok": True})
+        # A is told, explicitly, and then the stream ends
+        typ, p = B.read_frame(a)
+        self.assertEqual((typ, json.loads(p)), (0, {"superseded": True}))
+        self.assertIsNone(B.read_frame(a))
+        # B owns the desktop
+        B.write_frame(b, 1, b"from B"); self.assertEqual(B.read_frame(b), (1, b"from B"))
+        # A's own reconnect (same page id, same key) supersedes B in turn: newest wins, one notice each time
+        a2 = self.conn()
+        B.ctrl(a2, {"op": "attach", "key": k1, "path": "/api/websockets", "client": "pageAAAAAAAA1"})
+        self.assertEqual(json.loads(B.read_frame(a2)[1]), {"ok": True})
+        typ, p = B.read_frame(b)
+        self.assertEqual((typ, json.loads(p)), (0, {"superseded": True}))
+        sup = [l for l in self.lines if "event=supersede" in l]
+        self.assertEqual(len(sup), 2, self.lines)
+        self.assertFalse(any(k in l for l in self.lines for k in (k1, k2, self.password)))
+        for x in (a, b, a2):
+            x.close()
+
+    def test_a_page_that_reconnects_alone_is_never_superseded(self):
+        self.fake.srv.close()
+        sp = os.path.join(self.sockdir, str(ME), "selkies.sock")
+        os.unlink(sp)
+        self.fake = FakeSelkiesMany(sp, B.BASIC_USER, self.password); self.fake.start()
+        st = self.rpc(op="start")
+        key = self.rpc(op="issue", session=st["session"])["key"]
+        socks = []
+        for _ in range(3):
+            s = self.conn(); socks.append(s)
+            B.ctrl(s, {"op": "attach", "key": key, "path": "/api/websockets", "client": "pageAAAAAAAA1"})
+            self.assertEqual(json.loads(B.read_frame(s)[1]), {"ok": True})
+        B.write_frame(socks[0], 1, b"still mine"); self.assertEqual(B.read_frame(socks[0]), (1, b"still mine"))
+        self.assertFalse(any("event=supersede" in l for l in self.lines))
+        for x in socks:
+            x.close()
 
     def test_attach_with_bad_key_is_the_uniform_denied_and_never_touches_upstream(self):
         self.rpc(op="start")
