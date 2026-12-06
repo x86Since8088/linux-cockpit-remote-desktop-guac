@@ -58,15 +58,19 @@ const decodeFrames = (frames) => frames.map((f) => {
     await A.page.waitForSelector("#sessioncard[open]");
     await A.page.waitForFunction(() => !document.getElementById("streamwrap").hidden, null, { timeout: 15000 });
     check("Streaming field visible (Selkies installed, broker reachable)", await A.page.isVisible("#streamwrap"));
-    const opts = await A.page.$$eval("#streaming option", (o) => o.map((x) => x.textContent));
-    check("options are Guacamole (default) / Selkies", JSON.stringify(opts) === JSON.stringify(["Guacamole (default)", "Selkies"]), opts.join(" | "));
+    const opts = await A.page.$$eval("#streaming option", (o) => o.map((x) => x.value));
+    check("options are guac / selkies", JSON.stringify(opts) === JSON.stringify(["guac", "selkies"]), opts.join(" | "));
     check("default is Guacamole", (await A.page.inputValue("#streaming")) === "guac");
     await A.page.selectOption("#target", "virtual");
-    check("other scenarios: Streaming disabled with a one-line reason",
-        (await A.page.isDisabled("#streaming")) && /only offered for the Isolated desktop/.test(await A.page.textContent("#streamnote")),
-        await A.page.textContent("#streamnote"));
+    check("other scenarios: the selector stays enabled, Guacamole named, Selkies shown but disabled with the reason",
+        !(await A.page.isDisabled("#streaming"))
+        && (await A.page.$eval('#streaming option[value="selkies"]', (o) => o.disabled && /Isolated session only/.test(o.textContent)))
+        && /Guacamole \(RDP\)/.test(await A.page.$eval('#streaming option[value="guac"]', (o) => o.textContent)));
+    await A.page.selectOption("#target", "vnc");
+    check("VNC targets name Guacamole (VNC)", /Guacamole \(VNC\)/.test(await A.page.$eval('#streaming option[value="guac"]', (o) => o.textContent)));
     await A.page.selectOption("#target", "isolated");
-    check("Isolated: Streaming enabled again", !(await A.page.isDisabled("#streaming")));
+    check("Isolated: Streaming enabled, Selkies selectable",
+        !(await A.page.isDisabled("#streaming")) && !(await A.page.$eval('#streaming option[value="selkies"]', (o) => o.disabled)));
     await A.page.screenshot({ path: path.join(OUT, "01-session-modal-streaming-choice.png") });
     await A.page.selectOption("#streaming", "selkies");
     await A.page.click("#sessionclose");
@@ -336,6 +340,18 @@ const decodeFrames = (frames) => frames.map((f) => {
     check("no process of the desktop survives End session (xterm gone, incl. anything outside the unit cgroup)",
         sh("pgrep -u alice -x xterm | wc -l").trim() === "0");
     await A.page.screenshot({ path: path.join(OUT, "07-after-end-session.png") });
+
+    // ---- 10. "Log off remote desktop" (the broker stops the desktop from outside the page): Connect comes back ----
+    await A.page.click("#sessionbtn"); await A.page.click("#go");
+    await A.page.waitForSelector("#selkies-frame", { timeout: 60000 });
+    check("while connected: Connect disabled, Disconnect enabled", (await A.page.isDisabled("#go")) && !(await A.page.isDisabled("#stop")));
+    sh("runuser -u alice -- /usr/libexec/edy-rdp/edy-rdp-selkies-logoff; true");
+    await A.page.waitForFunction(() => !document.getElementById("go").disabled, null, { timeout: 60000 });
+    check("after a broker-side stop: Connect enabled, never both buttons disabled",
+        !(await A.page.isDisabled("#go")) && (await A.page.isDisabled("#stop")));
+    check("the page says the desktop was logged off, and no frame or reconnect is left",
+        /logged off/.test(await A.page.textContent("#status")) && (await A.page.$("#selkies-frame")) === null);
+    check("the logoff stopped the unit", /inactive|failed/.test(sh("systemctl --user -M alice@.host is-active edy-rdp-selkies.service || true")));
 
     await browser.close();
     console.log(failed ? "\nE2E FAILED: " + failed + " check(s)" : "\nE2E OK");

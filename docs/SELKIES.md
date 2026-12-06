@@ -249,6 +249,39 @@ Flags turned **off** for v1 (explicit on the command line so a changed upstream 
 Left on: `--enable-resize=true` (the remote screen follows the browser window) and `--enable-clipboard=true`
 (both directions, browser permission prompts apply). `--basic-auth` is on with the per-start password.
 
+## Apps stay on the Selkies display, and "Log off remote desktop" (1.13.2)
+
+**X11 only.** The desktop shares the user's real runtime directory, which also holds the PHYSICAL GNOME session's
+`wayland-0` socket. Unsetting `WAYLAND_DISPLAY` is not enough: libwayland falls back to the default name `wayland-0`, so GTK4 /
+libadwaita apps (Ptyxis, Resources) launched inside the desktop opened on the host's monitor (X11-only apps such as Steam were fine).
+`run` now exports `GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb SDL_VIDEODRIVER=x11 MOZ_ENABLE_WAYLAND=0 ELECTRON_OZONE_PLATFORM_HINT=x11
+CLUTTER_BACKEND=x11 XDG_SESSION_TYPE=x11` and sets `WAYLAND_DISPLAY` to `$XDG_RUNTIME_DIR/edy-rdp-selkies-no-wayland`, a regular
+empty file (never a `wayland-N` name), so a raw libwayland client fails instead of reaching `wayland-0`. Verified live as a test
+account: Selkies still picks its X11 backend with that `WAYLAND_DISPLAY` set, and Ptyxis and Resources (GTK4) windows appear on the
+Selkies Xvfb (`xwininfo -root -tree`). Limit: a single-instance app (GApplication / D-Bus activated) that is ALREADY running on the
+physical desktop still opens there, because the session bus is shared on purpose (snap tracking, systemd scopes).
+
+**Log off.** The panel has no logout entry. `edy-rdp-selkies-logoff` (libexec) runs as the user inside the desktop, asks the broker
+(`/run/edy-rdp/selkies.sock`, peer credentials) for `list`, and sends `stop` by public handle for the entry whose uid is its own,
+never another user's; it does not call systemctl (the broker owns linger and secret cleanup). Its launcher
+`/usr/share/edy-rdp/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop` ("Log off remote desktop") sits in a data dir that `run`
+prepends to `XDG_DATA_DIRS`; it is deliberately NOT in `/usr/share/applications`, so the physical GNOME menu never shows it.
+The Cockpit page notices the stream closing, asks the broker whether the desktop still exists, and says "Your Selkies desktop was
+logged off" with Connect enabled, instead of reconnecting (a reconnect would start a new desktop).
+
+**Lock and Suspend (OPEN, unverified).** The Selkies panel (`selkies-desktop`) shows Lock and Suspend entries. What they call is not
+visible in the binary (no `login1`, `loginctl`, `systemctl` string; probably built at run time) and the panel has no documented key to
+hide them. The desktop shares the user's real session bus and logind, so they may lock the PHYSICAL session or suspend the host. Do not
+use them until checked; see todo.md.
+
+## The Session modal "Streaming" selector (1.13.2)
+
+The select is never disabled while Selkies is installed. Per Session target Guacamole is always selectable and its option names what it
+does (Isolated: "Guacamole \u2014 GNOME Remote Login (RDP)"; virtual, console, greeter, remote: "Guacamole (RDP)"; wayland-vnc, vnc: "Guacamole
+(VNC)"). Selkies is selectable only for Isolated and only when the probe says usable; elsewhere the option is shown disabled with the reason
+in its text. A choice that becomes disabled falls back to Guacamole. While a session is connected the choice may change; it applies on the
+next Connect. The pick is remembered per target while the page is open and the existing control persistence (`stream`) restores the last one.
+
 ## The plugin side
 
 - `selkies-client.js` — broker client (start, issue, renew timer at half TTL, re-issue, stream open, release/end,

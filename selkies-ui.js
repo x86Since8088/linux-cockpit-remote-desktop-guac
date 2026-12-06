@@ -25,20 +25,37 @@
 
     function usable() { return !!(probeInfo && probeInfo.installed && probeInfo.usable); }
 
-    // refresh the Streaming field for the currently selected Session target
+    // What Guacamole does for each Session target (the option text names it), and which targets Selkies can serve.
+    var GUAC_LABEL = {
+        isolated: "Guacamole \u2014 GNOME Remote Login (RDP)",
+        virtual: "Guacamole (RDP)", console: "Guacamole (RDP)", greeter: "Guacamole (RDP)", remote: "Guacamole (RDP)",
+        "wayland-vnc": "Guacamole (VNC)", vnc: "Guacamole (VNC)"
+    };
+    var chosen = {};      // the engine picked per Session target, kept while this page is open
+    // refresh the Streaming field for the currently selected Session target. The select is never disabled as a
+    // whole: Guacamole is always selectable, Selkies only where it can run (its option says why when it cannot).
     function refresh(target) {
         if (!env) return;
         var wrap = $("streamwrap"), sel = $("streaming"), note = $("streamnote");
         if (!wrap) return;
         if (!probeInfo || !probeInfo.installed) { wrap.hidden = true; return; }   // not installed: no choice at all
         wrap.hidden = false;
-        var isolated = target === "isolated";
-        sel.disabled = !isolated || !usable() || isActive;
-        if (!isolated) note.textContent = "Selkies is only offered for the Isolated desktop; this session uses Guacamole.";
-        else if (!usable()) note.textContent = why(probeInfo.reason);
-        else note.textContent = sel.value === "selkies"
-            ? "A separate private desktop (not GNOME), streamed over this Cockpit connection."
-            : "";
+        var isolated = target === "isolated", ok = isolated && usable();
+        if (!Object.prototype.hasOwnProperty.call(chosen, target)) chosen[target] = sel.value;
+        var og = sel.querySelector('option[value="guac"]'), os = sel.querySelector('option[value="selkies"]');
+        og.disabled = false;
+        og.textContent = GUAC_LABEL[target] || "Guacamole";
+        os.disabled = !ok;
+        os.textContent = ok ? "Selkies \u2014 separate private desktop"
+            : !isolated ? "Selkies \u2014 Isolated session only"
+            : "Selkies \u2014 unavailable: " + why(probeInfo.reason).replace(/\.$/, "");
+        sel.disabled = false;
+        sel.value = (chosen[target] === "selkies" && ok) ? "selkies" : "guac";    // a disabled choice falls back to Guacamole
+        var text = !isolated ? "" : (!ok ? why(probeInfo.reason)
+            : sel.value === "selkies" ? "A separate private desktop (not GNOME), streamed over this Cockpit connection." : "");
+        if (isActive && text) text += " ";
+        if (isActive) text += "A change applies on the next Connect.";
+        note.textContent = text;
     }
     function wants(target) {
         var sel = env && $("streaming");
@@ -188,26 +205,44 @@
         reconnectTimer = global.setTimeout(function () {
             reconnectTimer = null;
             if (!isActive || intentional) return;
-            tries++;
-            if (tries > MAX_TRIES) {
-                setBar("Connection lost (" + (info && info.reason ? info.reason : "closed") + "). Press Connect to start again.");
-                env.setStatus("Selkies connection lost.", "err");
-                finish(false);
-                return;
-            }
-            var delay = Math.min(30000, 1000 * Math.pow(2, tries - 1));
-            setBar("Reconnecting (" + tries + "/" + MAX_TRIES + ")…");
-            env.setStatus("Selkies connection dropped; reconnecting…");
-            reconnectTimer = global.setTimeout(function () {
-                reconnectTimer = null;
+            ctl.sessionGone().then(function (gone) {
                 if (!isActive || intentional) return;
-                // a refused attach means the handle/key is gone: begin() mints new ones (and restarts a stopped unit)
-                var st = ctl.state();
-                var p = st.haveKey ? Promise.resolve() : ctl.begin();
+                if (gone) { desktopGone(); return; }
+                retry(info);
+            });
+        }, 3000);
+    }
+    // The broker has no session for this page any more (the user chose "Log off remote desktop" inside the
+    // desktop, or it ended another way). Say so, stop every reconnect attempt, and give Connect back.
+    function desktopGone() {
+        var text = "Your Selkies desktop was logged off.";
+        setBar(text);
+        finish(false);
+        env.setStatus(text + " Press Connect to start it again.");
+    }
+    function retry(info) {
+        tries++;
+        if (tries > MAX_TRIES) {
+            setBar("Connection lost (" + (info && info.reason ? info.reason : "closed") + "). Press Connect to start again.");
+            env.setStatus("Selkies connection lost.", "err");
+            finish(false);
+            return;
+        }
+        var delay = Math.min(30000, 1000 * Math.pow(2, tries - 1));
+        setBar("Reconnecting (" + tries + "/" + MAX_TRIES + ")…");
+        env.setStatus("Selkies connection dropped; reconnecting…");
+        reconnectTimer = global.setTimeout(function () {
+            reconnectTimer = null;
+            if (!isActive || intentional) return;
+            // never start a NEW desktop from a reconnect: if the broker no longer has ours, we are done
+            ctl.sessionGone().then(function (gone) {
+                if (!isActive || intentional) return;
+                if (gone) { desktopGone(); return; }
+                var p = ctl.state().haveKey ? Promise.resolve() : ctl.begin();
                 p.then(function () { if (isActive && !intentional) showFrame(); },
                        function (e) { setBar("Could not reconnect: " + why(e && e.message)); onStreamClose(info); });
-            }, delay);
-        }, 3000);
+            });
+        }, delay);
     }
 
     function connect() {
@@ -279,7 +314,7 @@
         var dc = $("selkies-disconnect");
         if (dc) dc.addEventListener("click", disconnect);
         var sel = $("streaming");
-        if (sel) sel.addEventListener("change", function () { refresh($("target").value); });
+        if (sel) sel.addEventListener("change", function () { chosen[$("target").value] = sel.value; refresh($("target").value); });
         ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); },
                          function () { probeInfo = null; refresh($("target").value); });
     }

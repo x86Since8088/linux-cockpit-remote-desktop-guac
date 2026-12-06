@@ -1,3 +1,11 @@
+## 1.13.2.20261206 - 2026-12-06
+
+- **Selkies desktop apps stay on the Selkies display.** `run` exports the X11 toolkit variables and points `WAYLAND_DISPLAY` at an unconnectable file, so GTK4 apps (Ptyxis, Resources) no longer open on the physical GNOME monitor through its `wayland-0` socket. Verified live (cptest). Single-instance apps already running on the physical desktop still open there (shared session bus).
+- **"Log off remote desktop"** inside the Selkies desktop: `edy-rdp-selkies-logoff` + a launcher in a Selkies-only data dir (prepended to `XDG_DATA_DIRS`, never in `/usr/share/applications`). Stops only the caller's own session via the broker. The page then says "Your Selkies desktop was logged off" and stops reconnecting (a reconnect would have restarted the desktop).
+- **Session modal Streaming selector** stays selectable for every target, with per-target Guacamole labels; Selkies is enabled for Isolated only (disabled with the reason elsewhere); changing it while connected applies on the next Connect.
+- **Connect/Disconnect never both disabled** (`setConnButtons`): connecting and reconnecting keep Disconnect enabled; a gone Selkies desktop re-enables Connect.
+- Open: the panel's Lock/Suspend entries are unverified (see docs/SELKIES.md).
+
 ## 1.13.1.20261206 - 2026-12-06
 
 Desktop audio for the Selkies desktop, through a **private per-session sink**. Start script, settings validation, docs; relay and broker unchanged.

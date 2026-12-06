@@ -1008,7 +1008,12 @@ class StartScriptUserSession(unittest.TestCase):
         env = open(self.fakebin + ".environ").read().splitlines()
         self.assertIn("DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus" % d, env)
         self.assertIn("EDY_RDP_SELKIES_INVOCATION=inv123", env)
-        self.assertFalse([l for l in env if l.startswith(("WAYLAND_DISPLAY=", "DISPLAY="))])   # nothing opens on the local desktop
+        self.assertFalse([l for l in env if l.startswith("DISPLAY=")])   # nothing opens on the local desktop
+        wl = [l for l in env if l.startswith("WAYLAND_DISPLAY=")]        # never a wayland-N name: an unconnectable path
+        self.assertEqual(wl, ["WAYLAND_DISPLAY=%s/edy-rdp-selkies-no-wayland" % d])
+        self.assertFalse(os.path.exists(os.path.join(d, "wayland-0")))
+        self.assertIn("GDK_BACKEND=x11", env); self.assertIn("QT_QPA_PLATFORM=xcb", env); self.assertIn("XDG_SESSION_TYPE=x11", env)
+        self.assertTrue([l for l in env if l.startswith("XDG_DATA_DIRS=")][0].startswith("XDG_DATA_DIRS=/usr/share/edy-rdp/selkies-desktop:"))
         args = open(self.fakebin + ".args").read()
         self.assertIn("session --host --desktop", args)
         self.assertIn("--unix-socket=%s/edy-rdp-selkies.sock" % d, args)
@@ -1023,6 +1028,92 @@ class StartScriptUserSession(unittest.TestCase):
             self.assertIsNotNone(mine.returncode); self.assertIsNone(other.poll())
         finally:
             other.kill(); mine.kill(); other.wait(); mine.wait()
+
+
+class DesktopIsolationAndLogoff(unittest.TestCase):
+    """The desktop stays on its X display; the "Log off remote desktop" helper ends only the caller's own session."""
+    here = os.path.dirname(os.path.abspath(__file__))
+
+    def _code(self, name):
+        s = open(os.path.join(self.here, name)).read()
+        return s, "\n".join(l for l in s.splitlines() if not l.lstrip().startswith("#"))
+
+    def test_run_forces_x11_and_never_leaves_a_wayland_n_name(self):
+        s, code = self._code("edy-rdp-selkies-start.sh")
+        for v in ("GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb", "SDL_VIDEODRIVER=x11", "MOZ_ENABLE_WAYLAND=0",
+                  "ELECTRON_OZONE_PLATFORM_HINT=x11", "CLUTTER_BACKEND=x11", "XDG_SESSION_TYPE=x11"):
+            self.assertIn(v, code)
+        self.assertRegex(code, r'export WAYLAND_DISPLAY="\$nowl"')
+        self.assertIn('nowl="$rt/edy-rdp-selkies-no-wayland"', code)
+        self.assertNotRegex(code, r"WAYLAND_DISPLAY=\S*wayland-\d")
+        self.assertNotIn("wayland-0", code)
+        # the export comes BEFORE the exec of selkies, and after the unset
+        self.assertLess(code.index("export GDK_BACKEND=x11"), code.index('exec "$BIN"'))
+        self.assertLess(code.index("unset DISPLAY"), code.index("export GDK_BACKEND=x11"))
+
+    def test_run_prepends_the_selkies_only_data_dir(self):
+        s, code = self._code("edy-rdp-selkies-start.sh")
+        self.assertRegex(code, r'export XDG_DATA_DIRS="\$\{EDY_RDP_SELKIES_DATA_DIR:-/usr/share/edy-rdp/selkies-desktop\}:')
+        self.assertLess(code.index("export XDG_DATA_DIRS"), code.index('exec "$BIN"'))
+
+    def test_logoff_entry_is_not_installed_into_the_system_applications_dir(self):
+        root = os.path.dirname(self.here)
+        inst = open(os.path.join(root, "install.sh")).read()
+        line = [l for l in inst.splitlines() if "edy-rdp-selkies-logoff.desktop" in l and ":/" in l]
+        self.assertTrue(line)
+        self.assertIn(":/usr/share/edy-rdp/selkies-desktop/applications/", line[0])
+        self.assertNotIn(":/usr/share/applications", line[0])
+        d = open(os.path.join(self.here, "selkies-desktop", "applications", "edy-rdp-selkies-logoff.desktop")).read()
+        self.assertIn("Name=Log off remote desktop", d)
+        self.assertIn("Icon=system-log-out", d)
+        self.assertIn("Exec=@LIBEXEC@/edy-rdp-selkies-logoff", d)
+        self.assertIn("selkies/edy-rdp-selkies-logoff.py:edy-rdp-selkies-logoff", inst)
+
+    def _fake_broker(self, rows):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "b.sock")
+        lsn = socket.socket(socket.AF_UNIX); lsn.bind(path); lsn.listen(4)
+        seen = []
+
+        def serve():
+            while True:
+                try:
+                    c, _ = lsn.accept()
+                except OSError:
+                    return
+                fr = B.read_frame(c)
+                req = json.loads(fr[1]); seen.append(req)
+                if req["op"] == "list":
+                    B.ctrl(c, {"ok": True, "sessions": rows})
+                elif req["op"] == "stop":
+                    B.ctrl(c, {"ok": True})
+                c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(lsn.close)
+        return path, seen
+
+    def _logoff(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("edy_logoff", os.path.join(self.here, "edy-rdp-selkies-logoff.py"))
+        m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        return m
+
+    def test_logoff_stops_only_its_own_uid(self):
+        # an admin's `list` shows everybody's sessions: only the caller's own public handle may be stopped
+        path, seen = self._fake_broker([{"public": "PUB-OTHER", "uid": 4242}, {"public": "PUB-ME", "uid": 1234},
+                                        {"public": "PUB-OTHER2", "uid": 1}])
+        self.assertEqual(self._logoff().logoff(path, uid=1234), 0)
+        stops = [r for r in seen if r["op"] == "stop"]
+        self.assertEqual(stops, [{"op": "stop", "public": "PUB-ME"}])
+
+    def test_logoff_with_no_session_of_its_own_stops_nothing(self):
+        path, seen = self._fake_broker([{"public": "PUB-OTHER", "uid": 4242}])
+        self.assertEqual(self._logoff().logoff(path, uid=1234), 1)
+        self.assertEqual([r for r in seen if r["op"] == "stop"], [])
+
+    def test_logoff_never_calls_systemctl(self):
+        s, code = self._code("edy-rdp-selkies-logoff.py")
+        self.assertNotIn("systemctl", code); self.assertNotIn("subprocess", code)
 
 
 class WsFragments(unittest.TestCase):

@@ -72,6 +72,7 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
          pulse/edy-rdp-pulse-bind.sh:edy-rdp-pulse-bind
          selkies/edy_rdp_selkies_broker.py:edy_rdp_selkies_broker.py
          selkies/edy-rdp-selkies-start.sh:edy-rdp-selkies-start
+         selkies/edy-rdp-selkies-logoff.py:edy-rdp-selkies-logoff
          depcheck/edy-rdp-depsnapshot.py:edy-rdp-depsnapshot
          selfupdate/edy-rdp-selfupdate-apply.py:edy-rdp-selfupdate-apply
          selfupdate/edy-rdp-selfupdate-rollback.py:edy-rdp-selfupdate-rollback)
@@ -124,7 +125,10 @@ SYSFILES=(systemd/edy-rdp-tmpfiles.conf:/usr/lib/tmpfiles.d/edy-rdp.conf
           hardening/edy-rdp-headless-sysctl.conf:/etc/sysctl.d/90-edy-rdp-headless.conf
           # The Selkies desktop is a USER unit (it runs in the user's own systemd user manager); a
           # user manager reads units from /usr/lib/systemd/user, not from /etc/systemd/system.
-          systemd/edy-rdp-selkies.user.service:/usr/lib/systemd/user/edy-rdp-selkies.service)
+          systemd/edy-rdp-selkies.user.service:/usr/lib/systemd/user/edy-rdp-selkies.service
+          # "Log off remote desktop": in a data dir ONLY the Selkies desktop puts on XDG_DATA_DIRS, never
+          # in /usr/share/applications (it must not appear in the physical GNOME menu).
+          selkies/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop:/usr/share/edy-rdp/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop)
 # Units of an OLDER payload that this one no longer ships (1.12.x ran the desktop as a system
 # template). Removed on install and uninstall so a stale template cannot start a private-bus desktop.
 OBSOLETE_UNITS=(edy-rdp-selkies@.service)
@@ -906,6 +910,7 @@ do_uninstall() {
         systemctl reset-failed 2>/dev/null || true   # else a removed unit lingers as failed
     fi
     for f in "${SYSFILES[@]}"; do remove_file "$D${f#*:}"; done
+    remove_dir_if_empty "$D/usr/share/edy-rdp/selkies-desktop/applications"; remove_dir_if_empty "$D/usr/share/edy-rdp/selkies-desktop"; remove_dir_if_empty "$D/usr/share/edy-rdp"
     # I61: removing the sysctl drop-in only stops the NEXT boot reserving the
     # headless ports; the running kernel still holds the list. Release it - but
     # only when the live value is exactly what our drop-in asked for. Anything

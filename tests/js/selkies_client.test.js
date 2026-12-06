@@ -102,7 +102,7 @@ test("begin: start then issue; state never carries the key or the handle", async
     assert.strictEqual(st.phase, "ready"); assert.strictEqual(st.haveKey, true);
     const dump = JSON.stringify(c.state()) + JSON.stringify(Object.keys(c)) + String(c.begin);
     assert.ok(!/K\d|H\d/.test(JSON.stringify(c.state())));
-    assert.deepStrictEqual(Object.keys(c).sort(), ["begin", "end", "openStream", "probe", "refresh", "release", "state", "takeBack"]);
+    assert.deepStrictEqual(Object.keys(c).sort(), ["begin", "end", "openStream", "probe", "refresh", "release", "sessionGone", "state", "takeBack"]);
     assert.deepStrictEqual(r.log.map((x) => x.op), ["start", "issue"]);
     void dump;
 });
@@ -376,4 +376,14 @@ test("a bridge close by the page is not reported as a violation", () => {
     const br = lib.createPortBridge(fakeCtl(log), port, { onViolation: (w) => { why = w; } });
     br.close();
     assert.strictEqual(why, null);
+});
+
+test("sessionGone: false while the broker knows the desktop, true once it refuses; never starts anything", async () => {
+    const r = rig(); const c = mk(r);
+    assert.strictEqual(await c.sessionGone(), true);                 // nothing begun: no handle
+    await c.begin();
+    assert.strictEqual(await c.sessionGone(), false);
+    r.broker.denyIssue = true;                                       // the broker stopped the desktop (Log off)
+    assert.strictEqual(await c.sessionGone(), true);
+    assert.strictEqual(r.log.filter((x) => x.op === "start").length, 1);   // it asked, it did not restart
 });
