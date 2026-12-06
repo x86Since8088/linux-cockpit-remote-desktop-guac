@@ -566,7 +566,7 @@
       <p>Each RDP connection gets its own bridge. <code>xfreerdp3</code> speaks to gnome-remote-desktop and draws into a private <code>Xvfb</code>, and <code>x11vnc</code> publishes that screen on a loopback port with a per-connection password. guacd dials x11vnc over VNC, and xfreerdp3 dials gnome-remote-desktop. The bridge exists because the guacd RDP client this design started with (the official image, FreeRDP 2) could not complete the RDSTLS redirect on port 3390 (KNOWN_ISSUES I26) or connect to gnome-remote-desktop's port 3389 (requires.txt), and an earlier FreeRDP 3 guacd regressed port-3389 rendering (I29). The pinned guacd image now links FreeRDP 3, but this plugin does not use its RDP client. Closing the connection removes the bridge. Your desktop session keeps running: a seated desktop indefinitely, an isolated or Wayland desktop for about 15 minutes after the last connection, and a login screen that nobody signed in to is closed after about a minute.</p>
 
       <h2>Pop-out windows</h2>
-      <p>Pop-out opens a new window that asks which source to show before it connects. The recommended source is preselected, and nothing starts until you click Connect. After a dropped connection, Reconnect in that window reconnects without asking again.</p>
+      <p>Pop-out opens a new window with the Session window open first: the same Session window as on this page, with the recommended session preselected and a hint saying who is signed in on this computer's screen. Nothing starts until you click Connect. Refreshing that window, or Reconnect after a dropped connection, connects to the source it already chose without asking again. To change the source later, open Session… in the pop-out, pick another session and click Connect.</p>
 
       <h2>Session choices</h2>
       <table>
@@ -639,6 +639,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.13.6.20261206</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.13.7.20261206</span></footer>
 </body>
 </html>

@@ -1,3 +1,20 @@
+## 1.13.7.20261206 - 2026-12-06
+
+- **Pop-out uses the existing Session modal instead of its own chooser.** The separate centered chooser (`#seatchooser`, with its code, CSS and
+  tests) is gone. A brand-new Pop-out window opens the Session… modal (`#sessioncard`) automatically and connects nothing until its Connect. `#target`
+  is preselected: the recommendation if the who-is-signed-in probe gives one, else the hash's target, else Console; a late answer never overrides a
+  session the user already picked. The Connect click resumes audio and asks for clipboard-read, like the main page, and closes the modal in a pop-out.
+- **Refresh does not ask again.** Connecting from a pop-out records the choice in that window's `sessionStorage` (`edy-seat-chosen` =
+  `{target, stream, monitor}`, written only in seat mode, updated when the source or monitor is switched). A window with the key connects at once on
+  load and shows no modal, also after an explicit Disconnect. The I88 Reconnect `go=1` flag still works the same way.
+- **One place to choose the source.** The "Source" select is removed from the slim `#seatbar`; Session… opens the modal. Changing `#target` in the modal
+  while connected enables Connect, which then reconnects in-page to the new source (the hash is rewritten, so a reload keeps it).
+- **Hint in the Session modal.** The "who is signed in on this computer's screen - Console (mirror) recommended" line (with the settled "Couldn't tell..." text,
+  and the deskui-status probe with timeout) sits under `#target` on the main page and in pop-outs, refreshed when the modal opens. The recommended
+  `#target` option reads "(recommended)". The Physical monitor picker moved into the modal and shows only for Console in a seat pop-out.
+- Architecture tab prose: the pop-out note says the Session window opens first. Tests: `popout_chooser.test.js` (modal vs auto-connect decision, preselection,
+  hint), `popout_source.test.js`.
+
 ## 1.13.6.20261206 - 2026-12-06
 
 - **Pop-out asks which source to show before it connects.** A freshly opened Pop-out window no longer connects on its own. It shows a centered
