@@ -50,11 +50,13 @@ function make(opts) {
         addEventListener(t, f) { (docL[t] = docL[t] || []).push(f); },
         removeEventListener(t, f) { docL[t] = (docL[t] || []).filter((x) => x !== f); },
     };
-    const calls = { reload: 0, connect: [], keyReset: 0 };
+    const calls = { reload: 0, connect: [], keyReset: 0, replaced: [] };
     const timers = [];
     const ctx = vm.createContext({
         document,
-        location: { reload() { calls.reload++; } },
+        location: { hash: opts.hash || '#seat&target=console', reload() { calls.reload++; } },
+        history: { state: null, replaceState(st, t, url) { calls.replaced.push(url); } },
+        withGoFlag(h) { return h + '&go=1'; },
         MONITOR_MODE: opts.monitor === undefined ? false : opts.monitor,
         SEAT_MODE: opts.seat === undefined ? true : opts.seat,
         activeKey: 'console',
@@ -208,4 +210,17 @@ test('a second drop while the modal is up does not stack modals', () => {
     s.ctx.dcOnDrop(true, 'a');
     s.ctx.dcOnDrop(true, 'b');
     assert.strictEqual(s.document.body.children.length, 1);
+});
+
+test('Reconnect in a seat pop-out sets go=1 (skips the source chooser) before the reload; a monitor window does not', () => {
+    const s = make({ seat: true, monitor: false });
+    s.ctx.dcOnDrop(true, 'r');
+    s.button().fire('click');
+    assert.deepStrictEqual(s.calls.replaced, ['#seat&target=console&go=1']);
+    assert.strictEqual(s.calls.reload, 1);
+    const m = make({ seat: false, monitor: true, hash: '#monitor=2' });
+    m.ctx.dcOnDrop(true, 'r');
+    m.button().fire('click');
+    assert.deepStrictEqual(m.calls.replaced, []);
+    assert.strictEqual(m.calls.reload, 1);
 });

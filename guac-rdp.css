@@ -268,9 +268,11 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
 .arch-flow:has(#arch-rrdp:checked) #arch-n-grd { visibility: hidden; }
 .arch-flow:has(#arch-rrdp:checked) #arch-n-remote-rdp { visibility: visible; }
 /* VNC sessions never start the bridge. RDP sessions leave the VNC lane quiet. */
+.arch-flow:has(#arch-selkies:checked) .lane-rdp,
 .arch-flow:has(#arch-wayland:checked) .lane-rdp,
 .arch-flow:has(#arch-vnc:checked) .lane-rdp,
 .arch-flow:not(:has(#arch-wayland:checked)):not(:has(#arch-vnc:checked)) .lane-vnc { opacity: .28; }
+.arch-flow:has(#arch-selkies:checked) .wire-rdp,
 .arch-flow:has(#arch-wayland:checked) .wire-rdp,
 .arch-flow:has(#arch-vnc:checked) .wire-rdp { stroke: var(--line); animation: none; }
 .arch-flow:not(:has(#arch-wayland:checked)):not(:has(#arch-vnc:checked)) .wire-vnc { stroke: var(--line); animation: none; }
@@ -283,6 +285,11 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
 .arch-flow:has(#arch-vnc:checked) #arch-n-wl-start { opacity: .28; }
 .arch-flow:has(#arch-wayland:checked) #arch-n-dest,
 .arch-flow:has(#arch-vnc:checked) #arch-n-dest { visibility: hidden; }
+.arch-svg .wire-selkies { stroke: var(--arch-accent); }
+.arch-flow:not(:has(#arch-selkies:checked)) .lane-selkies { opacity: .28; }
+.arch-flow:not(:has(#arch-selkies:checked)) .wire-selkies { stroke: var(--line); animation: none; }
+.arch-flow:has(#arch-selkies:checked) :is(#arch-n-cockpit, #arch-n-relay, #arch-n-nft, #arch-n-guacd) { opacity: .28; }
+.arch-flow:has(#arch-selkies:checked) .wire-gu { stroke: var(--line); animation: none; }
 .arch-cap { display: none; }
 .arch-flow:has(#arch-greeter:checked) .cap-greeter,
 .arch-flow:has(#arch-console:checked) .cap-console,
@@ -290,6 +297,7 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
 .arch-flow:has(#arch-isolated:checked) .cap-isolated,
 .arch-flow:has(#arch-wayland:checked) .cap-wayland,
 .arch-flow:has(#arch-rrdp:checked) .cap-rrdp,
+.arch-flow:has(#arch-selkies:checked) .cap-selkies,
 .arch-flow:has(#arch-vnc:checked) .cap-vnc { display: block; }
 @keyframes arch-dash { to { stroke-dashoffset: -26; } }
 @keyframes arch-glow {
@@ -298,7 +306,8 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
 }
 @media (prefers-reduced-motion: no-preference) {
   .arch-svg .wire-common,
-  .arch-flow:not(:has(#arch-wayland:checked)):not(:has(#arch-vnc:checked)) .arch-svg .wire-rdp,
+  .arch-flow:not(:has(#arch-wayland:checked)):not(:has(#arch-vnc:checked)):not(:has(#arch-selkies:checked)) .arch-svg .wire-rdp,
+  .arch-flow:has(#arch-selkies:checked) .arch-svg .wire-selkies,
   .arch-flow:has(#arch-wayland:checked) .arch-svg .wire-vnc,
   .arch-flow:has(#arch-vnc:checked) .arch-svg .wire-vnc {
     stroke-dasharray: 5 8;
@@ -312,6 +321,8 @@ table.sessions .term { background:#c9190b; color:#fff; border:none; border-radiu
   .arch-svg .seq-5 { animation-delay: 2.0s; }
   .arch-svg .seq-6 { animation-delay: 2.4s; }
   .arch-svg .seq-7 { animation-delay: 2.8s; }
+  .arch-flow:has(#arch-selkies:checked) :is(.lane-rdp, .lane-rdp .seq, #arch-n-cockpit, #arch-n-relay, #arch-n-nft, #arch-n-guacd),
+  .arch-flow:not(:has(#arch-selkies:checked)) :is(.lane-selkies, .lane-selkies .seq),
   .arch-flow:has(#arch-wayland:checked) :is(.lane-rdp, .lane-rdp .seq),
   .arch-flow:has(#arch-vnc:checked) :is(.lane-rdp, .lane-rdp .seq, #arch-n-wl-start),
   .arch-flow:not(:has(#arch-wayland:checked)):not(:has(#arch-vnc:checked)) :is(.lane-vnc, .lane-vnc .seq) {
@@ -373,3 +384,18 @@ html.fs-noscroll, body.fs-noscroll { overflow: hidden !important; }
 .selkies-fswrap:fullscreen .selkies-fsbar:hover, .selkies-fswrap:fullscreen .selkies-fsbar:focus-within,
 .selkies-fswrap:-webkit-full-screen .selkies-fsbar:hover, .selkies-fswrap:-webkit-full-screen .selkies-fsbar:focus-within { transform:none; }
 .selkies-fsbar button { padding:.1rem .6rem; font-size:.8rem; white-space:nowrap; }
+
+/* Pop-out source chooser: a fresh #seat window asks before it connects (go=1 skips it). */
+html.seat-choosing #seatbar, html.seat-choosing #display { display:none; }
+#seatchooser { position:fixed; inset:0; z-index:2147482000; display:flex; align-items:center;
+  justify-content:center; background:var(--bg, #111); }
+#seatchooser .sc-card { width:min(34rem, calc(100vw - 2rem)); padding:1.5rem 1.75rem; background:var(--panel);
+  color:var(--ink); border:1px solid var(--line); border-top:4px solid var(--accent, #3b82f6);
+  border-radius:4px; box-shadow:0 8px 32px rgba(0,0,0,.5); }
+#seatchooser h2 { margin:0 0 .5rem; font-size:1.25rem; }
+#seatchooser .sc-hint { margin:0 0 1rem; color:var(--ink); min-height:1.3em; }
+#seatchooser .sc-note { margin:.4rem 0 .8rem; color:var(--muted); font-size:.85rem; }
+#seatchooser .sc-field { display:flex; flex-direction:column; gap:.25rem; margin:.5rem 0; }
+#seatchooser .sc-field[hidden] { display:none; }
+#seatchooser select { font:inherit; padding:.35rem .4rem; }
+#seatchooser button { font:inherit; padding:.5rem 1.4rem; margin-top:.5rem; }

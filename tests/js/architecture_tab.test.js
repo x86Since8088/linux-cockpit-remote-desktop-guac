@@ -39,3 +39,28 @@ test('Architecture tab describes the doors and the existing-desktop reattach', (
     assert.match(panel, /session stays logged in/);
     assert.match(panel, /Opening this tab leaves a live connection/);
 });
+
+test('Architecture tab has the Selkies radio, lane, nodes and prose', () => {
+    assert.match(html, /<input type="radio" name="arch-path" id="arch-selkies">/);
+    ['frame', 'cockpit', 'broker', 'unit', 'selkies', 'xvfb', 'desktop', 'audio', 'logoff'].forEach((n) => {
+        assert.match(html, new RegExp('id="arch-n-sk-' + n + '"'), n);
+    });
+    assert.match(html, /id="arch-lane-selkies"/);
+    assert.match(html, /\/run\/edy-rdp\/selkies\.sock/);
+    assert.match(html, /edy_rdp_selkies_&lt;uid&gt;/);
+    assert.match(html, /never opens a TCP port/);
+    assert.match(html, /asks which source to show before it connects/);
+    // ours solid, stock dashed
+    assert.match(html, /<g class="n-ours seq seq-3" id="arch-n-sk-broker">/);
+    assert.match(html, /<g class="n-stock seq seq-5" id="arch-n-sk-selkies">/);
+    // the CSS keys every Selkies rule off the radio, and the viewBox is tall enough for the lane
+    assert.match(css, /#arch-selkies:checked\) \.cap-selkies/);
+    assert.match(css, /not\(:has\(#arch-selkies:checked\)\) \.lane-selkies/);
+    assert.match(html, /viewBox="0 0 860 768"/);
+});
+
+test('every arch radio has a caption and a CSS rule', () => {
+    const ids = [...html.matchAll(/type="radio" name="arch-path" id="(arch-[a-z]+)"/g)].map((m) => m[1]);
+    assert.ok(ids.length >= 8);
+    ids.forEach((id) => { assert.ok(css.includes('#' + id + ':checked'), id + ' in css'); });
+});

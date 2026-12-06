@@ -1,3 +1,24 @@
+## 1.13.6.20261206 - 2026-12-06
+
+- **Pop-out asks which source to show before it connects.** A freshly opened Pop-out window no longer connects on its own. It shows a centered
+  chooser (`#seatchooser`): the Source list (including "Isolated session (Selkies stream)" where Selkies is usable), the existing local-login hint
+  (who is signed in on the computer's screen, and whether Console (mirror) or the Login screen / Isolated is recommended), and the Physical monitor
+  picker when Console is selected. The recommended source is preselected; if the main page had a different source selected it is marked
+  "(selected in the main window)". With no advice yet (probe pending or failed) the main page's choice is preselected, and a late answer never
+  overrides a source the user already changed. Connect (button, or Enter anywhere in the panel) starts the session; that click resumes audio and asks
+  for clipboard-read, like the main page's Connect. The chooser is a labelled dialog and focuses the Source list. Once connected, the slim
+  `#seatbar` with its Source picker works as before. Fullscreen, mouse capture and the Esc hold are untouched.
+- **Reconnect skips the chooser.** The I88 "Disconnected" modal's Reconnect adds `go=1` to the pop-out's hash before reloading; the page reads it,
+  connects at once and removes it with `history.replaceState`, so a manual reload shows the chooser again. Source and monitor changes after
+  connecting reconnect in-page and never reloaded. Add Monitor (`#monitor=N`) windows are unchanged.
+- **Architecture tab shows Selkies.** New "Selkies" radio (`arch-selkies`) and a lane (`arch-lane-selkies`): sandboxed frame, Cockpit channel,
+  Selkies broker (root, `/run/edy-rdp/selkies.sock`), user unit `edy-rdp-selkies.service`, Selkies 2.3.0, Xvfb and x264, the X11 desktop, the
+  `edy_rdp_selkies_<uid>` sink and log-off. Ours solid, stock dashed. The view dims the relay, firewall rule, guacd and both other lanes. The prose
+  says Selkies uses the same Cockpit connection to a UNIX socket and never opens a TCP port, and a Pop-outs section explains the chooser. The SVG
+  viewBox grew to 860 x 768; the header comment lists the new grid.
+- Tests: `tests/js/popout_chooser.test.js` (auto-connect vs chooser, `go` flag handling, preselection); `popout_reconnect_modal.test.js` covers the
+  Reconnect URL.
+
 ## 1.13.5.20261206 - 2026-12-06
 
 - **Selkies fullscreen no longer covers the controls.** "Fullscreen" now fullscreens a wrapper (`#selkies-fswrap`) holding the Selkies iframe and a
