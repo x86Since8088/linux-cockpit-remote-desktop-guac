@@ -1,0 +1,31 @@
+[Unit]
+Description=edy-rdp Selkies companion account: locks/unmaps the Selkies companion account of uid %i (account and home kept)
+
+[Service]
+# ONE-SHOT, started only by the root Selkies broker for its CALLER's own uid (the instance, a decimal number). The helper
+# re-validates everything itself and writes its result words (never a password) to
+# /run/edy-rdp-selkies-secret/companion-<uid>.json. The action is fixed by WHICH template this is (not by any file a user can write).
+# This is where the extra rights account provisioning needs live, so the long-running broker keeps its own tight sandbox.
+# No explicit User=root, same as the broker (an explicit User=root takes a capability-keeping path some nested-container systemds refuse).
+Type=oneshot
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=EDY_RDP_PYTHON=/usr/bin/python3
+EnvironmentFile=@ENV_FILE@
+EnvironmentFile=-@INSTALL_PATH@/venv.env
+ExecStart=/usr/bin/env ${EDY_RDP_PYTHON} @LIBEXEC@/edy-rdp-selkies-companion disable %i
+TimeoutStartSec=150
+# CHOWN/FOWNER/FSETID: useradd -m, the shared folder; AUDIT_WRITE: useradd/chpasswd through PAM
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_AUDIT_WRITE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# /etc: passwd/shadow/group, the mapping files, the sshd drop-in. /home: the new home and ~/Remote-Shared.
+ReadWritePaths=/etc /home /run/edy-rdp /run/edy-rdp-selkies-secret -/var/lib/AccountsService -/var/log -/var/mail -/var/spool/mail
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes

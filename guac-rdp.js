@@ -1132,7 +1132,7 @@
             sh.textContent = sessionSourceHint(seatAdvice, seatAdviceSettled);
             card.appendChild(sh);
         }
-        [ "streamwrap", "hostwrap", "portwrap", "authwrap", "credwrap", "passwrap",
+        [ "streamwrap", "companionwrap", "companionsetup", "hostwrap", "portwrap", "authwrap", "credwrap", "passwrap",
           "resolution", "scale", "opt-clipboard", "opt-audio", "opt-xmouse", "opt-trace" ].forEach(function (id) {
             moveField(card, id);
         });
@@ -3968,6 +3968,7 @@
     var URL_CONTROLS = [
         { key: "target", id: "target",        kind: "select" },
         { key: "stream", id: "streaming",     kind: "select" },
+        { key: "comp",   id: "opt-companion", kind: "check"  },
         { key: "res",    id: "resolution",    kind: "select" },
         { key: "scale",  id: "scale",         kind: "select" },
         { key: "clip",   id: "opt-clipboard", kind: "check"  },

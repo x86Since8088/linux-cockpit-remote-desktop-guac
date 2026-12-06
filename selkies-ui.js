@@ -9,6 +9,8 @@
     var ctl = null, env = null, probeInfo = null, isActive = false, intentional = false;
     var frame = null, tickTimer = null, reconnectTimer = null, tries = 0, lastPhase = "idle";
     var MAX_TRIES = 6;
+    var companionInfo = null;    // the broker's companion-status answer (name, group, mapped, ...)
+    var settingUp = false;
     var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
     var SUPERSEDED_TEXT = "This Selkies desktop was opened in another window or tab";
     var REASONS = {
@@ -18,7 +20,8 @@
         "start-failed": "Your Selkies session could not be started.",
         "not-ready": "Your Selkies session did not come up in time.",
         "denied": "The session was refused (it ended or expired). Connect again.",
-        "upstream": "The Selkies session did not answer."
+        "upstream": "The Selkies session did not answer.",
+        "no-companion": "The separate account is not set up yet. Use Set up separate account in the Session window."
     };
     function $(id) { return env.$(id); }
     function why(code) { return REASONS[code] || ("Selkies is unavailable (" + code + ")."); }
@@ -56,6 +59,83 @@
         if (isActive && text) text += " ";
         if (isActive) text += "A change applies on the next Connect.";
         note.textContent = text;
+        refreshCompanion(target);
+    }
+
+    // ---- "Use companion account" (a separate account <you>-selkies; the broker maps your uid to it) -------------------
+    function companionName() { return companionInfo && companionInfo.name ? companionInfo.name : "<you>-selkies"; }
+    function companionMapped() { return !!(companionInfo && companionInfo.mapped); }
+    // the toggle is ON and applies to this target + engine: the desktop will run as the companion
+    function companionWanted(target) {
+        var cb = env && $("opt-companion"), sel = env && $("streaming");
+        return !!cb && cb.checked && lib.companionApplies(target, sel ? sel.value : "guac").ok;
+    }
+    function explainText() {
+        var n = companionName(), g = companionInfo && companionInfo.group ? companionInfo.group : "your group";
+        return "This creates an account named " + n + ", a member of your group " + g + " (so it can read your home folder, "
+            + "and write only where files are group-writable), plus the render and video groups for the GPU. It never joins sudo or "
+            + "any admin group. It gets a random password that nobody sees: you reach it with your own Cockpit login. "
+            + "It also creates a shared folder ~/Remote-Shared, and in the account's home a link to it and a link " 
+            + (companionInfo && companionInfo.home_link_name ? companionInfo.home_link_name : "<you>-home") + " to your home folder. "
+            + "Removing the account later is a manual administrator step.";
+    }
+    function refreshCompanion(target) {
+        var wrap = env && $("companionwrap");
+        if (!wrap) return;
+        var cb = $("opt-companion"), note = $("companionnote"), setup = $("companionsetup");
+        if (!probeInfo || !probeInfo.installed) { wrap.hidden = true; setup.hidden = true; return; }
+        wrap.hidden = false;
+        var sel = $("streaming"), ap = lib.companionApplies(target, sel ? sel.value : "guac");
+        cb.disabled = !ap.ok || isActive;
+        note.textContent = ap.ok ? "(" + companionName() + ", isolated from your session)" : ap.reason;
+        var need = ap.ok && cb.checked && !companionMapped();
+        setup.hidden = !need;
+        if (need) {
+            $("companionexplain").textContent = explainText();
+            $("companion-setup").disabled = settingUp;
+        }
+    }
+    function loadCompanion() {
+        if (!ctl) return Promise.resolve();
+        return ctl.companionStatus().then(function (r) {
+            companionInfo = r && r.ok ? r : null;
+            if (companionInfo && companionInfo.name) companionInfo.home_link_name = companionInfo.name.replace(/-selkies$/, "") + "-home";
+            if (env) refresh($("target").value);
+        }, function () { companionInfo = null; });
+    }
+    var SETUP_ERRORS = {
+        "name-collision": "An account with that name already exists and was not created by this plugin, so it was not touched.",
+        "bad-name": "Your login name cannot be turned into a valid account name.",
+        "main-group-unsuitable": "Your main group is a shared or administrative group; a separate account cannot be tied to it.",
+        "unsafe-groups": "The existing account is in an administrative group; it was not used.",
+        "useradd-failed": "The account could not be created.", "chpasswd-failed": "The account could not be set up (its password).",
+        "mapping-failed": "The account could not be registered.", "denied": "The request was refused.",
+        "throttled": "Please wait a few seconds and try again."
+    };
+    function setupCompanion() {
+        if (settingUp || !ctl) return;
+        settingUp = true;
+        var pr = $("companionprogress"); $("companion-setup").disabled = true;
+        pr.textContent = "Creating the separate account\u2026 (a few seconds)";
+        ctl.companionEnable().then(function (r) {
+            settingUp = false;
+            if (r && r.ok) {
+                companionInfo = r; companionInfo.home_link_name = String(r.name || "").replace(/-selkies$/, "") + "-home";
+                var skipped = Object.keys(r.steps || {}).filter(function (k) { return /^skipped/.test(String(r.steps[k])); });
+                pr.textContent = "Done: " + r.name + " is ready." + (skipped.length ? " Not done: " + skipped.join(", ") + "." : "") + " Press Connect.";
+                env.setStatus("The separate account " + r.name + " is ready. Press Connect.");
+            } else {
+                var code = (r && (r.reason || r.error)) || "failed";
+                pr.textContent = "Could not set up the account: " + (SETUP_ERRORS[code] || code);
+                env.setStatus(pr.textContent, "err");
+            }
+            refresh($("target").value);
+        }, function (e) {
+            settingUp = false;
+            pr.textContent = "Could not set up the account: " + (e && e.message ? e.message : "broker unreachable");
+            env.setStatus(pr.textContent, "err");
+            refresh($("target").value);
+        });
     }
     function wants(target) {
         var sel = env && $("streaming");
@@ -307,6 +387,15 @@
     }
 
     function connect() {
+        var tgt = $("target").value;
+        if (companionWanted(tgt) && !companionMapped()) {          // the toggle is on but there is no account yet: set it up first
+            refreshCompanion(tgt);
+            env.setStatus("Set up the separate account first (Session window), then press Connect.", "err");
+            var d0 = global.document && global.document.getElementById("sessioncard");
+            if (d0 && !d0.open && d0.showModal) d0.showModal();
+            return Promise.resolve();
+        }
+        ctl.setMode(companionWanted(tgt) ? "companion" : "login");
         intentional = false; isActive = true; tries = 0; superseded = false;
         var dlg = global.document && global.document.getElementById("sessioncard");   // get the Session modal out of the way
         if (dlg && dlg.open && dlg.close) dlg.close();
@@ -360,6 +449,11 @@
         row("Selkies streaming", probeInfo.installed ? "installed " + (probeInfo.version || "?") : "not installed (deploy.sh --with-selkies)", !probeInfo.installed);
         row("Pinned release", probeInfo.pinned || "?");
         row("Web client shipped", probeInfo.client || "none", probeInfo.installed && probeInfo.client !== probeInfo.version);
+        row("Companion account (this user)", !companionInfo ? "unknown"
+            : companionInfo.mapped ? companionInfo.name + " (set up, uid " + companionInfo.uid + ")"
+            : companionInfo.disabled ? companionInfo.name + " (disabled; account and home kept)"
+            : companionInfo.collision ? companionInfo.name + " exists but is not ours: it will not be used"
+            : "not set up (" + (companionInfo.name || "no valid name") + ")", !!(companionInfo && companionInfo.collision));
         row("Offered in the Session modal", usable() ? "yes" : "no" + (probeInfo.reason ? " (" + probeInfo.reason + ")" : ""), !usable());
     }
 
@@ -380,12 +474,16 @@
         if (dc) dc.addEventListener("click", disconnect);
         var sel = $("streaming");
         if (sel) sel.addEventListener("change", function () { chosen[$("target").value] = sel.value; refresh($("target").value); });
-        ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); },
+        var cb = $("opt-companion"), cs = $("companion-setup");
+        if (cb) cb.addEventListener("change", function () { refreshCompanion($("target").value); });
+        if (cs) cs.addEventListener("click", setupCompanion);
+        ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); },
                          function () { probeInfo = null; refresh($("target").value); });
     }
 
     global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
-                             reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); }) : Promise.resolve(); },
+                             reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
+                             companionWanted: companionWanted,
                              _state: function () { return ctl ? ctl.state() : null; } };
 })(window);

@@ -1,3 +1,28 @@
+## 1.14.0.20261206 - 2026-12-06
+
+- **"Use companion account" for the Selkies desktop (phase 1 of docs/SELKIES-MODES.md).** A Session-modal toggle (Isolated + Selkies) runs the Selkies
+  desktop as a separate account `<user>-selkies` instead of inside your own login: its own bus, sound, runtime directory and user systemd, so
+  single-instance apps, notifications, portal dialogs and GNOME Log Out no longer reach your physical session. The toggle is decided by one pure
+  function `companionApplies(target, streaming)` (selkies-client.js); it is shown for every Session target and disabled, with the reason in the hint, where it
+  cannot apply (Isolated + Guacamole and Wayland VNC: "Coming later"; console, virtual monitor, login screen, remote hosts: "Not applicable"). It is remembered
+  like Clipboard and Sound (`comp=` in the hash and localStorage) and works in the pop-out Session modal. With the toggle on and no account yet, the modal shows
+  "Set up separate account" with a plain explanation instead of connecting. The Dependencies tab shows the companion's status.
+- **New broker ops** `companion-status`, `companion-enable`, `companion-disable`, all keyed by SO_PEERCRED (a user can only act on their own companion).
+  `start` takes `mode` = `login` (default, unchanged) | `companion`; `issue`/`attach` accept it and refuse a mismatch; sessions are one per (user, mode) and
+  carry `mode` and `run_uid` (the account the desktop runs as). `list` rows add both.
+- **Provisioning (`companion-enable`)**: `useradd` of `<user>-selkies` (uid >= 1000, /bin/bash, home under /home) in the user's MAIN group plus `render` and
+  `video` (never sudo/adm/admin/cockpit-guac-rdp; a user whose main group is one of those or a shared system group is refused), a random password from
+  `secrets` set through `chpasswd` on stdin (never logged, stored, returned or in an argument list), AccountsService `SystemAccount=true`, an sshd
+  `DenyUsers` drop-in only if `sshd_config.d` exists and is included (`sshd -t` or rollback), `~/Remote-Shared` (group = main group, 2770, default ACL
+  `g::rwx`, created only if missing), and in the companion's home links `Remote-Shared` and `<user>-home` (never overwritten) plus GTK bookmarks for both.
+  The mapping is `/etc/edy-rdp/companions` (`<uid> <companion-uid> <name>`, root 0644, written atomically; only trusted when root-owned and not group/other
+  writable). An existing account of that name that is not in the mapping is refused (never adopted). `companion-disable` unmaps, stops the desktop and locks the
+  password; the account and home are kept (`/etc/edy-rdp/companions.disabled` remembers it so enabling again does not look like a collision).
+- **Log off from inside the companion desktop**: the companion is not in the cockpit-guac-rdp group, so the broker gives that ONE uid an ACL on its socket
+  at desktop start; a caller that is a mapped companion may only `list` and `stop` the companion desktop it runs. `edy-rdp-selkies-logoff` matches `run_uid`.
+- Provisioning runs in ONE-SHOT units `edy-rdp-selkies-companion-enable@<uid>.service` / `-disable@` (helper `edy-rdp-selkies-companion`, shared module `edy_rdp_companion.py`), started by the broker for the caller's own uid only; the extra rights live there and the long-running broker's sandbox is unchanged.
+- Admin gate: none beyond the broker's uid policy (see docs/SELKIES.md "Separate account").
+
 ## 1.13.8.20261206 - 2026-12-06
 
 - **Snap apps no longer open on the physical GNOME screen from the Selkies desktop.** `selkies session` does not pass the `WAYLAND_DISPLAY` sentinel

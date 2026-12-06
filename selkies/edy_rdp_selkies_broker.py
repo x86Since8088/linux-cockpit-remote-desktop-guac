@@ -47,6 +47,7 @@
 
 import base64
 import collections
+import grp
 import hashlib
 import hmac
 import json
@@ -62,6 +63,12 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+
+import edy_rdp_companion as C
+from edy_rdp_companion import (COMPANION_SUFFIX, COMPANION_FILE, COMPANION_DISABLED_FILE, COMPANION_NAME_RE,  # noqa: F401 -- re-exported
+                               COMPANION_GPU_GROUPS, COMPANION_FORBIDDEN_GROUPS, SHARED_NAME, Companions,
+                               companion_name_for, read_mapping, write_mapping)
 
 log = logging.getLogger("edy-rdp-selkies-broker")
 
@@ -79,6 +86,7 @@ USER_UNIT = "edy-rdp-selkies.service"       # a USER unit, run in the user's own
 DEFAULT_TASKS_MAX = "16384"
 BASIC_USER = "edy"
 RELAY_USER = "edy-relay"
+MODES = ("login", "companion")              # desktop modes: the user's own login, or the separate companion account
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
 _PROTO_RE = re.compile(r"^[A-Za-z0-9_.=+/, -]{0,512}\Z")      # no CR, LF or other control bytes
 _CLIENT_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}\Z")             # a page's random, NON-secret id (supersede detection)
@@ -187,6 +195,19 @@ class Config:
         self.uid_min, self.uid_max = login_defs_range()
         self.relay_uid = relay_uid()
         self.getpwuid = pwd.getpwuid
+        self.getpwnam = pwd.getpwnam
+        self.getgrnam = grp.getgrnam
+        self.getgrgid = grp.getgrgid
+        self.getgrouplist = os.getgrouplist
+        self.companions_file = COMPANION_FILE
+        self.companions_disabled_file = COMPANION_DISABLED_FILE
+        self.accounts_dir = "/var/lib/AccountsService/users"
+        self.sshd_config = "/etc/ssh/sshd_config"
+        self.sshd_dir = "/etc/ssh/sshd_config.d"
+        self.broker_socket = "/run/edy-rdp/selkies.sock"   # main() sets the real one; the companion gets an ACL on it
+        self.companion_timeout = 180.0   # seconds the one-shot provisioning unit may take
+        self.companion_interval = 5.0   # minimum seconds between companion-enable requests of one uid
+        self.forbidden_groups = COMPANION_FORBIDDEN_GROUPS
         self.__dict__.update(kw)
 
     def uid_ok(self, uid):
@@ -446,11 +467,15 @@ class Systemd:
 
 
 class Session:
-    """One running Selkies desktop (a unit invocation) of one uid."""
-    __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public")
+    """One running Selkies desktop (a unit invocation) of one owner and mode."""
+    __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public", "mode", "run_uid")
 
-    def __init__(self, uid, gen, invocation, now, public):
+    def __init__(self, uid, gen, invocation, now, public, mode="login", run_uid=None):
+        # uid = the OWNER (the real user who asked); run_uid = the account the desktop runs as
+        # (the same uid in "login" mode, the companion's uid in "companion" mode).
         self.uid, self.gen, self.invocation = uid, gen, invocation
+        self.mode = mode
+        self.run_uid = uid if run_uid is None else run_uid
         self.started = self.last_active = now
         self.public = public
 
@@ -515,9 +540,10 @@ class Broker:
     """All policy, no sockets: every method takes the PEER (uid, bridge) the transport
     layer read from SO_PEERCRED, so every rule is unit-testable."""
 
-    def __init__(self, cfg, sysd=None, now=time.time, secret=None, alive=None, audit_fn=None):
+    def __init__(self, cfg, sysd=None, now=time.time, secret=None, alive=None, audit_fn=None, companions=None):
         self.cfg = cfg
         self.sysd = sysd or Systemd(cfg)
+        self.companions = companions or Companions(cfg)
         self.now = now
         self._secret = secret or secrets.token_bytes(32)     # in memory only
         self._alive = alive or (lambda bridge: bridge_identity(bridge[0]) == tuple(bridge))
@@ -525,7 +551,7 @@ class Broker:
         self._lock = threading.RLock()
         self._start_locks = collections.defaultdict(threading.Lock)
         self.sessions = {}      # gen -> Session
-        self.by_uid = {}        # uid -> gen
+        self.by_uid = {}        # (owner uid, mode) -> gen: one desktop per user and mode
         self.handles = {}       # HMAC(handle) -> {"uid", "gen"}
         self.keys = {}          # HMAC(key)    -> {"uid", "hsh", "gen", "bridge", "exp"}
         self.streams = []       # reserved + live Stream objects
@@ -533,6 +559,7 @@ class Broker:
         self._locked_until = {}
         self._issues = collections.defaultdict(collections.deque)
         self._last_start = {}
+        self._last_companion = {}
         self._probe_cache = None
 
     # -- primitives ----------------------------------------------------------
@@ -622,60 +649,75 @@ class Broker:
         elif self.cfg.limits_error:
             reason = "bad-limit-settings"
         with self._lock:
-            gen = self.by_uid.get(uid)
-            live = bool(gen and gen in self.sessions)
+            lives = {m: bool(self.by_uid.get((uid, m)) in self.sessions) for m in MODES}
+        comp = self.companions.active_for(uid)
         return {"ok": True, "installed": ver is not None, "version": ver, "client": cver,
                 "pinned": PINNED_VERSION, "usable": reason is None, "reason": reason,
-                "ttl": int(self.cfg.key_ttl), "session": live}
+                "ttl": int(self.cfg.key_ttl), "session": lives["login"], "sessions": lives,
+                "modes": {"login": {"available": True, "reason": None},
+                          "companion": {"available": comp is not None,
+                                        "reason": None if comp else "no-companion"}}}
 
     # -- session lifecycle ---------------------------------------------------
-    def start(self, uid):
-        """Start (idempotently) the caller's own Selkies unit and mint a session handle."""
+    def start(self, uid, mode="login"):
+        """Start (idempotently) the caller's own Selkies unit and mint a session handle. mode "login" runs it as
+        the caller; "companion" runs it as the caller's mapped companion account (one desktop per user and mode)."""
+        if mode not in MODES:
+            return self._fail(uid, "start", why="mode")
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "start", why="uid-policy")
+        run_uid = uid
+        if mode == "companion":
+            comp = self.companions.active_for(uid)
+            if comp is None:
+                self.audit("start", uid, "unavailable", reason="no-companion", mode=mode)
+                return {"ok": False, "error": "unavailable", "reason": "no-companion"}
+            run_uid = comp[0]
         with self._lock:
             if self._locked(uid):
                 return dict(DENIED)
-            last = self._last_start.get(uid)
+            last = self._last_start.get((uid, mode))
             if last is not None and self.now() - last < self.cfg.start_interval:
                 self.audit("start", uid, "unavailable", reason="throttled")
                 return {"ok": False, "error": "unavailable", "reason": "throttled"}
-            self._last_start[uid] = self.now()
+            self._last_start[(uid, mode)] = self.now()
         pr = self.probe(uid)
         if not pr.get("usable"):
             self.audit("start", uid, "unavailable", reason=pr.get("reason"))
             return {"ok": False, "error": "unavailable", "reason": pr.get("reason")}
-        with self._start_locks[uid]:
-            active, inv = self.sysd.state(uid)
+        with self._start_locks[run_uid]:
+            active, inv = self.sysd.state(run_uid)
             if not active:
-                if not self.sysd.start(uid):
+                if mode == "companion":
+                    self.companions.grant_broker_access(run_uid)   # so its Log off button can reach us
+                if not self.sysd.start(run_uid):
                     self.audit("start", uid, "unavailable", reason="start-failed")
                     return {"ok": False, "error": "unavailable", "reason": "start-failed"}
-                ready = self._wait_ready(uid)                   # the socket first: state() is "the listener answers"
-                active, inv = self.sysd.state(uid)
+                ready = self._wait_ready(run_uid)               # the socket first: state() is "the listener answers"
+                active, inv = self.sysd.state(run_uid)
                 if not ready or not active:
-                    self.sysd.stop(uid)
+                    self.sysd.stop(run_uid)
                     self.audit("start", uid, "unavailable", reason="not-ready")
                     return {"ok": False, "error": "unavailable", "reason": "not-ready"}
             with self._lock:
-                gen_old = self.by_uid.get(uid)
+                gen_old = self.by_uid.get((uid, mode))
                 sess = self.sessions.get(gen_old) if gen_old else None
                 if sess and sess.invocation != inv:     # the unit restarted: nothing of the old one survives
                     self._end_locked(sess, "restarted")
                     sess = None
                 if sess is None:
                     gen = base64.urlsafe_b64encode(os.urandom(12)).decode()
-                    sess = Session(uid, gen, inv, self.now(), self._public(gen))
+                    sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid)
                     self.sessions[gen] = sess
-                    self.by_uid[uid] = gen
+                    self.by_uid[(uid, mode)] = gen
                 handle = secrets.token_urlsafe(32)
                 self.handles[self.H(handle)] = {"uid": uid, "gen": sess.gen}
                 mine = [h for h, v in self.handles.items() if v["uid"] == uid]
                 for h in mine[:-self.cfg.max_handles_per_uid]:
                     self._drop_handle_locked(h)
                 sess.last_active = self.now()
-            self.audit("start", uid, "ok", pub=sess.public)
-            return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl)}
+            self.audit("start", uid, "ok", pub=sess.public, mode=mode)
+            return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode}
 
     def _wait_ready(self, uid):
         path = sock_path(self.cfg, uid)
@@ -696,9 +738,10 @@ class Broker:
             time.sleep(0.4)
         return False
 
-    def stop(self, uid, session=None, public=None, admin=False):
+    def stop(self, uid, session=None, public=None, admin=False, as_companion=False):
         """End a session: by the secret handle (its owner) or by public handle (owner or admin).
-        A failed stop is audited but does not count toward the lockout."""
+        A failed stop is audited but does not count toward the lockout. `as_companion`: the caller IS a companion
+        account (the Log off button inside its desktop): it may stop ONLY the companion-mode desktop it runs."""
         with self._lock:
             if self._locked(uid):
                 return dict(DENIED)
@@ -709,11 +752,16 @@ class Broker:
                     sess = self.sessions.get(rec["gen"])
             elif session is None and isinstance(public, str):
                 for s in self.sessions.values():
-                    if _ct_eq(s.public, public) and (admin or s.uid == uid):
+                    if not _ct_eq(s.public, public):
+                        continue
+                    if as_companion:
+                        if s.mode == "companion" and s.run_uid == uid:
+                            sess = s
+                    elif admin or s.uid == uid:
                         sess = s
             if sess is None:
                 return self._fail(uid, "stop", count=False)
-            who = sess.uid
+            who = sess.run_uid
         with self._start_locks[who]:
             with self._lock:
                 if self.sessions.get(sess.gen) is sess:
@@ -734,13 +782,14 @@ class Broker:
         self.audit("revoke", uid, "ok", pub=sess.public, bridge=bridge[0])
         return {"ok": True}
 
-    def list(self, uid, admin):
+    def list(self, uid, admin, companion=False):
         with self._lock:
             now = self.now()
             rows = []
             for s in self.sessions.values():
-                if admin or s.uid == uid:
-                    rows.append({"public": s.public, "uid": s.uid, "since": int(s.started),
+                if admin or s.uid == uid or (companion and s.run_uid == uid and s.mode == "companion"):
+                    rows.append({"public": s.public, "uid": s.uid, "run_uid": s.run_uid, "mode": s.mode,
+                                 "since": int(s.started),
                                  "streams": sum(1 for x in self.streams if x.gen == s.gen and x.active and not x.closed),
                                  "idle": int(now - s.last_active)})
         return {"ok": True, "sessions": rows}
@@ -753,8 +802,8 @@ class Broker:
     def _end_locked(self, sess, why):
         """Revoke every handle, key and stream (reserved or live) of one session."""
         self.sessions.pop(sess.gen, None)
-        if self.by_uid.get(sess.uid) == sess.gen:
-            self.by_uid.pop(sess.uid, None)
+        if self.by_uid.get((sess.uid, sess.mode)) == sess.gen:
+            self.by_uid.pop((sess.uid, sess.mode), None)
         for hh in [h for h, v in self.handles.items() if v["gen"] == sess.gen]:
             self._drop_handle_locked(hh)
         for kh in [k for k, v in self.keys.items() if v["gen"] == sess.gen]:
@@ -763,6 +812,74 @@ class Broker:
             st.close()
         self.streams = [s for s in self.streams if not s.closed]
         self.audit("session-end", sess.uid, "ok", pub=sess.public, why=why)
+
+    # -- companion account (owner-keyed by SO_PEERCRED; a user can only act on their OWN companion) -----------
+    # ADMIN GATE: none beyond the broker's uid policy (cockpit-guac-rdp member, real login account). The
+    # "Proving administrator mode" proof lives in the relay's in-memory token table, which the broker cannot
+    # verify; no new scheme was invented. See docs/SELKIES.md, "Separate account".
+    def companion_status(self, uid):
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "companion-status", count=False, why="uid-policy")
+        return self.companions.status(uid)
+
+    def _companion_unit(self, action, uid):
+        """Run the ONE-SHOT provisioning unit for exactly `uid` (the caller's own) and return its sanitized result.
+        The broker itself never creates or locks an account: its sandbox is unchanged. The unit writes the result
+        words to a root-only file; a missing/invalid file is `helper-failed`."""
+        rf = C.result_path(self.cfg, uid)
+        try:
+            os.unlink(rf)
+        except OSError:
+            pass
+        unit = "edy-rdp-selkies-companion-%s@%d.service" % (action, uid)
+        try:
+            self.companions._run(["systemctl", "start", "--wait", unit], timeout=self.cfg.companion_timeout)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("%s failed: %s", unit, e)
+        r = C.read_result(rf, self.cfg.secret_uid)
+        try:
+            os.unlink(rf)
+        except OSError:
+            pass
+        return C.sanitize_result(r)
+
+    def companion_enable(self, uid):
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "companion-enable", why="uid-policy")
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+            last = self._last_companion.get(uid)
+            if last is not None and self.now() - last < self.cfg.companion_interval:
+                return {"ok": False, "error": "unavailable", "reason": "throttled"}
+            self._last_companion[uid] = self.now()
+        r = self._companion_unit("enable", uid)
+        if r.get("ok"):
+            self.audit("companion-enable", uid, "ok", name=r.get("name"), created=r.get("created"))
+        else:
+            self.audit("companion-enable", uid, "refused", reason=r.get("error"))
+        return r
+
+    def companion_disable(self, uid):
+        """Stop the caller's companion desktop (the broker's existing rights), then lock the password and unmap
+        through the one-shot unit. The account and its home are KEPT."""
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "companion-disable", why="uid-policy")
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+        comp = self.companions.active_for(uid)
+        if comp is not None:
+            cuid = comp[0]
+            with self._start_locks[cuid]:
+                with self._lock:
+                    sess = self.sessions.get(self.by_uid.get((uid, "companion")))
+                    if sess:
+                        self._end_locked(sess, "disabled")
+                self.sysd.stop(cuid)
+        r = self._companion_unit("disable", uid)
+        self.audit("companion-disable", uid, "ok" if r.get("ok") else "refused", reason=r.get("error"))
+        return r
 
     # -- keys ----------------------------------------------------------------
     def _mint_locked(self, uid, hsh, gen, bridge):
@@ -774,7 +891,7 @@ class Broker:
             self.keys.pop(k, None)
         return key, exp
 
-    def issue(self, uid, bridge, session):
+    def issue(self, uid, bridge, session, mode=None):
         with self._lock:
             if self._locked(uid):
                 return dict(DENIED)
@@ -782,6 +899,8 @@ class Broker:
             rec = self.handles.get(hh)
             sess = self.sessions.get(rec["gen"]) if rec else None
             ok = bool(rec and sess) and _ct_eq(rec["uid"], uid) and _ct_eq(sess.uid, uid)
+            if ok and mode is not None and sess.mode != mode:
+                ok = False
             if not ok:
                 return self._fail(uid, "issue")
             if not self._issue_rate_ok(uid):
@@ -819,7 +938,7 @@ class Broker:
         self.audit("renew", uid, "ok", pub=sess.public, bridge=bridge[0])
         return {"ok": True, "key": nkey, "exp": exp, "ttl": int(self.cfg.key_ttl)}
 
-    def check_attach(self, uid, bridge, key, path, protocols, client=None):
+    def check_attach(self, uid, bridge, key, path, protocols, client=None, mode=None):
         """The ONLY place a key's expiry is checked. On success the stream slot is RESERVED here,
         under the same lock: returns (session, stream, None); else (None, None, denied).
 
@@ -833,7 +952,8 @@ class Broker:
                 return None, None, dict(DENIED)
             rec, sess = self._lookup_locked(key, uid, bridge)
             if rec is None or not isinstance(path, str) or not _PATH_RE.match(path) \
-               or not isinstance(protocols or "", str) or not _PROTO_RE.match(protocols or ""):
+               or not isinstance(protocols or "", str) or not _PROTO_RE.match(protocols or "") \
+               or (mode is not None and sess.mode != mode):
                 return None, None, self._fail(uid, "attach")
             if sum(1 for s in self.streams if s.uid == uid and not s.closed) >= self.cfg.max_streams_per_uid:
                 return None, None, self._fail(uid, "attach", why="stream-limit")
@@ -897,7 +1017,7 @@ class Broker:
             self.streams = [s for s in self.streams if not s.closed]
             sessions = list(self.sessions.values())
         for s in sessions:
-            active, inv = self.sysd.state(s.uid)
+            active, inv = self.sysd.state(s.run_uid)
             with self._lock:
                 if s.gen not in self.sessions:
                     continue
@@ -911,14 +1031,14 @@ class Broker:
                     continue
             # idle: stop it UNDER the uid's start lock and re-check, so a start() that mints a new handle
             # between the check above and the stop below cannot have its unit killed from under it
-            with self._start_locks[s.uid]:
+            with self._start_locks[s.run_uid]:
                 with self._lock:
                     cur = self.sessions.get(s.gen)
                     if cur is not s or any(x.gen == s.gen and not x.closed for x in self.streams) \
                        or self.now() - s.last_active < self.cfg.idle_ttl:
                         continue
                     self._end_locked(s, "idle")
-                self.sysd.stop(s.uid)
+                self.sysd.stop(s.run_uid)
 
 
 # --------------------------------------------------------------------------- transport
@@ -1146,12 +1266,29 @@ class Server:
 
     def _dispatch(self, op, uid, bridge, req):
         b = self.b
+        mode = req.get("mode")
+        if mode is not None and mode not in MODES:
+            return dict(DENIED)
+        if b.companions.owner_of(uid) is not None:
+            # The caller IS a companion account (the Log off button in its own desktop): list and stop of the
+            # companion desktop it runs, nothing else.
+            if op == "list":
+                return b.list(uid, False, companion=True)
+            if op == "stop" and "session" not in req:
+                return b.stop(uid, public=req.get("public"), as_companion=True)
+            return dict(DENIED)
         if op == "probe":
             return b.probe(uid)
+        if op == "companion-status":
+            return b.companion_status(uid)
+        if op == "companion-enable":
+            return b.companion_enable(uid)
+        if op == "companion-disable":
+            return b.companion_disable(uid)
         if op == "start":
-            return b.start(uid)
+            return b.start(uid, mode or "login")
         if op == "issue":
-            return b.issue(uid, bridge, req.get("session"))
+            return b.issue(uid, bridge, req.get("session"), mode)
         if op == "renew":
             return b.renew(uid, bridge, req.get("key"))
         if op == "revoke":
@@ -1166,7 +1303,7 @@ class Server:
     def _attach(self, conn, uid, bridge, req):
         b = self.b
         sess, st, denied = b.check_attach(uid, bridge, req.get("key"), req.get("path"), req.get("protocols"),
-                                          req.get("client"))
+                                          req.get("client"), req.get("mode") if req.get("mode") in MODES else None)
         if denied:
             ctrl(conn, denied)
             return
@@ -1226,15 +1363,15 @@ class Server:
 
     def _upstream(self, sess, path, protocols):
         cfg = self.b.cfg
-        sock_path_ = sock_path(cfg, sess.uid)
-        pw = _read_secret(os.path.join(cfg.secret_dir, "%d.pw" % sess.uid), cfg.secret_uid)
+        sock_path_ = sock_path(cfg, sess.run_uid)
+        pw = _read_secret(os.path.join(cfg.secret_dir, "%d.pw" % sess.run_uid), cfg.secret_uid)
         if os.path.islink(sock_path_) or not stat.S_ISSOCK(os.lstat(sock_path_).st_mode):
             raise ValueError("not a socket")
         up = socket.socket(socket.AF_UNIX)
         try:
             up.settimeout(15)
             up.connect(sock_path_)
-            verify_upstream_peer(up, sess.uid)                  # BEFORE a single byte (the password) is sent
+            verify_upstream_peer(up, sess.run_uid)              # BEFORE a single byte (the password) is sent
             key = base64.b64encode(os.urandom(16)).decode()
             auth = base64.b64encode((BASIC_USER + ":" + pw).encode()).decode()
             req = ("GET %s HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -1329,6 +1466,7 @@ def main(argv=None):
     logging.basicConfig(level=getattr(logging, a.log_level.upper(), logging.INFO),
                         format="%(levelname)s %(name)s %(message)s", stream=sys.stderr)
     cfg = Config.from_env()
+    cfg.broker_socket = a.socket
     broker = Broker(cfg)
     log.info("selkies broker up: key ttl %ds, idle ttl %ds, uid range %d-%d, relay uid %s, selkies %s",
              cfg.key_ttl, cfg.idle_ttl, cfg.uid_min, cfg.uid_max, cfg.relay_uid,

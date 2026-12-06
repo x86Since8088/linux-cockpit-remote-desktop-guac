@@ -301,6 +301,66 @@ does (Isolated: "Guacamole — GNOME Remote Login (RDP)"; virtual, console, gree
 in its text. A choice that becomes disabled falls back to Guacamole. While a session is connected the choice may change; it applies on the
 next Connect. The pick is remembered per target while the page is open and the existing control persistence (`stream`) restores the last one.
 
+## Separate account ("Use companion account", 1.14.0)
+
+The Session modal has a **Use companion account** toggle (beside Clipboard and Sound). With Isolated + Selkies it runs the Selkies desktop as a separate
+account `<user>-selkies` (e.g. `eddie-selkies`) instead of inside your login. That is a real second session: its own D-Bus, sound server, runtime directory
+and user systemd, so single-instance apps, notifications, polkit/portal dialogs and GNOME Log Out never touch your physical session. Snaps work (a normal uid).
+The full design and the owner's decisions are in `docs/SELKIES-MODES.md`. Where the toggle can apply is one pure function, `companionApplies(target, streaming)`
+(selkies-client.js): Isolated + Selkies only; everything else shows it disabled with the reason ("Coming later: ..." / "Not applicable: ...").
+
+**Owner decisions (2026-12-06, binding)**
+1. Name `<username>-selkies`; a normal uid >= 1000, home under /home, shell /bin/bash.
+2. The companion joins the user's MAIN group (supplementary), which gives it group read of the user's home (accepted), plus `render` and `video`. Never `sudo`,
+   `adm`, or any admin or cockpit-guac-rdp group.
+3. Created ONLY by this tooling (the broker op `companion-enable`, from the Session modal). The password is random (Python `secrets`), set through
+   `chpasswd` on stdin, and never logged, stored, returned or shown. You reach the companion desktop with your OWN Cockpit login: the broker maps your SO_PEERCRED
+   uid to the companion in `/etc/edy-rdp/companions` (`<uid> <companion-uid> <name>`, root 0644, written atomically; ignored unless root-owned and not
+   group/other writable). The account is hidden from the GDM list and denied over SSH when that can be done safely.
+
+**Broker ops** (all keyed by SO_PEERCRED; a user can only act on their own companion): `companion-status` -> `{exists, name, uid, mapped, shared_dir, group, ...}`;
+`companion-enable` (idempotent); `companion-disable`; and `start` with `mode: "companion"` (`login` is the default and unchanged). One desktop per (user, mode);
+supersede, idle TTL and cleanup treat both modes. A caller that is a mapped companion may only `list` and `stop` the companion desktop it runs (what
+"Log off remote desktop" inside it does); it gets an ACL for that one uid on `/run/edy-rdp/selkies.sock` and `/run/edy-rdp` (x only) when the desktop starts.
+
+**Admin gate.** None beyond the broker's existing uid policy (a cockpit-guac-rdp member who is a real login account). The "Proving administrator mode" proof
+(`registerSession(needAdmin)`: a challenge file only a superuser Cockpit channel can read, echoed to the relay's in-memory token table) can only be verified by the relay;
+the broker cannot check it cheaply, and a new scheme was not invented.
+
+**Host changes made by `companion-enable`** (each idempotent; all done by the one-shot unit below): `useradd --create-home --user-group --shell /bin/bash --groups <main group>,render,video <user>-selkies`;
+`chpasswd` (random, stdin); the mapping file `/etc/edy-rdp/companions`; `/var/lib/AccountsService/users/<name>` with `SystemAccount=true` (only if that directory exists);
+`/etc/ssh/sshd_config.d/00-edy-rdp-selkies-companions.conf` with `DenyUsers` (only if the directory exists and sshd_config includes it; `sshd -t` must pass or it is rolled back; then `systemctl reload ssh`);
+`~/Remote-Shared` in the real user's home (only if missing; group = main group, mode 2770, default ACL `g::rwx`; the home itself is never chmod'ed);
+in the companion's home the symlinks `Remote-Shared` and `<user>-home` (to the real home from the passwd entry; never overwriting anything) and
+`~/.config/gtk-3.0/bookmarks` lines for both (only if missing). The companion can browse the real home read-only, except group-writable places such as `Remote-Shared`.
+On each desktop start it also sets the password file ACL for the companion uid, enables linger for it (undone when the desktop stops, like today) and starts
+`edy-rdp-selkies.service` in `<name>@.host`; the socket is `/run/user/<companion uid>/edy-rdp-selkies.sock`.
+
+**Disable and delete.** `companion-disable` stops the companion desktop, locks the password (`usermod --lock`), removes the ACLs and moves the mapping to
+`/etc/edy-rdp/companions.disabled`. It keeps the account and its home; enabling again unlocks and re-randomizes the password. Deleting is a manual administrator
+step, in this order: disable it; `sudo loginctl terminate-user <name>`; `sudo userdel --remove <name>` (add `--force` only if you are sure); delete its line from
+`/etc/edy-rdp/companions.disabled`; remove `/var/lib/AccountsService/users/<name>`; remove the name from `/etc/ssh/sshd_config.d/00-edy-rdp-selkies-companions.conf`
+(and `sshd -t && systemctl reload ssh`). `~/Remote-Shared` in the real home is yours and is left alone.
+
+**Name collisions.** If `<user>-selkies` exists but is in neither mapping file for that user (with the same uid), `companion-enable` refuses with `name-collision`; it never adopts.
+A user whose main group is administrative or a shared system group (gid below UID_MIN) is refused (`main-group-unsuitable`).
+
+**Not built yet** (shown disabled): Isolated + Guacamole (needs a managed credential for the companion, which is never presented); Wayland desktop (VNC)
+(the relay's sway unit, gate and port are keyed by the caller's uid). See `todo.md`.
+
+**Where provisioning runs (the broker's sandbox is NOT widened).** `companion-enable` / `companion-disable` do not create anything in the long-running broker.
+The broker (checking the caller by SO_PEERCRED as for every op) starts a ONE-SHOT unit for the caller's own uid only:
+`systemctl start --wait edy-rdp-selkies-companion-enable@<uid>.service` (or `-disable@`; the action is fixed by which template it is, not by any file a user can write).
+The unit runs `edy-rdp-selkies-companion`, which re-validates everything itself (the instance is trusted only as a decimal uid; uid policy, cockpit-guac-rdp membership,
+name derivation, collisions, main-group rule, forbidden groups; it refuses a companion account as a subject), reuses the functions in `selkies/edy_rdp_companion.py`
+(shared with the broker), and writes the result words (never a password) to `/run/edy-rdp-selkies-secret/companion-<uid>.json` (root, 0600), which the broker reads,
+sanitizes to fixed keys and deletes. The one-shot has the extra rights provisioning needs (CAP_CHOWN/FOWNER/FSETID/AUDIT_WRITE besides the broker's two; `/etc`, `/home`,
+`/var/lib/AccountsService`, `/var/log`, `/var/mail` writable) and otherwise the broker's hardening (NoNewPrivileges, ProtectSystem=strict, PrivateTmp, ProtectKernel*, AF_UNIX only).
+`edy-rdp-selkies-broker.service` keeps exactly its previous `CapabilityBoundingSet` and `ReadWritePaths` (a test asserts it). The per-start actions stay in the broker because they
+fit its existing rights: linger and the password-file ACL are the same calls as login mode, and the socket/`/run/edy-rdp` ACLs are `setfacl` on root-owned files under
+`/run/edy-rdp`, which is already in its `ReadWritePaths` (root owns them, so no CAP_FOWNER). They are re-applied at every companion desktop start because `/run/edy-rdp` is recreated at boot.
+`companion-disable` stops the companion desktop in the broker first, then the one-shot locks the password and moves the mapping. Not yet live-tested.
+
 ## The plugin side
 
 - `selkies-client.js` — broker client (start, issue, renew timer at half TTL, re-issue, stream open, release/end,

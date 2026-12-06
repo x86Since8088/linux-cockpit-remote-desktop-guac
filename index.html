@@ -49,6 +49,18 @@
         </select>
         <span class="hint" id="streamnote"></span>
       </div>
+      <!-- "Use companion account" (selkies-ui.js): run the Selkies desktop as the separate account <you>-selkies.
+           Always shown when Selkies is installed; disabled, with the reason in the hint, where it cannot apply. -->
+      <div class="f" id="companionwrap" hidden>
+        <label for="opt-companion" title="Run the Selkies desktop as a separate account of its own (a real, isolated login session: its own sound, notifications, single-instance apps and Log Out) instead of inside your own login. The account is created from here, once, with a random password nobody sees; you reach it with your own Cockpit login.">
+          <input type="checkbox" id="opt-companion"> Use companion account</label>
+        <span class="hint" id="companionnote"></span>
+      </div>
+      <div class="f" id="companionsetup" hidden role="group" aria-label="Set up the separate account">
+        <p class="hint" id="companionexplain"></p>
+        <button id="companion-setup" class="sec" type="button">Set up separate account</button>
+        <span class="hint" id="companionprogress" role="status" aria-live="polite"></span>
+      </div>
       <div class="f" id="hostwrap" hidden>
         <label for="host">Remote host</label>
         <input id="host" type="text" name="rdp-remote-host" placeholder="192.0.2.20"
@@ -558,7 +570,7 @@
           <p class="arch-cap cap-virtual">A virtual monitor uses the same bridge and asks port 3389 for an extra monitor inside your own session; this page sets that port's screen-share mode to extend before it connects, so switching between Console and Virtual monitor changes what the one per-user daemon delivers. Port 3389 is served by the signed-in user's own gnome-remote-desktop; on a patched host it is the same rebuilt file as the login-screen door, but the handover patch is not used on this path. The programs inside the bridge are unmodified distro packages.</p>
           <p class="arch-cap cap-isolated">Isolated uses the same bridge to your own headless desktop, a second GNOME with its own gnome-remote-desktop, on port 33000 + (uid − 1000), for uids 1000 to 1999. It is refused while you are signed in at the machine's own screen. The relay starts it on demand through a starter that is this plugin and is not drawn here. Xvfb, x11vnc, and xfreerdp3 are unmodified distro packages; guacd is the pinned third-party build. On a patched host the headless gnome-remote-desktop is the same rebuilt file as on the login screen, but the handover patch is not used on this path.</p>
           <p class="arch-cap cap-wayland">Wayland stops at guacd. guacd speaks VNC, so the bridge stays dark. The relay starts the desktop through the Wayland starter, which is this plugin. sway and wayvnc are unmodified, on port 34000 + (uid − 1000). wayvnc listens on loopback with no password, and no firewall rule covers its port, so any local user on this host can connect to it directly; the relay only decides who is told the port.</p>
-          <p class="arch-cap cap-selkies">Selkies is a second way to show an Isolated desktop; it skips the relay, the firewall rule, guacd and the bridge. This page loads a sandboxed frame (the guac-rdp-selkies package, its modules loaded from blob: URLs under a strict content security policy). The frame's traffic rides this page's Cockpit connection to the Selkies broker, a root service on the UNIX socket <code>/run/edy-rdp/selkies.sock</code>. The broker takes your uid from SO_PEERCRED, issues keys, lets the newest window supersede older ones, and keeps your user's systemd running (linger). It starts the user unit <code>edy-rdp-selkies.service</code> in your own systemd (<code>user@uid</code>). That runs Selkies 2.3.0 unmodified, with Xvfb and x264 for video, and pcmflux reading the private sink <code>edy_rdp_selkies_&lt;uid&gt;</code> for sound. The desktop is X11 only. Frame shell, broker, start script, unit and log-off are this plugin; Selkies, Xvfb and PipeWire are not.</p>
+          <p class="arch-cap cap-selkies">Selkies is a second way to show an Isolated desktop (as you, or as your separate companion account); it skips the relay, the firewall rule, guacd and the bridge. This page loads a sandboxed frame (the guac-rdp-selkies package, its modules loaded from blob: URLs under a strict content security policy). The frame's traffic rides this page's Cockpit connection to the Selkies broker, a root service on the UNIX socket <code>/run/edy-rdp/selkies.sock</code>. The broker takes your uid from SO_PEERCRED, issues keys, lets the newest window supersede older ones, and keeps your user's systemd running (linger). It starts the user unit <code>edy-rdp-selkies.service</code> in your own systemd (<code>user@uid</code>). That runs Selkies 2.3.0 unmodified, with Xvfb and x264 for video, and pcmflux reading the private sink <code>edy_rdp_selkies_&lt;uid&gt;</code> for sound. The desktop is X11 only. With <em>Use companion account</em> on, the broker runs that same unit as your separate account <code>&lt;you&gt;-selkies</code> instead (<code>/run/user/&lt;companion uid&gt;/edy-rdp-selkies.sock</code>), mapped to you through <code>/etc/edy-rdp/companions</code> and your uid from SO_PEERCRED. Frame shell, broker, start script, unit and log-off are this plugin; Selkies, Xvfb and PipeWire are not.</p>
           <p class="arch-cap cap-rrdp">Remote RDP still uses the bridge. Unmodified xfreerdp3 dials the address you typed. The relay, which is this plugin, checks that address and port against the allow-list before anything is started. Their RDP server is whatever runs there; it is not our patched gnome-remote-desktop.</p>
           <p class="arch-cap cap-vnc">Remote VNC stops at guacd, the same way Wayland does. guacd dials their VNC server. The bridge is not started. The relay checks the address and port against the allow-list; an entry with no port means 3389, so a VNC server on 5900 needs :5900 or :*.</p>
         </div>
@@ -639,6 +651,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.13.8.20261206</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.14.0.20261206</span></footer>
 </body>
 </html>
