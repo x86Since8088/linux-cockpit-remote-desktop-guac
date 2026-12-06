@@ -1,0 +1,24 @@
+[Unit]
+# The optional "Streaming: Selkies" desktop of the Isolated scenario, run INSIDE the user's own
+# systemd user manager (user@<uid>.service), like a login. A USER unit, installed to
+# /usr/lib/systemd/user/edy-rdp-selkies.service; started and stopped only by the root broker
+# (edy-rdp-selkies-broker) with `systemctl --user -M <user>@.host`, never enabled. docs/SELKIES.md.
+Description=edy-rdp Selkies streaming desktop (this user's own session)
+
+[Service]
+Type=simple
+# The user manager gives this unit XDG_RUNTIME_DIR=/run/user/<uid> and the real session bus; the
+# script refuses to run on anything else. No RuntimeDirectory=, no private bus, no NoNewPrivileges,
+# PrivateTmp, ProtectSystem or RestrictSUIDSGID: a login-equivalent desktop must be able to run snap
+# applications, sudo, fusermount3 and systemd user scopes. What still protects OTHERS is in the docs.
+# Two non-secret settings from .env (the user cannot read .env); written by the broker, root-owned.
+EnvironmentFile=-/run/edy-rdp-selkies-secret/%U.env
+ExecStart=@LIBEXEC@/edy-rdp-selkies-start run %U
+# Kill what escaped the cgroup (snap scopes, systemd-run --scope shells).
+ExecStopPost=@LIBEXEC@/edy-rdp-selkies-start reap %U
+Slice=app.slice
+# CPUQuota= / MemoryMax= / TasksMax= are NOT set here: the broker applies EDY_RDP_SELKIES_CPU_QUOTA /
+# _MEMORY_MAX / _TASKS_MAX from .env at every start (systemctl set-property --runtime).
+Restart=no
+KillMode=control-group
+TimeoutStopSec=15

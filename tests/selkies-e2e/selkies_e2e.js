@@ -103,8 +103,18 @@ const decodeFrames = (frames) => frames.map((f) => {
     check("no uncaught page error while loading the Selkies frame", !loadLogs.some((l) => /^PAGEERROR/.test(l)), loadLogs.filter((l) => /^PAGEERROR/.test(l)).join(" || "));
     const listeners = sh("ss -H -tulnp | grep -v ':9090 ' || true").trim();
     check("no extra TCP/UDP listener (only Cockpit's 9090; Selkies is a unix socket)", listeners === "", listeners);
-    check("Selkies socket is 0700 user-owned dir + 0600 socket",
-        /drwx------ .* alice alice/.test(sh("ls -ld /run/edy-rdp-selkies/1002")) && /^srwx------ 1 alice/.test(sh("ls -l /run/edy-rdp-selkies/1002/selkies.sock")));
+    check("Selkies socket is in the user's OWN runtime dir (0700, alice) and the socket is alice's",
+        /drwx------ .* alice alice/.test(sh("ls -ld /run/user/1002")) && /^srw\S+ 1 alice/.test(sh("ls -l /run/user/1002/edy-rdp-selkies.sock")));
+    // the desktop is a USER unit in alice's own systemd user manager, not a system unit with a private bus
+    check("the desktop is edy-rdp-selkies.service in alice's user manager (not a system unit)",
+        /^active/.test(sh("systemctl --user -M alice@.host is-active edy-rdp-selkies.service").trim()) &&
+        sh("systemctl list-units 'edy-rdp-selkies@*' --no-legend | wc -l").trim() === "0");
+    const kpid = sh("pgrep -o -u alice -x xterm || true").trim();
+    const kenv = sh("tr '\\0' '\\n' < /proc/" + kpid + "/environ || true", "alice");   // as alice: root has no ptrace right inside the rootless container
+    check("the desktop's processes run on the user's REAL runtime dir and session bus (no private bus)",
+        kpid !== "" && /^XDG_RUNTIME_DIR=\/run\/user\/1002$/m.test(kenv) && /^DBUS_SESSION_BUS_ADDRESS=unix:path=\/run\/user\/1002\/bus$/m.test(kenv), kenv.split("\n").filter((l) => /XDG_RUNTIME|DBUS/.test(l)).join(" "));
+    check("the desktop's cgroup is under user@1002.service", /user@1002\.service/.test(sh("cat /proc/" + kpid + "/cgroup || true")), sh("cat /proc/" + kpid + "/cgroup || true").trim());
+    check("no NoNewPrivileges on the desktop (a login-equivalent session)", /^NoNewPrivs:\s+0/m.test(sh("cat /proc/" + kpid + "/status || true")));
     const pwStat = sh("stat -c '%U:%G' /run/edy-rdp-selkies-secret/1002.pw").trim();
     const acl = sh("getfacl -cp /run/edy-rdp-selkies-secret/1002.pw").trim().split("\n");
     check("upstream password file is root:root with an ACL for uid alice ONLY (no group read)",
@@ -154,6 +164,15 @@ const decodeFrames = (frames) => frames.map((f) => {
     await A.page.screenshot({ path: path.join(OUT, "03-typed-into-remote.png") });
     check("keystrokes reached the remote session (file created by the typed command)",
         sh("test -f /home/alice/" + marker + " && echo yes || echo no").trim() === "yes");
+
+    // ---- 4b. INSIDE the desktop: the user manager answers and a user scope can be created ----
+    await A.page.keyboard.type("(systemctl --user is-system-running; systemd-run --user --scope true && echo scope-ok; echo bus=$DBUS_SESSION_BUS_ADDRESS) > ~/sd-" + marker + " 2>&1", { delay: 15 });
+    await A.page.keyboard.press("Enter");
+    await sleep(4000);
+    const inside = sh("cat /home/alice/sd-" + marker + " 2>&1 || true");
+    check("inside the desktop: `systemctl --user is-system-running` answers (running/degraded)", /^(running|degraded)$/m.test(inside), inside.trim());
+    check("inside the desktop: `systemd-run --user --scope true` succeeds", /scope-ok/.test(inside), inside.trim());
+    check("inside the desktop: the bus is the user's real one", /bus=unix:path=\/run\/user\/1002\/bus/.test(inside), inside.trim());
 
     // ---- 5. TTL renewal ----
     const ttl = sh("grep -E '^EDY_RDP_SELKIES_AUTH_TTL=' /opt/cockpit-guac-rdp/.env | tail -1").trim();
@@ -222,9 +241,10 @@ const decodeFrames = (frames) => frames.map((f) => {
     await B.page.screenshot({ path: path.join(OUT, "05-second-user-own-desktop.png") });
     check("bob's desktop is his own (marker in bob's home, not alice's)",
         sh("test -f /home/bob/" + bm + " && echo yes || echo no").trim() === "yes" && sh("test -f /home/alice/" + bm + " && echo yes || echo no").trim() === "no");
-    check("two separate Selkies units, two separate sockets",
-        /active/.test(sh("systemctl is-active edy-rdp-selkies@1002 edy-rdp-selkies@1003")) &&
-        sh("ls /run/edy-rdp-selkies/1002/selkies.sock /run/edy-rdp-selkies/1003/selkies.sock | wc -l").trim() === "2");
+    check("two separate user units (one per user manager), two separate sockets",
+        /^active/.test(sh("systemctl --user -M alice@.host is-active edy-rdp-selkies.service").trim()) &&
+        /^active/.test(sh("systemctl --user -M bob@.host is-active edy-rdp-selkies.service").trim()) &&
+        sh("ls /run/user/1002/edy-rdp-selkies.sock /run/user/1003/edy-rdp-selkies.sock | wc -l").trim() === "2");
     const audit = sh("journalctl -u edy-rdp-selkies-broker --no-pager | grep -c 'result=denied' || true").trim();
     check("denials were audited", Number(audit) >= 3, audit + " lines");
 
@@ -236,7 +256,7 @@ const decodeFrames = (frames) => frames.map((f) => {
     check("system uid (daemon): start -> denied", /"error":\s*"denied"/.test(polSys), polSys);
     const polRelay = sh("runuser -u edy-relay -- python3 /tmp/bclient.py '{\"op\":\"start\"}'").trim();
     check("the relay account (edy-relay): start -> denied", /"error":\s*"denied"/.test(polRelay), polRelay);
-    check("none of them got a unit", sh("systemctl list-units 'edy-rdp-selkies@*' --no-legend | grep -cE '@(0|1|[0-9]{1,3})\\.service' || true").trim() === "0");
+    check("none of them got a unit", sh("ls /run/user/0/edy-rdp-selkies.sock /run/user/1/edy-rdp-selkies.sock /run/edy-rdp-selkies-secret/0.pw 2>&1 | grep -c 'No such'").trim() === "3");
 
     // ---- 6c. b1: a second login of the SAME uid takes the desktop over cleanly; no ping-pong ----
     const brokerCount = (ev) => Number(sh("journalctl -u edy-rdp-selkies-broker --no-pager | grep -c 'event=" + ev + " uid=1002 result=ok' || true").trim());
@@ -302,7 +322,7 @@ const decodeFrames = (frames) => frames.map((f) => {
     // ---- 9. disconnect keeps the desktop; end session stops it and revokes ----
     await A.page.click("#selkies-disconnect");
     await sleep(1500);
-    check("Disconnect removes the frame and leaves the desktop running", (await A.page.$("#selkies-frame")) === null && /active/.test(sh("systemctl is-active edy-rdp-selkies@1002")));
+    check("Disconnect removes the frame and leaves the desktop running", (await A.page.$("#selkies-frame")) === null && /^active/.test(sh("systemctl --user -M alice@.host is-active edy-rdp-selkies.service").trim()));
     await A.page.click("#sessionbtn"); await A.page.click("#go");
     check("the Session modal closes itself when Selkies connects", await A.page.isHidden("#sessioncard"));
     await A.page.waitForSelector("#selkies-frame", { timeout: 60000 });
@@ -311,8 +331,10 @@ const decodeFrames = (frames) => frames.map((f) => {
     await A.page.click("#selkies-end");
     await sleep(4000);
     check("End session stops the unit and removes the socket and password file",
-        /inactive|failed/.test(sh("systemctl is-active edy-rdp-selkies@1002 || true")) &&
-        sh("ls /run/edy-rdp-selkies/1002 /run/edy-rdp-selkies-secret/1002.pw 2>&1 | grep -c 'No such' || true").trim() === "2");
+        /inactive|failed/.test(sh("systemctl --user -M alice@.host is-active edy-rdp-selkies.service || true")) &&
+        sh("ls /run/user/1002/edy-rdp-selkies.sock /run/edy-rdp-selkies-secret/1002.pw /run/edy-rdp-selkies-secret/1002.env 2>&1 | grep -c 'No such' || true").trim() === "3");
+    check("no process of the desktop survives End session (xterm gone, incl. anything outside the unit cgroup)",
+        sh("pgrep -u alice -x xterm | wc -l").trim() === "0");
     await A.page.screenshot({ path: path.join(OUT, "07-after-end-session.png") });
 
     await browser.close();

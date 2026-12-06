@@ -186,10 +186,13 @@ env_check_values() {
             [[ "$v" =~ ^[0-9]{2,6}$ ]] && (( 10#$v >= 60 && 10#$v <= 604800 )) \
                 || { printf '%s: must be 60-604800 (seconds)\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_CPU_QUOTA)
-            [[ "$v" =~ ^[0-9]{2,5}%$ ]] || { printf '%s: must be a percentage such as 150%%\n' "$k"; rc=1; } ;;
+            [[ -z "$v" || "$v" =~ ^[1-9][0-9]{0,5}%$ ]] || { printf '%s: must be empty (no quota) or a percentage such as 400%%\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_MEMORY_MAX)
-            [[ "$v" =~ ^[0-9]+[KMG]?$ || "$v" =~ ^[0-9]{1,3}%$ ]] \
-                || { printf '%s: must be bytes with an optional K/M/G suffix, or a percentage\n' "$k"; rc=1; } ;;
+            [[ -z "$v" || "$v" == infinity || "$v" =~ ^[1-9][0-9]{0,12}[KMGT]?$ || "$v" =~ ^([1-9][0-9]?|100)%$ ]] \
+                || { printf '%s: must be empty (no limit), bytes with an optional K/M/G/T suffix, a percentage, or infinity\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_TASKS_MAX)
+            [[ -z "$v" || "$v" == infinity || "$v" =~ ^[1-9][0-9]{0,8}$ || "$v" =~ ^([1-9][0-9]?|100)%$ ]] \
+                || { printf '%s: must be empty (no limit), a number, a percentage, or infinity\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_SESSION)
             [[ "$v" =~ ^[A-Za-z0-9_./-]+$ ]] || { printf '%s: must be "desktop" or one program name\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_BIN)

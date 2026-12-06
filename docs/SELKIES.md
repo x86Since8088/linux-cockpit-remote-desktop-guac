@@ -6,7 +6,7 @@ without it the field does not appear and nothing here runs.
 
 ## What it is, and what it is not
 
-- A *separate, lightweight private desktop* per user: an Xvfb display with CPU (x264) encoding and either
+- A *separate, lightweight desktop* per user, run **inside that user's own login session** (see "The per-session unit"): an Xvfb display with CPU (x264) encoding and either
   Selkies' own desktop shell (panel, taskbar, file manager) or one application, streamed to the browser over a
   single WebSocket. It is **not** your GNOME session and **not** the Isolated GNOME desktop that Guacamole
   shows. GNOME/KDE under Selkies would need Wayland and xdg-desktop-portal and is out of scope.
@@ -22,7 +22,7 @@ without it the field does not appear and nothing here runs.
 
 ```
 browser page (guac-rdp)            Cockpit HTTPS            root broker               Selkies (as the user)
- selkies-client.js  ──stream channel──▶ cockpit-bridge ──▶ /run/edy-rdp/selkies.sock ──▶ /run/edy-rdp-selkies/<uid>/selkies.sock
+ selkies-client.js  ──stream channel──▶ cockpit-bridge ──▶ /run/edy-rdp/selkies.sock ──▶ /run/user/<uid>/edy-rdp-selkies.sock
    key in memory only   (the page's own Cockpit connection)  SO_PEERCRED, HMAC key store    UNIX socket, basic auth injected by the broker
  sandboxed iframe guac-rdp-selkies (opaque origin) <-- ONE MessageChannel port --> the page: stream bytes only, never the key
 ```
@@ -101,7 +101,7 @@ SHA-256 in the CSP) that receives everything over a **MessagePort** the page han
 | uid policy | `start` (and `probe`) refuse uid 0, uids outside `UID_MIN`..`UID_MAX` of `/etc/login.defs`, the relay account (`edy-relay`: its primary group is the socket group, so it can reach the socket), unknown uids and `nologin`/`false` shells, with the same `denied`; `edy-rdp-selkies-start prepare` and `run` apply the same rule (belt and braces) |
 | resources | per-uid (16) and global (128) connection caps; the first byte of a request must arrive within 30 s, and every frame must be complete within 15 s of its first byte (an absolute deadline, so a dribbling client is cut off), at most 8 requests per short connection; declared sizes are capped (64 KiB control, 8 MiB data) before any buffer is allocated and read into one preallocated buffer; `probe` is cached 5 s; `start` is throttled to one per 2 s per uid; **successful** `issue`/`renew` are rate limited too (30 per minute per uid) |
 | stream slots | `check_attach` reserves the slot under the broker lock; after the upstream connects the slot is re-validated against the live session generation, and a session that ended in between closes the reservation (nothing attaches to a dead session) |
-| upstream peer | after `connect()` and BEFORE any byte (the password) is sent, `SO_PEERCRED` of the upstream socket must be the session uid and its pid must belong to that uid (the same check guards the readiness probe), so a user cannot swap a socket of another uid into their runtime directory |
+| upstream peer | the socket is `/run/user/<uid>/edy-rdp-selkies.sock`, in the user's own runtime directory (so a user can still put a socket there; hence this check). After `connect()` and BEFORE any byte (the password) is sent, `SO_PEERCRED` of the upstream socket must be the session uid and its pid must belong to that uid (the same check guards the readiness probe), so a user cannot swap a socket of another uid into their runtime directory |
 | WebSocket parsing | fragment state survives interleaved control frames; masked server frames, reserved bits, oversize or fragmented control frames, stray continuations and nested data frames are protocol errors that close the stream cleanly |
 | supersede | **the newest attach takes over** (see "One desktop, one window" below): other pages' streams of the same uid and session get an explicit `superseded` control frame and are closed; audited as `supersede`, no secret in it |
 | revoke | on `pagehide`/Disconnect the page sends a best-effort `revoke` for its key |
@@ -140,13 +140,81 @@ is: **the newest attach takes over cleanly; the page that lost it does not come 
   the older page has already been told it lost the desktop and offers Take it back.
 - The broker's `Stream` objects carry the id only in memory; nothing about it reaches a log.
 
-## The per-session unit
+## The per-session unit (since 1.13.0: the user's own login session)
 
-`edy-rdp-selkies@<uid>.service` (template, started and stopped only by the broker, never enabled):
-`User=<uid>`, `UMask=0077`, `RuntimeDirectory=edy-rdp-selkies/<uid>` mode 0700 (the socket lives there), no TCP or
-UDP port, `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=full`, `RestrictAddressFamilies`, `CPUQuota`/`MemoryMax`
-from `.env` (applied by the broker with `systemctl set-property --runtime` at start, with the same defaults baked
-into the unit). The desktop is **ephemeral**: it lives in the unit; its files are the user's own in their home.
+Until 1.12.x the desktop was a system unit `edy-rdp-selkies@<uid>.service` with `XDG_RUNTIME_DIR=/run/edy-rdp-selkies/<uid>` and a
+**private** D-Bus session bus started by Selkies. There was no `org.freedesktop.systemd1` on that bus, so snap applications
+(Steam: "cannot track application process"), Ptyxis (its shells run in systemd user scopes), `xdg-document-portal`'s `fusermount3`
+(NoNewPrivileges/RestrictSUIDSGID) and `sudo` did not work, and `CPUQuota=150%`/`MemoryMax=2G`/`TasksMax=1024` were too small for games.
+The owner's decision (2026-12-05): the desktop runs **like a login** (as over SSH or RDP).
+
+**Mechanism: a USER unit in the user's own systemd user manager.** `/usr/lib/systemd/user/edy-rdp-selkies.service`
+(`systemd/edy-rdp-selkies.user.service`), started and stopped only by the root broker with
+`systemctl --user -M <login>@.host start|stop edy-rdp-selkies.service`, never enabled. Consequently every process of the desktop
+(Xvfb, Selkies, its window manager, everything started from it) lives under `user@<uid>.service` with
+`XDG_RUNTIME_DIR=/run/user/<uid>` and `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus`: the real bus, so snap tracking,
+`systemd-run --user --scope`, portals and D-Bus activation work. Why not the alternatives: a system unit with `User=` can never join the
+user manager's cgroup tree or its bus; `systemd-run --machine=` creates a transient unit with the same effect as the installed user
+unit but nothing deploy/uninstall can see; a PAM-backed session (`machinectl shell`, `runuser -l`) would make the desktop a logind
+session of its own, tie its life to a pty, and need setuid capabilities the broker deliberately lacks. `systemctl --user -M` needs
+none of that: verified on edt1 as root under exactly the broker's capability set.
+
+**Selkies' own bus.** `selkies session --host` (Selkies 2.3.0: "share the host's runtime directory, buses, and sound server instead of
+starting the session's own") is passed by `edy-rdp-selkies-start run`; `DBUS_SESSION_BUS_ADDRESS` is also set explicitly and the
+script refuses to run unless `XDG_RUNTIME_DIR` is `/run/user/<uid>` and `$XDG_RUNTIME_DIR/bus` exists. Audio stays off
+(`--audio-enabled=false`), so the shared sound server is never captured. The user manager's environment can carry the DISPLAY of the
+user's local desktop: `run` unsets `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `SESSION_MANAGER` and the `XDG_SESSION_*`/GNOME session
+variables so nothing started in the stream opens on the local screen.
+
+**Who runs what.** The password and settings files need root, which a user unit does not have, so the broker (root) runs
+`edy-rdp-selkies-start prepare <uid>` before the start and `cleanup` after the stop (it used `ExecStartPre=+`/`ExecStopPost=+` before).
+`prepare` also writes `/run/edy-rdp-selkies-secret/<uid>.env` (root-owned, 0644, not a secret: just `EDY_RDP_SELKIES_BIN` and
+`EDY_RDP_SELKIES_SESSION`, because the user cannot read `.env`). The broker unit gained `RuntimeDirectory=edy-rdp-selkies-secret`
+(0755, preserved across a broker restart), `StateDirectory=edy-rdp-selkies`, `ProtectHome=read-only` instead of `yes` (which hides
+`/run/user`), and `EDY_RDP_SELKIES_START=` (the helper path). It stays a hardened system service with `CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH`.
+
+**The user manager must be running.** If the user has one (logged in, or lingering) it is used and never touched. If not, the broker
+runs `loginctl enable-linger <uid>` for the **life of the desktop** (logind would otherwise stop a manager nobody holds a session on
+and take the desktop with it) and records `/var/lib/edy-rdp-selkies/linger-<uid>`. When the desktop ends (End session, idle, failed
+start) it runs `loginctl disable-linger`, which lets logind stop the manager if the user has no session. A marker left by a crash or
+reboot is undone when the broker starts and the desktop is gone. A user who already lingers is never un-lingered. **Linger is not
+enabled permanently.** If a user is logged in WITHOUT linger and logs out completely, logind stops their manager and the desktop ends
+(as any login would); the broker notices within a few seconds and ends the session record.
+
+**Liveness without a login session.** `systemctl -M` opens a short logind session each time, so the 2-second sweeper does not use it:
+a desktop is alive while the listener on its socket answers (and is owned by the session uid, the same `SO_PEERCRED` rule as every
+attach); its identity is `pid:starttime` of that listener, so a restart is a new identity. Three missed answers in a row end the session.
+
+**Limits (`.env`, validated).** `EDY_RDP_SELKIES_CPU_QUOTA` (default empty = no quota), `EDY_RDP_SELKIES_MEMORY_MAX` (default empty = no
+limit; or `8G`, `50%`, `infinity`), `EDY_RDP_SELKIES_TASKS_MAX` (default `16384`; or a number, `%`, `infinity`, empty = no limit). They are applied at every
+start with `systemctl --user set-property --runtime`, so a removed limit is cleared. A value that is not exactly one of those forms is
+rejected, not repaired: the broker logs it, `probe` answers `usable: false, reason: bad-limit-settings`, and no desktop starts. A limit
+you set that cannot be applied (for example a controller not delegated to `user@.service`) refuses the start; the shipped defaults are best effort.
+No default memory ceiling: a game-capable desktop cannot guess a number that is right on every host, and the user's own login has none.
+
+**Stopping.** `systemctl stop` kills the unit's cgroup (`KillMode=control-group`). Snap apps and `systemd-run --scope` shells live in
+their own scopes, outside it, so `ExecStopPost` runs `edy-rdp-selkies-start reap`, which kills every process of the user that
+carries this run's `EDY_RDP_SELKIES_INVOCATION` in its environment. Best effort: a program that scrubs its environment, or a service
+started by D-Bus activation (it gets the user manager's environment), is not found.
+
+**Known, accepted catch.** The bus and the user manager are the user's real ones, so a single-instance application that is already
+running in the user's **local GNOME desktop** (Steam, Ptyxis, ...) hands off to that instance and opens THERE, not in the stream.
+Not fixed.
+
+**What changed in the hardening, honestly.** Removed from the desktop processes: `NoNewPrivileges`, `RestrictSUIDSGID`,
+`ProtectSystem=full`, `PrivateTmp`, `ProtectControlGroups`, `RestrictAddressFamilies`, `LockPersonality`, `UMask=0077`, the private
+runtime directory and the private bus, and the fixed CPU/memory/task ceilings. The desktop is as powerful as the user's SSH login (it
+can `sudo` if the user may, run snaps, create user units, reach the user's real bus and every other app on it). It always was the
+user's own uid; it no longer has a sandbox *around* that uid. Kept, and what protects **other** users and the host: it runs as the
+user, never as root or the relay account (uid policy in the broker and the script); no TCP or UDP port (WebSocket on a UNIX socket in the user's
+`0700` runtime directory, `SO_PEERCRED`-checked before any byte is sent); Selkies' basic-auth password is per start, root-owned 0600 with an
+ACL for that one uid, never readable by another uid; every key/binding rule of the broker; the Selkies feature flags below; the broker
+itself is unchanged in privilege and stays hardened. `Restart=no`, `KillMode=control-group`, `TimeoutStopSec=15` remain.
+
+**Rollback.** `install.sh` removes the obsolete `edy-rdp-selkies@.service` and places the user unit through `SYSFILES`; `--uninstall`
+removes both, stops each user's desktop and undoes broker-enabled linger. Re-deploying an OLDER payload brings its template unit back
+(its own `install.sh` places it); the new `/usr/lib/systemd/user/edy-rdp-selkies.service` stays as an unused file the old code never
+starts (delete it by hand or `--uninstall` the newer payload first). `deploy.sh --with-selkies` stops leftover `edy-rdp-selkies@*` instances.
 
 Selkies is started as `selkies session --mode=websockets --use-cpu=true --encoder=h264enc --unix-socket=...`.
 Flags turned **off** for v1 (explicit on the command line so a changed upstream default cannot turn one back on):
@@ -228,7 +296,7 @@ and client are placed on every install (so a later `--with-selkies` needs no re-
 Users must be in group `cockpit-guac-rdp`, like the rest of the plugin.
 
 Settings (`.env`, see `.envdefault`): `EDY_RDP_SELKIES_AUTH_TTL`, `EDY_RDP_SELKIES_IDLE_TTL`,
-`EDY_RDP_SELKIES_CPU_QUOTA`, `EDY_RDP_SELKIES_MEMORY_MAX`, `EDY_RDP_SELKIES_SESSION` (`desktop` or one program),
+`EDY_RDP_SELKIES_CPU_QUOTA`, `EDY_RDP_SELKIES_MEMORY_MAX`, `EDY_RDP_SELKIES_TASKS_MAX`, `EDY_RDP_SELKIES_SESSION` (`desktop` or one program),
 `EDY_RDP_SELKIES_BIN`. Apply with `systemctl restart edy-rdp-selkies-broker.service`.
 
 ## Tests
@@ -240,11 +308,11 @@ Settings (`.env`, see `.envdefault`): `EDY_RDP_SELKIES_AUTH_TTL`, `EDY_RDP_SELKI
   storage/cookies/URL, the facade exposes no secret, supersede handling (no local re-attach, Take it back, renewals are not
   attaches). `tests/js/selkies_shell.test.js`: the shell helpers (self-fetch filter, font stripping, data: worklets), hashes.
 - `tests/selkies-e2e/run-container-e2e.sh`: a throwaway rootless-podman container with Cockpit, `deploy.sh
-  --with-selkies`, and Playwright: Session modal, desktop, typing, TTL renewal, a second user, leak scan, no CSP refusal / AudioWorklet error on load, a second login of the same
+  --with-selkies`, and Playwright: Session modal, desktop, typing, inside the desktop `systemctl --user is-system-running` answers and `systemd-run --user --scope true` succeeds on the user's real bus, TTL renewal, a second user, leak scan, no CSP refusal / AudioWorklet error on load, a second login of the same
   user superseding the first (no ping-pong, Take it back).
 
 ## Known limits
 
-See `todo.md`: seccomp directives are not exercised in the nested test container; the Selkies session does not
+See `todo.md`: the Selkies session does not
 appear in the Active Sessions tab yet; file transfer/apps/sharing/audio are deliberately off; mobile browsers,
 GPU encoding and many concurrent sessions per host are unproven; the desktop is ephemeral.

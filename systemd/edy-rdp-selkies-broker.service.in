@@ -7,18 +7,30 @@ After=edy-rdp-selkies.socket
 Type=simple
 # Root on purpose (no User= line: systemd's default; an explicit User=root makes it take a
 # capability-keeping path some nested-container systemds refuse): it must reach each user's 0700
-# Selkies socket and start/stop the per-user units. The capability set is cut to exactly that.
+# runtime directory (the Selkies socket is /run/user/<uid>/edy-rdp-selkies.sock), write the root-only
+# password files, and start/stop the desktop in each user's own systemd user manager
+# (`systemctl --user -M <user>@.host`; `loginctl enable-linger` only when that user has no manager).
+# The capability set is cut to exactly that: none of it needs a capability beyond file access.
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=EDY_RDP_PYTHON=/usr/bin/python3
 Environment=EDY_RDP_SELKIES_WEB=@INSTALL_PATH@/payload/selkies-web
+Environment=EDY_RDP_SELKIES_START=@LIBEXEC@/edy-rdp-selkies-start
 EnvironmentFile=@ENV_FILE@
 EnvironmentFile=-@INSTALL_PATH@/venv.env
 ExecStart=/usr/bin/env ${EDY_RDP_PYTHON} @LIBEXEC@/edy_rdp_selkies_broker.py --log-level ${EDY_RDP_LOG_LEVEL}
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
-ReadWritePaths=/run/edy-rdp
+# read-only, not yes: ProtectHome=yes would hide /run/user, where the sockets are
+ProtectHome=read-only
+ReadWritePaths=/run/edy-rdp /run/edy-rdp-selkies-secret /var/lib/edy-rdp-selkies
+# root-only upstream password files (0755 dir, kept across a broker restart: a running desktop still needs its file)
+RuntimeDirectory=edy-rdp-selkies-secret
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+# which users we enabled linger for (survives a reboot, so a leftover is found and undone)
+StateDirectory=edy-rdp-selkies
+StateDirectoryMode=0700
 PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes

@@ -182,10 +182,16 @@ EDY_RDP_SELKIES_AUTH_TTL=600
 # Seconds a Selkies desktop with no connected stream and no key activity is kept before the broker
 # stops it (60-604800). Default 15 minutes, matching the Isolated desktop's reconnect window.
 EDY_RDP_SELKIES_IDLE_TTL=900
-# Per-session systemd limits (CPUQuota=, MemoryMax=). CPU: a percentage of ONE core (150%).
-# Memory: bytes with an optional K/M/G suffix, or a percentage of RAM.
-EDY_RDP_SELKIES_CPU_QUOTA=150%
-EDY_RDP_SELKIES_MEMORY_MAX=2G
+# Limits of the Selkies desktop's systemd unit (CPUQuota=, MemoryMax=, TasksMax=), applied at every
+# desktop start. The desktop is the user's own login-equivalent session and runs games (Steam), so the
+# defaults are generous, not a sandbox. A set value that cannot be applied refuses the start; a value that
+# is not valid is rejected (the desktop will not start and the Dependencies tab says "bad-limit-settings").
+# CPU: empty = no quota, or a percentage of ONE core (400% = four cores).
+EDY_RDP_SELKIES_CPU_QUOTA=
+# Memory: empty = no limit, bytes with a K/M/G/T suffix (8G), a percentage of RAM (50%), or infinity.
+EDY_RDP_SELKIES_MEMORY_MAX=
+# Tasks (processes + threads): a number, a percentage, infinity, or empty = no limit. Games and Proton need many.
+EDY_RDP_SELKIES_TASKS_MAX=16384
 # What the session runs: "desktop" = Selkies' own lightweight desktop shell (panel, taskbar, file
 # manager; NOT GNOME), or the name of one application to show alone (for example xterm).
 EDY_RDP_SELKIES_SESSION=desktop
