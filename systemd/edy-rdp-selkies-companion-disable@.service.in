@@ -29,5 +29,6 @@ ProtectKernelTunables=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX
-RestrictSUIDSGID=yes
+# RestrictSUIDSGID=no on purpose: it makes chmod(2770) with the setgid bit fail with EPERM, and ~/Remote-Shared is a setgid directory.
+RestrictSUIDSGID=no
 LockPersonality=yes
