@@ -195,6 +195,8 @@ env_check_values() {
                 || { printf '%s: must be empty (no limit), a number, a percentage, or infinity\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_SESSION)
             [[ "$v" =~ ^[A-Za-z0-9_./-]+$ ]] || { printf '%s: must be "desktop" or one program name\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_AUDIO)
+            [[ "$v" == on || "$v" == off ]] || { printf '%s: must be on or off\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_BIN)
             [[ "$v" == /* ]] || { printf '%s: must be an absolute path\n' "$k"; rc=1; } ;;
           EDY_RDP_UPDATE_REPO)

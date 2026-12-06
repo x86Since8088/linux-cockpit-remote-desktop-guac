@@ -47,7 +47,7 @@ needs a Guacamole/RDP session is BLOCKED until a test credential is re-provision
   sync on `document.hasFocus()` and a clipboard-read permission query. Needs a headed check in a real browser;
   (b1, b2: CLOSED in 1.12.1.20261205: the newest attach of the same uid now takes over with an explicit `superseded` frame and a "Take it back" notice; the frame logs no CSP refusal but the documented `api/status` probe and no AudioWorklet error. See CHANGELOG.)
   (c) the Selkies session is not listed in the Active Sessions tab and has no Terminate row (the broker has `list`/`stop` by public handle for it; no UI yet);
-  (d) unproven: GPU/NVENC, audio (deliberately off), mobile browsers, Firefox/Safari clipboard prompts, many concurrent sessions per host, long runs, a slow link; the desktop is ephemeral (lives in the unit);
+  (d) unproven: GPU/NVENC, audio: private sink, live check pending, mobile browsers, Firefox/Safari clipboard prompts, many concurrent sessions per host, long runs, a slow link; the desktop is ephemeral (lives in the unit);
   (e) file transfer, the Apps panel and sharing are off; turning any on needs the `/api/*` fetch shim over `http-stream2` channels (not built);
   (f) Xvfb also listens on an abstract X socket reachable by other local users; the per-session Xauthority cookie in the user's 0700 runtime dir is what protects it (Selkies' own `-nolisten tcp -auth`), not the network namespace;
   (g) refreshing `selkies-web/` when the pin moves is manual (`selkies/edy-rdp-selkies-client-refresh.py`), and the shipped 1.8 MB client is MPL-2.0 third-party content.

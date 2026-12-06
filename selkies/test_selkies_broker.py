@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -683,11 +684,24 @@ class Misc(unittest.TestCase):
         s = open(os.path.join(here, "edy-rdp-selkies-start.sh")).read()
         self.assertIn("--mode=websockets", s); self.assertIn("--enable-dual-mode=false", s)
         self.assertNotIn("webrtc", s.replace("--mode=websockets", ""))
-        for off in ("--audio-enabled=false", "--microphone-enabled=false", "--webcam-enabled=false",
+        for off in ("--microphone-enabled=false", "--webcam-enabled=false",
                     "--gamepad-enabled=false", "--printing-enabled=false", "--file-transfers=none",
                     "--command-enabled=false", "--ui-show-sidebar=false"):
             self.assertIn(off, s)
         self.assertIn("--unix-socket=", s); self.assertNotIn("--port", s); self.assertNotIn("--public", s)
+        # audio: ONLY the private per-session sink's monitor; the off path exists; never the default sink/monitor
+        self.assertIn('AUDIO_SINK="edy_rdp_selkies_$uid"', s)
+        self.assertIn('"--audio-device-name=$AUDIO_SINK.monitor"', s)
+        self.assertIn("--audio-enabled=true", s); self.assertIn("--audio-enabled=false", s)    # on path and off (fail-safe) path
+        self.assertIn('export PULSE_SINK="$AUDIO_SINK"', s)
+        self.assertIn("--ui-sidebar-show-audio-settings=false", s)
+        code = "\n".join(l for l in s.splitlines() if not l.lstrip().startswith("#"))
+        for bad in ("@DEFAULT_SINK@", "@DEFAULT_MONITOR@", "@DEFAULT_SOURCE@", "set-default-sink", "set-default-source"):
+            self.assertNotIn(bad, code)
+        self.assertEqual(code.count("--audio-device-name="), 1)
+        for line in code.splitlines():                                   # every pactl call is bounded
+            if re.search(r"pactl (info|load-module|unload-module|list)", line):
+                self.assertIn("timeout ", line)
         self.assertIn("--host", s)                                       # share the user's runtime dir and REAL session bus
         self.assertIn("--unix-socket=", s)
         u = open(os.path.join(here, "..", "systemd", "edy-rdp-selkies.user.service")).read()
@@ -767,6 +781,26 @@ class UidPolicy(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertEqual(os.listdir(d), [])                      # nothing was written
                 self.assertIn("denied", r.stderr)
+
+
+    def test_start_script_prepare_validates_the_audio_setting_and_hands_it_over(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "edy-rdp-selkies-start.sh")
+        me = str(os.getuid())
+        if not (1000 <= os.getuid() <= 60000):
+            self.skipTest("needs a login-range uid")
+        for bad in ("yes", "ON", "on;id", "1"):
+            with self.subTest(v=bad):
+                d = tempfile.mkdtemp()
+                env = dict(os.environ, EDY_RDP_SELKIES_SECRET_DIR=d, EDY_RDP_SELKIES_AUDIO=bad)
+                r = subprocess.run(["bash", script, "prepare", me], capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("bad EDY_RDP_SELKIES_AUDIO", r.stderr)
+                self.assertFalse(os.path.exists(os.path.join(d, me + ".env")))
+        # the validated value is what the user unit's .env handoff carries (prepare itself needs root to write it)
+        src = open(script).read()
+        self.assertIn('EDY_RDP_SELKIES_AUDIO="%s"', src)
+        self.assertLess(src.index("bad EDY_RDP_SELKIES_AUDIO"), src.index("mktemp"))
 
 
 # ------------------------------------------------------------------ 1.13.0: the desktop runs in the user's own manager
