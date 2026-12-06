@@ -108,7 +108,6 @@ class Companions:
         self.cfg = cfg
         self._lock = threading.RLock()
         self._run_fn = run
-        self.last_home_link = "skipped"
 
     # -- the only places that run programs / change owners --------------------------------------
     def _run(self, argv, input=None, timeout=60):
@@ -290,8 +289,8 @@ class Companions:
                         return {"ok": False, "error": "mapping-failed"}
             steps["accountsservice"] = self._hide_from_greeter(name)
             steps["ssh"] = self._ssh_deny()
+            steps["home_link"] = self._home_link(uid, pw, name)          # independent of the shared folder
             steps["shared"], steps["link"] = self._shared_folder(uid, pw, mg, name)
-            steps["home_link"] = getattr(self, "last_home_link", "skipped")
             out = self.status(uid)
             out["created"] = created
             out["steps"] = steps
@@ -373,16 +372,34 @@ class Companions:
                 break
         return "ok"
 
+    def _home_ok(self, uid, pw):
+        try:
+            hst = os.lstat(pw.pw_dir)
+            return stat.S_ISDIR(hst.st_mode) and hst.st_uid == uid and os.path.isabs(pw.pw_dir)
+        except OSError:
+            return False
+
+    def _home_link(self, uid, pw, cname):
+        """`<user>-home` in the companion's home -> the real home, plus its bookmark. Independent of the shared folder."""
+        if not self._home_ok(uid, pw):
+            return "skipped: home is not the user's own directory"
+        try:
+            cpw = self.cfg.getpwnam(cname)
+        except KeyError:
+            return "skipped: companion account not found"
+        label = "%s-home" % pw.pw_name
+        r = self._link(cpw, os.path.join(cpw.pw_dir, label), pw.pw_dir)
+        self._bookmarks(cpw, [(pw.pw_dir, label)])
+        return r
+
     def _shared_folder(self, uid, pw, group, cname):
         """~/Remote-Shared (group = the user's main group, 2770, default ACL g::rwx), created only if missing, and a
-        symlink in the companion's home. The user's home itself is never chmod'ed. Returns (folder, link) step words."""
-        home = pw.pw_dir
-        try:
-            hst = os.lstat(home)
-            if not stat.S_ISDIR(hst.st_mode) or hst.st_uid != uid or not os.path.isabs(home):
-                return "skipped: home is not the user's own directory", "skipped"
-        except OSError:
-            return "skipped: no home directory", "skipped"
+        symlink + bookmark in the companion's home, but ONLY when the folder is usable. The user's home itself is never
+        chmod'ed. A folder this call created and could not finish configuring is removed again (rmdir, only if still the
+        empty directory we made), so a half-configured 0700 folder is never left to be skipped as "exists".
+        Returns (folder, link) step words."""
+        if not self._home_ok(uid, pw):
+            return "skipped: home is not the user's own directory", "skipped"
         path = self.shared_path(pw)
         step = "exists"
         try:
@@ -394,9 +411,14 @@ class Companions:
             if made:
                 fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
                 try:
-                    self._fchown(fd, uid, pw.pw_gid)
-                    os.fchmod(fd, 0o2770)
-                    self._run_acl(fd)
+                    ident = os.fstat(fd)
+                    try:
+                        self._fchown(fd, uid, pw.pw_gid)
+                        os.fchmod(fd, 0o2770)
+                        self._run_acl(fd)
+                    except OSError:
+                        self._undo_mkdir(path, ident)
+                        raise
                 finally:
                     os.close(fd)
                 step = "created"
@@ -409,9 +431,18 @@ class Companions:
         except KeyError:
             return step, "skipped: companion account not found"
         link = self._link(cpw, os.path.join(cpw.pw_dir, SHARED_NAME), path)
-        self.last_home_link = self._link(cpw, os.path.join(cpw.pw_dir, "%s-home" % pw.pw_name), pw.pw_dir)
-        self._bookmarks(cpw, [(path, SHARED_NAME), (pw.pw_dir, "%s-home" % pw.pw_name)])
+        self._bookmarks(cpw, [(path, SHARED_NAME)])
         return step, link
+
+    @staticmethod
+    def _undo_mkdir(path, ident):
+        """rmdir `path` only if it is still the very directory we created (same device and inode) and is empty."""
+        try:
+            st = os.lstat(path)
+            if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == (ident.st_dev, ident.st_ino):
+                os.rmdir(path)
+        except OSError:
+            pass
 
     def _link(self, cpw, link, target):
         """A symlink owned by the companion. Never overwrites: anything already at `link` (other than the very same

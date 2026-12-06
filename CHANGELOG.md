@@ -1,3 +1,8 @@
+## 1.14.2.20261206 - 2026-12-06
+
+- **Shared folder's setgid bit works.** `RestrictSUIDSGID=yes` in the companion one-shot units made `fchmod(~/Remote-Shared, 02770)` fail with EPERM; both units now use `RestrictSUIDSGID=no` (a template test asserts it).
+- **The `<user>-home` link and its bookmark no longer depend on the shared folder.** They are created first and on their own; only the `Remote-Shared` link and bookmark need the folder. If the folder was created by this call but fchown/fchmod/ACL failed, it is removed again (`rmdir`, only when still the empty directory just made), so a half-configured 0700 folder is not left behind to be skipped as "exists".
+
 ## 1.14.1.20261206 - 2026-12-06
 
 - **Companion provisioning units can create the home.** `ProtectHome=read-only` in `edy-rdp-selkies-companion-{enable,disable}@.service.in` overrode `ReadWritePaths=/home`, so `useradd --create-home` exited 12. Both units now use `ProtectHome=no` (`ProtectSystem=strict` and `ReadWritePaths=/home` stay); a template test forbids read-only/yes/tmpfs.

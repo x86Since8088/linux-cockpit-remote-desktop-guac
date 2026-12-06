@@ -1702,6 +1702,60 @@ class CompanionEnable(unittest.TestCase):
         h.fail.add("useradd")
         self.assertEqual(b.companion_enable(ME)["error"], "useradd-failed")
 
+    def test_home_link_and_bookmark_do_not_depend_on_the_shared_folder(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        def boom(fd, u, g):
+            raise PermissionError(1, "Operation not permitted")
+        b.companions._fchown = boom                                  # the shared folder cannot be configured
+        r = b.companion_enable(ME)
+        self.assertTrue(r["ok"], r)
+        self.assertIn("skipped", r["steps"]["shared"]); self.assertEqual(r["steps"]["link"], "skipped")
+        home = h.users["alice"].pw_dir; ch = h.users["alice-selkies"].pw_dir
+        self.assertEqual(r["steps"]["home_link"], "created")
+        self.assertEqual(os.readlink(os.path.join(ch, "alice-home")), home)
+        self.assertFalse(os.path.lexists(os.path.join(ch, "Remote-Shared")))
+        bm = open(os.path.join(ch, ".config", "gtk-3.0", "bookmarks")).read()
+        self.assertIn("alice-home", bm); self.assertNotIn("Remote-Shared", bm)
+        # the half-made 0700 folder is gone, so the next enable creates it properly and adds its link + bookmark
+        self.assertFalse(os.path.lexists(os.path.join(home, "Remote-Shared")))
+        b.companions._fchown = lambda fd, u, g: h.chowns.append(("fd", u, g))
+        b.cfg.companion_interval = 0.0
+        r2 = b.companion_enable(ME)
+        self.assertEqual((r2["steps"]["shared"], r2["steps"]["link"], r2["steps"]["home_link"]), ("created", "created", "exists"))
+        self.assertEqual(oct(os.stat(os.path.join(home, "Remote-Shared")).st_mode & 0o7777), "0o2770")
+        bm = open(os.path.join(ch, ".config", "gtk-3.0", "bookmarks")).read()
+        self.assertIn("Remote-Shared", bm); self.assertEqual(bm.count("alice-home"), 1)
+
+    def test_failed_fchmod_removes_only_the_empty_folder_it_made(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        home = h.users["alice"].pw_dir
+        real = os.fchmod
+        def bad(fd, mode):
+            if mode == 0o2770:
+                raise PermissionError(1, "Operation not permitted")
+            return real(fd, mode)
+        os.fchmod = bad
+        try:
+            r = b.companion_enable(ME)
+        finally:
+            os.fchmod = real
+        self.assertIn("skipped", r["steps"]["shared"])
+        self.assertFalse(os.path.lexists(os.path.join(home, "Remote-Shared")))
+        # a folder that already exists (the user's, with content) is never removed, even if configuring were to fail
+        os.makedirs(os.path.join(home, "Remote-Shared"))
+        open(os.path.join(home, "Remote-Shared", "keep"), "w").write("x")
+        b.cfg.companion_interval = 0.0
+        r = b.companion_enable(ME)
+        self.assertEqual(r["steps"]["shared"], "exists")
+        self.assertTrue(os.path.exists(os.path.join(home, "Remote-Shared", "keep")))
+        # and _undo_mkdir refuses a non-empty directory or a different inode
+        d = os.path.join(tmp, "d"); os.mkdir(d); ident = os.stat(d)
+        open(os.path.join(d, "f"), "w").write("x")
+        C.Companions._undo_mkdir(d, ident); self.assertTrue(os.path.isdir(d))
+        os.unlink(os.path.join(d, "f")); other = os.stat(tmp)
+        C.Companions._undo_mkdir(d, other); self.assertTrue(os.path.isdir(d))
+        C.Companions._undo_mkdir(d, ident); self.assertFalse(os.path.exists(d))
+
     def test_failed_useradd_rolls_back_a_half_made_account(self):
         b, sysd, clock, lines, alive, h, tmp = companion_broker()
         orig = b.companions._run_fn
@@ -1961,6 +2015,7 @@ class CompanionHelperAndUnits(unittest.TestCase):
             src = open(os.path.join(self.here, "..", "systemd", "edy-rdp-selkies-companion-%s@.service.in" % action)).read()
             self.assertIn("\nType=oneshot\n", src)
             self.assertRegex(src, r"\nExecStart=/usr/bin/env \$\{EDY_RDP_PYTHON\} @LIBEXEC@/edy-rdp-selkies-companion %s %%i\n" % action)
+            self.assertEqual([l for l in src.splitlines() if l.startswith("RestrictSUIDSGID=")], ["RestrictSUIDSGID=no"], action)   # setgid dir 2770
             ph = [l.split("=", 1)[1] for l in src.splitlines() if l.startswith("ProtectHome=")]
             self.assertEqual(ph, ["no"], action)                           # read-only/yes/tmpfs override ReadWritePaths=/home: useradd -m exits 12
             for need in ("CAP_CHOWN", "CAP_FOWNER", "NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateTmp=yes", "ProtectKernelTunables=yes",
