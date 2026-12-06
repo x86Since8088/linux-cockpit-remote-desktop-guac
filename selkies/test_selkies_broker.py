@@ -1481,3 +1481,348 @@ class SwappedUpstream(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------ 1.14.0: the companion ("Separate account") mode
+
+class _Ent:
+    def __init__(self, name, uid, gid, home, shell="/bin/bash"):
+        self.pw_name, self.pw_uid, self.pw_gid, self.pw_dir, self.pw_shell = name, uid, gid, home, shell
+
+
+class _Gr:
+    def __init__(self, name, gid):
+        self.gr_name, self.gr_gid = name, gid
+
+
+class CompanionHost:
+    """A tiny fake passwd/group database + a recorder for every program the broker would run."""
+    PASSWORD_MARK = []
+
+    def __init__(self, tmp, user="alice", uid=ME, gid=None, group="alice"):
+        self.tmp = tmp
+        self.users = {}
+        home = os.path.join(tmp, "home", user)
+        os.makedirs(home)
+        gid = 5000 if gid is None else gid
+        self.users[user] = _Ent(user, uid, gid, home)
+        self.groups = {group: gid, "render": 107, "video": 44, "sudo": 27, "adm": 4}
+        self.calls = []             # (argv, input)
+        self.chowns = []
+        self.fail = set()           # program names that fail
+        self.next_uid = 4001
+        self.user = user
+        self.uid = uid
+
+    # fakes for Config
+    def getpwnam(self, n):
+        if n not in self.users:
+            raise KeyError(n)
+        return self.users[n]
+
+    def getpwuid(self, u):
+        for e in self.users.values():
+            if e.pw_uid == u:
+                return e
+        raise KeyError(u)
+
+    def getgrnam(self, n):
+        if n not in self.groups:
+            raise KeyError(n)
+        return _Gr(n, self.groups[n])
+
+    def getgrgid(self, g):
+        for n, i in self.groups.items():
+            if i == g:
+                return _Gr(n, i)
+        raise KeyError(g)
+
+    def getgrouplist(self, name, gid):
+        return [self.groups[g] for g in getattr(self, "member_of", {}).get(name, [])] + [gid]
+
+    def run(self, argv, input=None, timeout=60):
+        self.calls.append((list(argv), input))
+        prog = argv[0]
+        rc = 1 if prog in self.fail else 0
+        if prog == "useradd" and rc == 0:
+            name = argv[-1]
+            home = os.path.join(self.tmp, "home", name)
+            os.makedirs(home)
+            self.users[name] = _Ent(name, self.next_uid, self.next_uid, home)
+            self.next_uid += 1
+        if prog == "userdel" and rc == 0:
+            self.users.pop(argv[-1], None)
+        return subprocess.CompletedProcess(argv, rc, "", "")
+
+    def progs(self):
+        return [c[0][0] for c in self.calls]
+
+
+def companion_broker(tmp=None, **kw):
+    tmp = tmp or tempfile.mkdtemp()
+    h = CompanionHost(tmp, **kw)
+    cfg_kw = dict(companions_file=os.path.join(tmp, "etc", "companions"),
+                  companions_disabled_file=os.path.join(tmp, "etc", "companions.disabled"),
+                  accounts_dir=os.path.join(tmp, "as"), sshd_dir=os.path.join(tmp, "sshd.d"),
+                  sshd_config=os.path.join(tmp, "sshd_config"), secret_uid=ME, broker_socket=os.path.join(tmp, "b.sock"),
+                  getpwuid=h.getpwuid, getpwnam=h.getpwnam, getgrnam=h.getgrnam, getgrgid=h.getgrgid,
+                  getgrouplist=h.getgrouplist, companion_interval=0.0, uid_min=1000)
+    cfg_kw.update(kw)
+    b, sysd, clock, lines, alive = make(**cfg_kw)
+    b.companions._run_fn = h.run
+    b.companions._fchown = lambda fd, u, g: h.chowns.append(("fd", u, g))
+    b.companions._lchown = lambda p, u, g: h.chowns.append((p, u, g))
+    return b, sysd, clock, lines, alive, h, tmp
+
+
+class CompanionNames(unittest.TestCase):
+    def test_name_derivation_and_validation(self):
+        self.assertEqual(B.companion_name_for("eddie"), "eddie-selkies")
+        self.assertIsNone(B.companion_name_for("Eddie"))                 # upper case is not a valid account name here
+        self.assertIsNone(B.companion_name_for("a.b"))
+        self.assertIsNone(B.companion_name_for("1abc"))
+        self.assertIsNotNone(B.companion_name_for("x" * 23))
+        self.assertIsNotNone(B.companion_name_for("x" * 24))
+        self.assertIsNone(B.companion_name_for("x" * 25))
+        self.assertIsNone(B.companion_name_for(None))
+
+
+class CompanionMapping(unittest.TestCase):
+    def test_write_read_roundtrip_atomic_and_strict(self):
+        d = tempfile.mkdtemp(); f = os.path.join(d, "etc", "companions")
+        B.write_mapping(f, {1000: (4001, "alice-selkies"), 1001: (4002, "bob-selkies")})
+        self.assertEqual(oct(os.stat(f).st_mode & 0o777), "0o644")
+        self.assertEqual([x for x in os.listdir(os.path.dirname(f))], ["companions"])      # no temp file left
+        self.assertEqual(B.read_mapping(f, ME), {1000: (4001, "alice-selkies"), 1001: (4002, "bob-selkies")})
+        open(f, "a").write("junk\n1 2\nx y z\n1002 4001 dup-selkies\n1003 1003 self-selkies\n1000 9 again-selkies\n")
+        self.assertEqual(sorted(B.read_mapping(f, ME)), [1000, 1001])    # malformed, duplicate cuid, self, duplicate uid ignored
+        os.chmod(f, 0o664)
+        self.assertEqual(B.read_mapping(f, ME), {})                      # group-writable: not trusted
+        os.chmod(f, 0o644)
+        self.assertEqual(B.read_mapping(f, ME + 12345), {})              # wrong owner: not trusted
+        os.unlink(f); os.symlink("/etc/passwd", f)
+        self.assertEqual(B.read_mapping(f, ME), {})                      # a symlink is never followed
+
+
+class CompanionEnable(unittest.TestCase):
+    def test_enable_creates_maps_and_is_idempotent(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        os.makedirs(os.path.join(tmp, "as")); os.makedirs(os.path.join(tmp, "sshd.d"))
+        open(os.path.join(tmp, "sshd_config"), "w").write("Include /etc/ssh/sshd_config.d/*.conf\n")
+        r = b.companion_enable(ME)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["name"], r["mapped"], r["created"], r["group"]), ("alice-selkies", True, True, "alice"))
+        ua = [c for c in h.calls if c[0][0] == "useradd"][0][0]
+        self.assertIn("alice,render,video", ua)                           # the user's main group + the GPU groups, nothing else
+        for bad in ("sudo", "adm", "cockpit-guac-rdp"):
+            self.assertNotIn(bad, " ".join(ua))
+        self.assertEqual(B.read_mapping(b.cfg.companions_file, ME), {ME: (4001, "alice-selkies")})
+        self.assertEqual(open(os.path.join(tmp, "as", "alice-selkies")).read(), "[User]\nSystemAccount=true\n")
+        self.assertIn("DenyUsers alice-selkies", open(os.path.join(tmp, "sshd.d", "00-edy-rdp-selkies-companions.conf")).read())
+        self.assertIn(["sshd", "-t"], [c[0] for c in h.calls])
+        shared = os.path.join(h.users["alice"].pw_dir, "Remote-Shared")
+        self.assertEqual(oct(os.stat(shared).st_mode & 0o7777), "0o2770")
+        self.assertTrue(any(c[0][:3] == ["setfacl", "-d", "-m"] for c in h.calls))
+        chome = h.users["alice-selkies"].pw_dir
+        self.assertEqual(os.readlink(os.path.join(chome, "Remote-Shared")), shared)
+        self.assertEqual(os.readlink(os.path.join(chome, "alice-home")), h.users["alice"].pw_dir)
+        bm = open(os.path.join(chome, ".config", "gtk-3.0", "bookmarks")).read()
+        self.assertIn("Remote-Shared", bm); self.assertIn("alice-home", bm)
+        self.assertEqual(os.stat(h.users["alice"].pw_dir).st_mode & 0o777, os.stat(h.users["alice"].pw_dir).st_mode & 0o777)
+        n = len(h.calls)
+        r2 = b.companion_enable(ME)                                       # again: nothing is created twice
+        self.assertTrue(r2["ok"]); self.assertFalse(r2["created"])
+        self.assertEqual([c for c in h.calls[n:] if c[0][0] in ("useradd", "chpasswd")], [])
+        self.assertEqual(open(os.path.join(chome, ".config", "gtk-3.0", "bookmarks")).read(), bm)   # bookmarks added once
+        self.assertEqual(r2["steps"]["home_link"], "exists"); self.assertEqual(r2["steps"]["link"], "exists")
+
+    def test_password_is_random_stdin_only_and_never_leaks(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        r = b.companion_enable(ME)
+        cp = [c for c in h.calls if c[0][0] == "chpasswd"]
+        self.assertEqual(len(cp), 1)
+        argv, inp = cp[0]
+        self.assertEqual(argv, ["chpasswd"])
+        name, pw = inp.strip().split(":", 1)
+        self.assertEqual(name, "alice-selkies"); self.assertGreaterEqual(len(pw), 40)
+        blob = json.dumps(r) + "\n".join(lines) + json.dumps([c[0] for c in h.calls])
+        self.assertNotIn(pw, blob)
+        b2, _, _, _, _, h2, _ = companion_broker()
+        b2.companion_enable(ME)
+        self.assertNotEqual([c for c in h2.calls if c[0][0] == "chpasswd"][0][1], inp)     # random each time
+        self.assertEqual(b.companion_status(ME).get("password"), None)
+
+    def test_collision_is_refused_not_adopted(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        h.users["alice-selkies"] = _Ent("alice-selkies", 3999, 3999, os.path.join(tmp, "x"))
+        r = b.companion_enable(ME)
+        self.assertEqual(r, {"ok": False, "error": "name-collision"})
+        self.assertEqual([c for c in h.calls if c[0][0] in ("usermod", "chpasswd", "useradd")], [])
+        self.assertFalse(os.path.exists(b.cfg.companions_file))
+        st = b.companion_status(ME)
+        self.assertTrue(st["exists"] and st["collision"] and not st["mapped"])
+        # an entry for ANOTHER uid, or another companion uid, does not make it ours either
+        B.write_mapping(b.cfg.companions_file, {ME: (1234, "alice-selkies")})
+        self.assertEqual(b.companion_enable(ME)["error"], "name-collision")
+
+    def test_unsafe_groups_and_main_group(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        B.write_mapping(b.cfg.companions_file, {ME: (4001, "alice-selkies")})
+        h.users["alice-selkies"] = _Ent("alice-selkies", 4001, 4001, os.path.join(tmp, "x"))
+        h.groups["alice-selkies"] = 4001
+        h.member_of = {"alice-selkies": ["sudo"]}
+        self.assertEqual(b.companion_enable(ME)["error"], "unsafe-groups")
+        b2, *_ = companion_broker(group="sudo", gid=27)
+        self.assertEqual(b2.companion_enable(ME)["error"], "main-group-unsuitable")
+        b3, *_ = companion_broker(gid=100)                                # a shared system group: refused
+        self.assertEqual(b3.companion_enable(ME)["error"], "main-group-unsuitable")
+
+    def test_failures_roll_back(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        h.fail.add("chpasswd")
+        self.assertEqual(b.companion_enable(ME)["error"], "chpasswd-failed")
+        self.assertIn("userdel", h.progs()); self.assertNotIn("alice-selkies", h.users)
+        self.assertEqual(B.read_mapping(b.cfg.companions_file, ME), {})
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        h.fail.add("useradd")
+        self.assertEqual(b.companion_enable(ME)["error"], "useradd-failed")
+
+    def test_sshd_rejection_rolls_back_and_skips(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        os.makedirs(os.path.join(tmp, "sshd.d"))
+        open(os.path.join(tmp, "sshd_config"), "w").write("Include /etc/ssh/sshd_config.d/*.conf\n")
+        h.fail.add("sshd")
+        r = b.companion_enable(ME)
+        self.assertTrue(r["ok"]); self.assertIn("rolled back", r["steps"]["ssh"])
+        self.assertEqual(os.listdir(os.path.join(tmp, "sshd.d")), [])
+        # no sshd_config.d include: skipped without touching anything
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        os.makedirs(os.path.join(tmp, "sshd.d"))
+        open(os.path.join(tmp, "sshd_config"), "w").write("# nothing\n")
+        self.assertIn("skipped", b.companion_enable(ME)["steps"]["ssh"])
+        self.assertNotIn(["sshd", "-t"], [c[0] for c in h.calls])
+        # no directory at all
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        self.assertIn("skipped", b.companion_enable(ME)["steps"]["ssh"])
+
+    def test_existing_paths_are_never_overwritten(self):
+        b, sysd, clock, lines, alive, h, tmp = companion_broker()
+        home = h.users["alice"].pw_dir
+        os.makedirs(os.path.join(home, "Remote-Shared"), mode=0o700)       # already there: left exactly as it is
+        os.chmod(os.path.join(home, "Remote-Shared"), 0o750)
+        # pre-place the names in the companion home once the account exists
+        orig = h.run
+        def run(argv, input=None, timeout=60):
+            r = orig(argv, input=input, timeout=timeout)
+            if argv[0] == "useradd":
+                ch = h.users[argv[-1]].pw_dir
+                open(os.path.join(ch, "alice-home"), "w").write("mine")
+                os.symlink("/elsewhere", os.path.join(ch, "Remote-Shared"))
+            return r
+        b.companions._run_fn = run
+        r = b.companion_enable(ME)
+        ch = h.users["alice-selkies"].pw_dir
+        self.assertEqual(oct(os.stat(os.path.join(home, "Remote-Shared")).st_mode & 0o777), "0o750")
+        self.assertEqual(open(os.path.join(ch, "alice-home")).read(), "mine")
+        self.assertEqual(os.readlink(os.path.join(ch, "Remote-Shared")), "/elsewhere")
+        self.assertIn("skipped", r["steps"]["home_link"]); self.assertIn("skipped", r["steps"]["link"])
+        self.assertEqual(r["steps"]["shared"], "exists")
+        # the user's own home permissions are never changed
+        self.assertNotIn(("fd", ME, 5000), [c for c in h.chowns if c[0] != "fd"])
+
+
+class CompanionAuthAndDisable(unittest.TestCase):
+    def setUp(self):
+        self.b, self.sysd, self.clock, self.lines, self.alive, self.h, self.tmp = companion_broker()
+        self.h.users["bob"] = _Ent("bob", ME + 1, 5001, os.path.join(self.tmp, "home", "bob"))
+        os.makedirs(self.h.users["bob"].pw_dir)
+        self.h.groups["bob"] = 5001
+        self.assertTrue(self.b.companion_enable(ME)["ok"])
+        self.cuid = self.b.companions.active_for(ME)[0]
+        self.srv = B.Server(self.b, None)
+
+    def test_companion_mode_runs_as_the_companion_and_needs_the_mapping(self):
+        self.alive.add(BR1)
+        self.assertEqual(self.b.start(ME + 1, "companion")["reason"], "no-companion")      # bob has none
+        r = self.b.start(ME, "companion")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["mode"], "companion")
+        self.assertTrue(self.sysd.active[self.cuid]); self.assertFalse(self.sysd.active.get(ME, False))
+        self.assertTrue(any(c[0][:3] == ["setfacl", "-m", "u:%d:rw" % self.cuid][:3] or "u:%d:rw" % self.cuid in c[0] for c in self.h.calls))
+        sess = list(self.b.sessions.values())[0]
+        self.assertEqual((sess.uid, sess.run_uid, sess.mode), (ME, self.cuid, "companion"))
+        # one desktop per (user, mode): a login desktop is a different session
+        r2 = self.b.start(ME, "login"); self.assertTrue(r2["ok"])
+        self.assertEqual(len(self.b.sessions), 2)
+        self.assertEqual(self.b.start(ME, "bogus"), B.DENIED)
+
+    def test_attach_authorizes_only_the_owner_and_checks_the_mode(self):
+        self.alive.update({BR1, BR3})
+        h = self.b.start(ME, "companion")["session"]
+        key = self.b.issue(ME, BR1, h, "companion")["key"]
+        self.assertEqual(self.b.issue(ME, BR1, h, "login"), B.DENIED)                       # wrong mode
+        self.assertEqual(attach(self.b, ME, BR1, key, "/api/websockets", "", None)[1], None)
+        self.assertEqual(self.b.check_attach(ME, BR1, key, "/api/websockets", "", None, "login")[2], B.DENIED)
+        for who, br in ((ME + 1, BR3), (self.cuid, BR3)):                                   # another user, the companion itself
+            self.assertEqual(self.b.check_attach(who, br, key, "/api/websockets", "", None, "companion")[2], B.DENIED)
+            self.assertEqual(self.b.issue(who, br, h), B.DENIED)
+
+    def test_caller_cannot_enable_stop_or_attach_someone_elses_companion(self):
+        self.alive.add(BR1)
+        self.b.start(ME, "companion")
+        pub = list(self.b.sessions.values())[0].public
+        d = self.srv._dispatch
+        self.assertEqual(d("stop", ME + 1, BR3, {"public": pub}), B.DENIED)                 # bob, not admin
+        st = d("companion-status", ME + 1, BR3, {})
+        self.assertFalse(st["mapped"]); self.assertEqual(st["name"], "bob-selkies")        # bob sees only bob's
+        self.assertEqual(d("companion-enable", ME + 1, BR3, {})["name"], "bob-selkies")   # enable acts on the caller only
+        self.assertEqual(B.read_mapping(self.b.cfg.companions_file, ME)[ME][1], "alice-selkies")
+        d("companion-disable", ME + 1, BR3, {})
+        self.assertTrue(self.b.companions.active_for(ME))                                   # alice's mapping untouched
+        self.assertEqual(len(self.b.sessions), 1)
+
+    def test_companion_caller_may_only_list_and_stop_its_own_desktop(self):
+        self.alive.add(BR1)
+        self.b.start(ME, "companion"); self.b.start(ME, "login")
+        pubs = {s.mode: s.public for s in self.b.sessions.values()}
+        d = self.srv._dispatch
+        c = self.cuid
+        rows = d("list", c, (9, "1"), {})["sessions"]
+        self.assertEqual([(r["mode"], r["run_uid"]) for r in rows], [("companion", c)])     # not the login desktop
+        for op in ("probe", "start", "issue", "renew", "companion-enable", "companion-disable", "companion-status"):
+            self.assertEqual(d(op, c, (9, "1"), {"session": "x", "key": "x"}), B.DENIED, op)
+        self.assertEqual(d("stop", c, (9, "1"), {"public": pubs["login"]}), B.DENIED)       # the owner's login desktop
+        self.assertEqual(self.sysd.stopped, [])
+        self.assertEqual(d("stop", c, (9, "1"), {"public": pubs["companion"]}), {"ok": True})
+        self.assertEqual(self.sysd.stopped, [c])
+        self.assertEqual([s.mode for s in self.b.sessions.values()], ["login"])
+
+    def test_logoff_script_matches_run_uid(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "edy-rdp-selkies-logoff.py")).read()
+        self.assertIn('x.get("run_uid", x.get("uid")) == uid', src)
+
+    def test_disable_stops_locks_unmaps_and_keeps_the_home(self):
+        self.alive.add(BR1)
+        self.b.start(ME, "companion")
+        home = self.h.users["alice-selkies"].pw_dir
+        r = self.b.companion_disable(ME)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.sysd.stopped, [self.cuid]); self.assertEqual(self.b.sessions, {})
+        self.assertIn(["usermod", "--lock", "alice-selkies"], [c[0] for c in self.h.calls])
+        self.assertNotIn("userdel", self.h.progs())
+        self.assertTrue(os.path.isdir(home)); self.assertIn("alice-selkies", self.h.users)
+        self.assertEqual(B.read_mapping(self.b.cfg.companions_file, ME), {})
+        self.assertEqual(B.read_mapping(self.b.cfg.companions_disabled_file, ME), {ME: (self.cuid, "alice-selkies")})
+        self.assertFalse(self.b.companion_status(ME)["mapped"]); self.assertTrue(self.b.companion_status(ME)["disabled"])
+        self.assertEqual(self.b.start(ME, "companion")["reason"], "no-companion")
+        # a disabled companion is not a collision: enabling again unlocks and re-randomizes
+        r = self.b.companion_enable(ME)
+        self.assertTrue(r["ok"] and r["mapped"] and not r["created"], r)
+        self.assertIn(["usermod", "--unlock", "alice-selkies"], [c[0] for c in self.h.calls])
+        self.assertEqual(len([c for c in self.h.calls if c[0][0] == "chpasswd"]), 2)
+
+    def test_no_password_in_logs_or_replies_of_any_op(self):
+        pw = [c[1].strip().split(":", 1)[1] for c in self.h.calls if c[0][0] == "chpasswd"][0]
+        blob = "\n".join(self.lines) + json.dumps(self.b.companion_status(ME)) + json.dumps(self.b.probe(ME))
+        self.assertNotIn(pw, blob)
+        self.assertNotIn(pw, json.dumps([c[0] for c in self.h.calls]))

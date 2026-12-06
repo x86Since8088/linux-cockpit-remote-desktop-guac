@@ -18,12 +18,15 @@ Environment=EDY_RDP_SELKIES_START=@LIBEXEC@/edy-rdp-selkies-start
 EnvironmentFile=@ENV_FILE@
 EnvironmentFile=-@INSTALL_PATH@/venv.env
 ExecStart=/usr/bin/env ${EDY_RDP_PYTHON} @LIBEXEC@/edy_rdp_selkies_broker.py --log-level ${EDY_RDP_LOG_LEVEL}
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+# CHOWN/FOWNER/FSETID/AUDIT_WRITE: only for the companion-account provisioning (useradd -m, chpasswd, the shared folder)
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_AUDIT_WRITE
 NoNewPrivileges=yes
 ProtectSystem=strict
 # read-only, not yes: ProtectHome=yes would hide /run/user, where the sockets are
 ProtectHome=read-only
-ReadWritePaths=/run/edy-rdp /run/edy-rdp-selkies-secret /var/lib/edy-rdp-selkies
+# Companion provisioning (useradd/chpasswd, /etc/edy-rdp/companions, sshd drop-in, AccountsService, ~/Remote-Shared) also
+# writes /etc, /home, /var/lib/AccountsService, /var/log/lastlog and /var/mail.
+ReadWritePaths=/run/edy-rdp /run/edy-rdp-selkies-secret /var/lib/edy-rdp-selkies /etc /home -/var/lib/AccountsService -/var/log -/var/mail -/var/spool/mail
 # root-only upstream password files (0755 dir, kept across a broker restart: a running desktop still needs its file)
 RuntimeDirectory=edy-rdp-selkies-secret
 RuntimeDirectoryMode=0755

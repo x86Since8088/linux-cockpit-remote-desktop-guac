@@ -47,6 +47,7 @@
 
 import base64
 import collections
+import grp
 import hashlib
 import hmac
 import json
@@ -62,6 +63,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 log = logging.getLogger("edy-rdp-selkies-broker")
 
@@ -79,6 +81,15 @@ USER_UNIT = "edy-rdp-selkies.service"       # a USER unit, run in the user's own
 DEFAULT_TASKS_MAX = "16384"
 BASIC_USER = "edy"
 RELAY_USER = "edy-relay"
+MODES = ("login", "companion")              # desktop modes: the user's own login, or the separate companion account
+COMPANION_SUFFIX = "-selkies"
+COMPANION_FILE = "/etc/edy-rdp/companions"                  # root 0644: "<uid> <companion-uid> <companion-name>"
+COMPANION_DISABLED_FILE = "/etc/edy-rdp/companions.disabled"  # same format: disabled companions that may be re-enabled
+COMPANION_NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]*\Z")
+COMPANION_GPU_GROUPS = ("render", "video")
+# A companion must never be a member of these, and a user whose MAIN group is one of them cannot have a companion.
+COMPANION_FORBIDDEN_GROUPS = ("root", "sudo", "adm", "wheel", "admin", "shadow", "disk", "docker", "lxd", "cockpit-guac-rdp")
+SHARED_NAME = "Remote-Shared"
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
 _PROTO_RE = re.compile(r"^[A-Za-z0-9_.=+/, -]{0,512}\Z")      # no CR, LF or other control bytes
 _CLIENT_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}\Z")             # a page's random, NON-secret id (supersede detection)
@@ -187,6 +198,18 @@ class Config:
         self.uid_min, self.uid_max = login_defs_range()
         self.relay_uid = relay_uid()
         self.getpwuid = pwd.getpwuid
+        self.getpwnam = pwd.getpwnam
+        self.getgrnam = grp.getgrnam
+        self.getgrgid = grp.getgrgid
+        self.getgrouplist = os.getgrouplist
+        self.companions_file = COMPANION_FILE
+        self.companions_disabled_file = COMPANION_DISABLED_FILE
+        self.accounts_dir = "/var/lib/AccountsService/users"
+        self.sshd_config = "/etc/ssh/sshd_config"
+        self.sshd_dir = "/etc/ssh/sshd_config.d"
+        self.broker_socket = "/run/edy-rdp/selkies.sock"   # main() sets the real one; the companion gets an ACL on it
+        self.companion_interval = 5.0   # minimum seconds between companion-enable requests of one uid
+        self.forbidden_groups = COMPANION_FORBIDDEN_GROUPS
         self.__dict__.update(kw)
 
     def uid_ok(self, uid):
@@ -445,12 +468,482 @@ class Systemd:
             pass
 
 
-class Session:
-    """One running Selkies desktop (a unit invocation) of one uid."""
-    __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public")
+# --------------------------------------------------------------------------- companion accounts
 
-    def __init__(self, uid, gen, invocation, now, public):
+def companion_name_for(user_name):
+    """`<user>-selkies`, or None when the result is not a valid, <= 32 character account name."""
+    if not isinstance(user_name, str):
+        return None
+    n = user_name + COMPANION_SUFFIX
+    return n if len(n) <= 32 and COMPANION_NAME_RE.match(n) else None
+
+
+def read_mapping(path, owner_uid=0):
+    """{uid: (companion_uid, name)} from a mapping file. The file is trusted only when it is a regular file
+    owned by `owner_uid` (root) and not group/other writable; anything else reads as EMPTY. Malformed lines,
+    duplicates and self-mappings are ignored."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or st.st_uid != owner_uid:
+            log.warning("ignoring %s: wrong owner or mode", path)
+            return {}
+        text = os.read(fd, 1 << 20).decode("utf-8", "replace")
+    finally:
+        os.close(fd)
+    out, seen = {}, set()
+    for line in text.splitlines():
+        p = line.split()
+        if len(p) != 3 or p[0].startswith("#") or not (p[0].isdigit() and p[1].isdigit()) \
+           or not COMPANION_NAME_RE.match(p[2]) or len(p[2]) > 32:
+            continue
+        u, c = int(p[0]), int(p[1])
+        if u == c or u in out or c in seen:
+            continue
+        out[u] = (c, p[2])
+        seen.add(c)
+    return out
+
+
+def write_mapping(path, entries):
+    """Atomically replace the mapping file (root, 0644): temp file in the same directory, fsync, rename."""
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    body = "# edy-rdp Selkies companion accounts: <uid> <companion-uid> <companion-name>\n" + "".join(
+        "%d %d %s\n" % (u, c, n) for u, (c, n) in sorted(entries.items()))
+    tmp = "%s.new.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    try:
+        os.fchmod(fd, 0o644)
+        os.write(fd, body.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def _atomic_write(path, text, mode):
+    tmp = "%s.new.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+class Companions:
+    """The companion accounts: names, the mapping files, provisioning. Every program it runs goes through
+    self._run and every ownership change through _fchown/_lchown, so tests run unprivileged with fakes.
+    A companion is created ONLY by enable() (a broker op from the Cockpit Remote Desktop UI). Its password is
+    random, generated here with `secrets`, handed to chpasswd on stdin and then forgotten: it is never logged,
+    stored, returned or placed in an argument list."""
+
+    def __init__(self, cfg, run=None):
+        self.cfg = cfg
+        self._lock = threading.RLock()
+        self._run_fn = run
+        self.last_home_link = "skipped"
+
+    # -- the only places that run programs / change owners --------------------------------------
+    def _run(self, argv, input=None, timeout=60):
+        if self._run_fn is not None:
+            return self._run_fn(argv, input=input, timeout=timeout)
+        return subprocess.run(argv, input=input, capture_output=True, text=True, timeout=timeout)
+
+    def _ok(self, argv, input=None, timeout=60):
+        try:
+            return self._run(argv, input=input, timeout=timeout).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _fchown(self, fd, uid, gid):
+        os.fchown(fd, uid, gid)
+
+    def _lchown(self, path, uid, gid):
+        os.lchown(path, uid, gid)
+
+    # -- mapping files ----------------------------------------------------------------------------
+    def _active(self):
+        return read_mapping(self.cfg.companions_file, self.cfg.secret_uid)
+
+    def _disabled(self):
+        return read_mapping(self.cfg.companions_disabled_file, self.cfg.secret_uid)
+
+    def _live(self, ent):
+        """The mapped (uid, name) entry only while the account still exists under that name and uid."""
+        try:
+            pw = self.cfg.getpwnam(ent[1])
+        except KeyError:
+            return False
+        return pw.pw_uid == ent[0] and self.cfg.uid_ok(ent[0])
+
+    def active_for(self, uid):
+        """(companion_uid, name) of the ENABLED companion mapped to `uid`, or None."""
+        ent = self._active().get(uid)
+        return ent if ent and self._live(ent) else None
+
+    def owner_of(self, cuid):
+        """The real user a companion account belongs to (it must be mapped and enabled), else None."""
+        for u, ent in self._active().items():
+            if ent[0] == cuid and self._live(ent):
+                return u
+        return None
+
+    # -- status ------------------------------------------------------------------------------------
+    def _user(self, uid):
+        try:
+            pw = self.cfg.getpwuid(uid)
+        except KeyError:
+            return None, None
+        return pw, companion_name_for(pw.pw_name)
+
+    def main_group(self, pw):
+        try:
+            return self.cfg.getgrgid(pw.pw_gid).gr_name
+        except KeyError:
+            return None
+
+    def shared_path(self, pw):
+        return os.path.join(pw.pw_dir, SHARED_NAME)
+
+    def status(self, uid):
+        pw, name = self._user(uid)
+        out = {"ok": True, "exists": False, "name": name, "uid": None, "mapped": False, "shared_dir": None,
+               "group": self.main_group(pw) if pw else None, "disabled": False, "collision": False}
+        if pw is None or name is None:
+            out["reason"] = "bad-name"
+            return out
+        try:
+            cpw = self.cfg.getpwnam(name)
+            out["exists"], out["uid"] = True, cpw.pw_uid
+        except KeyError:
+            cpw = None
+        act, dis = self._active().get(uid), self._disabled().get(uid)
+        if cpw is not None:
+            out["mapped"] = bool(act and act == (cpw.pw_uid, name))
+            out["disabled"] = bool(dis and dis == (cpw.pw_uid, name) and not out["mapped"])
+            out["collision"] = not out["mapped"] and not out["disabled"]
+        sp = self.shared_path(pw)
+        try:
+            if stat.S_ISDIR(os.lstat(sp).st_mode):
+                out["shared_dir"] = sp
+        except OSError:
+            pass
+        return out
+
+    # -- enable ------------------------------------------------------------------------------------
+    def _groups_of(self, name, gid):
+        names = set()
+        try:
+            for g in self.cfg.getgrouplist(name, gid):
+                try:
+                    names.add(self.cfg.getgrgid(g).gr_name)
+                except KeyError:
+                    pass
+        except OSError:
+            pass
+        return names
+
+    def _forbidden(self):
+        return set(self.cfg.forbidden_groups) | {self.cfg.admin_group}
+
+    def enable(self, uid):
+        """Provision (idempotently) and map the companion of `uid`. Returns {"ok": True, ...status, "steps": {...}}
+        or {"ok": False, "error": <code>}. Steps that are optional (AccountsService, sshd, shared folder) are
+        reported, never fatal."""
+        with self._lock:
+            pw, name = self._user(uid)
+            if pw is None or name is None:
+                return {"ok": False, "error": "bad-name"}
+            mg = self.main_group(pw)
+            if mg is None or pw.pw_gid == 0 or pw.pw_gid < self.cfg.uid_min or mg in self._forbidden():
+                return {"ok": False, "error": "main-group-unsuitable"}
+            act, dis = self._active(), self._disabled()
+            mine = act.get(uid) or dis.get(uid)
+            was_disabled = uid not in act and uid in dis
+            try:
+                cpw = self.cfg.getpwnam(name)
+            except KeyError:
+                cpw = None
+            steps = {}
+            created = False
+            if cpw is not None:
+                # The name is taken. Only an account WE mapped for this very user may be used; never adopt.
+                if not mine or mine != (cpw.pw_uid, name) or not self.cfg.uid_ok(cpw.pw_uid):
+                    return {"ok": False, "error": "name-collision"}
+                bad = (self._groups_of(name, cpw.pw_gid) & self._forbidden())
+                if bad:
+                    return {"ok": False, "error": "unsafe-groups"}
+                steps["account"] = "exists"
+            else:
+                if mine:                                    # a stale entry: the account was deleted by hand
+                    act.pop(uid, None); dis.pop(uid, None)
+                groups = [mg] + [g for g in COMPANION_GPU_GROUPS if self._group_exists(g)]
+                if not self._ok(["useradd", "--create-home", "--user-group", "--shell", "/bin/bash",
+                                 "--comment", "Selkies companion of %s" % pw.pw_name,
+                                 "--groups", ",".join(groups), name]):
+                    return {"ok": False, "error": "useradd-failed"}
+                created = True
+                try:
+                    cpw = self.cfg.getpwnam(name)
+                    if cpw.pw_uid == uid or not self.cfg.uid_ok(cpw.pw_uid):
+                        raise ValueError("unusable uid")
+                    act[uid] = (cpw.pw_uid, name)
+                    write_mapping(self.cfg.companions_file, act)
+                except (KeyError, ValueError, OSError) as e:
+                    log.warning("companion for uid %d: mapping failed (%s), rolling back", uid, e)
+                    self._ok(["userdel", "--remove", name])
+                    return {"ok": False, "error": "mapping-failed"}
+                steps["account"] = "created"
+            if not created:
+                self._ok(["usermod", "--append", "--groups",
+                          ",".join([mg] + [g for g in COMPANION_GPU_GROUPS if self._group_exists(g)]), name])
+            if created or was_disabled:
+                # random password, never shown: stdin only
+                pwd_ = secrets.token_urlsafe(32)
+                ok = self._ok(["chpasswd"], input="%s:%s\n" % (name, pwd_))
+                pwd_ = None
+                if not ok:
+                    if created:
+                        act.pop(uid, None)
+                        try:
+                            write_mapping(self.cfg.companions_file, act)
+                        except OSError:
+                            pass
+                        self._ok(["userdel", "--remove", name])
+                    return {"ok": False, "error": "chpasswd-failed"}
+                steps["password"] = "randomized"
+                if was_disabled:
+                    self._ok(["usermod", "--unlock", name])
+                    act[uid] = dis.pop(uid)
+                    try:
+                        write_mapping(self.cfg.companions_file, act)
+                        write_mapping(self.cfg.companions_disabled_file, dis)
+                    except OSError:
+                        return {"ok": False, "error": "mapping-failed"}
+            steps["accountsservice"] = self._hide_from_greeter(name)
+            steps["ssh"] = self._ssh_deny()
+            steps["shared"], steps["link"] = self._shared_folder(uid, pw, mg, name)
+            steps["home_link"] = getattr(self, "last_home_link", "skipped")
+            out = self.status(uid)
+            out["created"] = created
+            out["steps"] = steps
+            return out
+
+    def _group_exists(self, g):
+        try:
+            self.cfg.getgrnam(g)
+            return True
+        except KeyError:
+            return False
+
+    def _hide_from_greeter(self, name):
+        d = self.cfg.accounts_dir
+        if not os.path.isdir(d):
+            return "skipped: no AccountsService directory"
+        try:
+            _atomic_write(os.path.join(d, name), "[User]\nSystemAccount=true\n", 0o600)
+        except OSError as e:
+            return "skipped: %s" % e.strerror
+        return "ok"
+
+    def _sshd_includes_dropins(self):
+        try:
+            with open(self.cfg.sshd_config) as fh:
+                for line in fh:
+                    t = line.strip()
+                    if t.startswith("Include") and "sshd_config.d" in t:
+                        return True
+        except OSError:
+            pass
+        return False
+
+    def _ssh_deny(self):
+        """DenyUsers for every companion (enabled or disabled), in a drop-in; only when the directory exists and is
+        included. `sshd -t` must pass: otherwise the previous state is restored and the step is skipped."""
+        d = self.cfg.sshd_dir
+        if not os.path.isdir(d):
+            return "skipped: no sshd_config.d"
+        if not self._sshd_includes_dropins():
+            return "skipped: sshd_config does not include sshd_config.d"
+        names = sorted({n for _, n in list(self._active().values()) + list(self._disabled().values())})
+        path = os.path.join(d, "00-edy-rdp-selkies-companions.conf")
+        try:
+            with open(path) as fh:
+                old = fh.read()
+        except OSError:
+            old = None
+        new = "# written by edy-rdp (Selkies companion accounts); do not edit\nDenyUsers %s\n" % " ".join(names)
+        if old == new:
+            return "ok"
+        try:
+            _atomic_write(path, new, 0o644)
+        except OSError as e:
+            return "skipped: %s" % e.strerror
+        if not self._ok(["sshd", "-t"]):
+            try:
+                if old is None:
+                    os.unlink(path)
+                else:
+                    _atomic_write(path, old, 0o644)
+            except OSError:
+                pass
+            return "skipped: sshd -t rejected it (rolled back)"
+        for svc in ("ssh", "sshd"):
+            if self._ok(["systemctl", "reload", svc], timeout=30):
+                break
+        return "ok"
+
+    def _shared_folder(self, uid, pw, group, cname):
+        """~/Remote-Shared (group = the user's main group, 2770, default ACL g::rwx), created only if missing, and a
+        symlink in the companion's home. The user's home itself is never chmod'ed. Returns (folder, link) step words."""
+        home = pw.pw_dir
+        try:
+            hst = os.lstat(home)
+            if not stat.S_ISDIR(hst.st_mode) or hst.st_uid != uid or not os.path.isabs(home):
+                return "skipped: home is not the user's own directory", "skipped"
+        except OSError:
+            return "skipped: no home directory", "skipped"
+        path = self.shared_path(pw)
+        step = "exists"
+        try:
+            try:
+                os.mkdir(path, 0o700)
+                made = True
+            except FileExistsError:
+                made = False
+            if made:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    self._fchown(fd, uid, pw.pw_gid)
+                    os.fchmod(fd, 0o2770)
+                    self._run_acl(fd)
+                finally:
+                    os.close(fd)
+                step = "created"
+            elif os.path.islink(path) or not os.path.isdir(path):
+                return "skipped: %s exists and is not a directory" % SHARED_NAME, "skipped"
+        except OSError as e:
+            return "skipped: %s" % (e.strerror or e), "skipped"
+        try:
+            cpw = self.cfg.getpwnam(cname)
+        except KeyError:
+            return step, "skipped: companion account not found"
+        link = self._link(cpw, os.path.join(cpw.pw_dir, SHARED_NAME), path)
+        self.last_home_link = self._link(cpw, os.path.join(cpw.pw_dir, "%s-home" % pw.pw_name), pw.pw_dir)
+        self._bookmarks(cpw, [(path, SHARED_NAME), (pw.pw_dir, "%s-home" % pw.pw_name)])
+        return step, link
+
+    def _link(self, cpw, link, target):
+        """A symlink owned by the companion. Never overwrites: anything already at `link` (other than the very same
+        link) is left alone and logged."""
+        try:
+            if os.path.islink(link) and os.readlink(link) == target:
+                return "exists"
+            if os.path.lexists(link):
+                log.warning("companion %s: %s already exists, left alone", cpw.pw_name, link)
+                return "skipped: %s already exists in the companion home" % os.path.basename(link)
+            os.symlink(target, link)
+            self._lchown(link, cpw.pw_uid, cpw.pw_gid)
+            return "created"
+        except OSError as e:
+            return "skipped: %s" % (e.strerror or e)
+
+    def _bookmarks(self, cpw, items):
+        """GTK bookmarks (file pickers, file managers) for the companion's links; a line is added only if missing."""
+        d = os.path.join(cpw.pw_dir, ".config", "gtk-3.0")
+        f = os.path.join(d, "bookmarks")
+        try:
+            if os.path.islink(d) or os.path.islink(f):
+                return
+            os.makedirs(d, mode=0o755, exist_ok=True)
+            for p in (os.path.join(cpw.pw_dir, ".config"), d):
+                if os.stat(p).st_uid == 0:                         # created by us as root: hand it to the companion
+                    self._lchown(p, cpw.pw_uid, cpw.pw_gid)
+            try:
+                with open(f) as fh:
+                    cur = fh.read()
+            except FileNotFoundError:
+                cur = ""
+            add = ""
+            for target, label in items:
+                line = "file://%s %s" % (urllib.parse.quote(target), label)
+                if not any(l.split(" ")[0] == line.split(" ")[0] for l in cur.splitlines()):
+                    add += line + "\n"
+            if add:
+                if cur and not cur.endswith("\n"):
+                    cur += "\n"
+                _atomic_write(f, cur + add, 0o644)
+                self._lchown(f, cpw.pw_uid, cpw.pw_gid)
+        except OSError as e:
+            log.warning("companion %s: bookmarks skipped: %s", cpw.pw_name, e)
+
+    def _run_acl(self, fd):
+        """Default ACL g::rwx on the folder, addressed through the open descriptor (no path race)."""
+        try:
+            r = subprocess.run(["setfacl", "-d", "-m", "g::rwx", "/proc/self/fd/%d" % fd], capture_output=True,
+                               text=True, timeout=30, pass_fds=(fd,)) if self._run_fn is None else \
+                self._run_fn(["setfacl", "-d", "-m", "g::rwx", "/proc/self/fd/%d" % fd], input=None, timeout=30)
+            if r.returncode != 0:
+                log.warning("setfacl on the shared folder failed")
+        except (OSError, subprocess.SubprocessError):
+            log.warning("setfacl on the shared folder failed")
+
+    # -- the broker's own socket: the companion may use it for `list`/`stop` (Log off), nothing else ----------
+    def grant_broker_access(self, cuid):
+        """The companion is NOT in the cockpit-guac-rdp group (it never may be), so the socket group does not let it
+        in. An ACL for that ONE uid does: traverse /run/edy-rdp, rw on the socket. The broker still limits a
+        companion caller to list/stop of its own desktop."""
+        sock = self.cfg.broker_socket
+        ok = self._ok(["setfacl", "-m", "u:%d:x" % cuid, os.path.dirname(sock)], timeout=15)
+        ok = self._ok(["setfacl", "-m", "u:%d:rw" % cuid, sock], timeout=15) and ok
+        if not ok:
+            log.warning("could not grant companion uid %d access to the broker socket (Log off will not work)", cuid)
+        return ok
+
+    def revoke_broker_access(self, cuid):
+        sock = self.cfg.broker_socket
+        self._ok(["setfacl", "-x", "u:%d" % cuid, sock], timeout=15)
+        self._ok(["setfacl", "-x", "u:%d" % cuid, os.path.dirname(sock)], timeout=15)
+
+    # -- disable -----------------------------------------------------------------------------------
+    def disable(self, uid):
+        """Lock the password and move the mapping to the disabled file. The account and its home are KEPT."""
+        with self._lock:
+            act, dis = self._active(), self._disabled()
+            ent = act.get(uid)
+            if ent is None:
+                if uid in dis:
+                    return {"ok": True, "already": True}
+                return {"ok": False, "error": "not-mapped"}
+            self._ok(["usermod", "--lock", ent[1]])
+            self.revoke_broker_access(ent[0])
+            act.pop(uid)
+            dis[uid] = ent
+            try:
+                write_mapping(self.cfg.companions_disabled_file, dis)
+                write_mapping(self.cfg.companions_file, act)
+            except OSError:
+                return {"ok": False, "error": "mapping-failed"}
+            return {"ok": True, "already": False}
+
+
+class Session:
+    """One running Selkies desktop (a unit invocation) of one owner and mode."""
+    __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public", "mode", "run_uid")
+
+    def __init__(self, uid, gen, invocation, now, public, mode="login", run_uid=None):
+        # uid = the OWNER (the real user who asked); run_uid = the account the desktop runs as
+        # (the same uid in "login" mode, the companion's uid in "companion" mode).
         self.uid, self.gen, self.invocation = uid, gen, invocation
+        self.mode = mode
+        self.run_uid = uid if run_uid is None else run_uid
         self.started = self.last_active = now
         self.public = public
 
@@ -515,9 +1008,10 @@ class Broker:
     """All policy, no sockets: every method takes the PEER (uid, bridge) the transport
     layer read from SO_PEERCRED, so every rule is unit-testable."""
 
-    def __init__(self, cfg, sysd=None, now=time.time, secret=None, alive=None, audit_fn=None):
+    def __init__(self, cfg, sysd=None, now=time.time, secret=None, alive=None, audit_fn=None, companions=None):
         self.cfg = cfg
         self.sysd = sysd or Systemd(cfg)
+        self.companions = companions or Companions(cfg)
         self.now = now
         self._secret = secret or secrets.token_bytes(32)     # in memory only
         self._alive = alive or (lambda bridge: bridge_identity(bridge[0]) == tuple(bridge))
@@ -525,7 +1019,7 @@ class Broker:
         self._lock = threading.RLock()
         self._start_locks = collections.defaultdict(threading.Lock)
         self.sessions = {}      # gen -> Session
-        self.by_uid = {}        # uid -> gen
+        self.by_uid = {}        # (owner uid, mode) -> gen: one desktop per user and mode
         self.handles = {}       # HMAC(handle) -> {"uid", "gen"}
         self.keys = {}          # HMAC(key)    -> {"uid", "hsh", "gen", "bridge", "exp"}
         self.streams = []       # reserved + live Stream objects
@@ -533,6 +1027,7 @@ class Broker:
         self._locked_until = {}
         self._issues = collections.defaultdict(collections.deque)
         self._last_start = {}
+        self._last_companion = {}
         self._probe_cache = None
 
     # -- primitives ----------------------------------------------------------
@@ -622,60 +1117,75 @@ class Broker:
         elif self.cfg.limits_error:
             reason = "bad-limit-settings"
         with self._lock:
-            gen = self.by_uid.get(uid)
-            live = bool(gen and gen in self.sessions)
+            lives = {m: bool(self.by_uid.get((uid, m)) in self.sessions) for m in MODES}
+        comp = self.companions.active_for(uid)
         return {"ok": True, "installed": ver is not None, "version": ver, "client": cver,
                 "pinned": PINNED_VERSION, "usable": reason is None, "reason": reason,
-                "ttl": int(self.cfg.key_ttl), "session": live}
+                "ttl": int(self.cfg.key_ttl), "session": lives["login"], "sessions": lives,
+                "modes": {"login": {"available": True, "reason": None},
+                          "companion": {"available": comp is not None,
+                                        "reason": None if comp else "no-companion"}}}
 
     # -- session lifecycle ---------------------------------------------------
-    def start(self, uid):
-        """Start (idempotently) the caller's own Selkies unit and mint a session handle."""
+    def start(self, uid, mode="login"):
+        """Start (idempotently) the caller's own Selkies unit and mint a session handle. mode "login" runs it as
+        the caller; "companion" runs it as the caller's mapped companion account (one desktop per user and mode)."""
+        if mode not in MODES:
+            return self._fail(uid, "start", why="mode")
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "start", why="uid-policy")
+        run_uid = uid
+        if mode == "companion":
+            comp = self.companions.active_for(uid)
+            if comp is None:
+                self.audit("start", uid, "unavailable", reason="no-companion", mode=mode)
+                return {"ok": False, "error": "unavailable", "reason": "no-companion"}
+            run_uid = comp[0]
         with self._lock:
             if self._locked(uid):
                 return dict(DENIED)
-            last = self._last_start.get(uid)
+            last = self._last_start.get((uid, mode))
             if last is not None and self.now() - last < self.cfg.start_interval:
                 self.audit("start", uid, "unavailable", reason="throttled")
                 return {"ok": False, "error": "unavailable", "reason": "throttled"}
-            self._last_start[uid] = self.now()
+            self._last_start[(uid, mode)] = self.now()
         pr = self.probe(uid)
         if not pr.get("usable"):
             self.audit("start", uid, "unavailable", reason=pr.get("reason"))
             return {"ok": False, "error": "unavailable", "reason": pr.get("reason")}
-        with self._start_locks[uid]:
-            active, inv = self.sysd.state(uid)
+        with self._start_locks[run_uid]:
+            active, inv = self.sysd.state(run_uid)
             if not active:
-                if not self.sysd.start(uid):
+                if mode == "companion":
+                    self.companions.grant_broker_access(run_uid)   # so its Log off button can reach us
+                if not self.sysd.start(run_uid):
                     self.audit("start", uid, "unavailable", reason="start-failed")
                     return {"ok": False, "error": "unavailable", "reason": "start-failed"}
-                ready = self._wait_ready(uid)                   # the socket first: state() is "the listener answers"
-                active, inv = self.sysd.state(uid)
+                ready = self._wait_ready(run_uid)               # the socket first: state() is "the listener answers"
+                active, inv = self.sysd.state(run_uid)
                 if not ready or not active:
-                    self.sysd.stop(uid)
+                    self.sysd.stop(run_uid)
                     self.audit("start", uid, "unavailable", reason="not-ready")
                     return {"ok": False, "error": "unavailable", "reason": "not-ready"}
             with self._lock:
-                gen_old = self.by_uid.get(uid)
+                gen_old = self.by_uid.get((uid, mode))
                 sess = self.sessions.get(gen_old) if gen_old else None
                 if sess and sess.invocation != inv:     # the unit restarted: nothing of the old one survives
                     self._end_locked(sess, "restarted")
                     sess = None
                 if sess is None:
                     gen = base64.urlsafe_b64encode(os.urandom(12)).decode()
-                    sess = Session(uid, gen, inv, self.now(), self._public(gen))
+                    sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid)
                     self.sessions[gen] = sess
-                    self.by_uid[uid] = gen
+                    self.by_uid[(uid, mode)] = gen
                 handle = secrets.token_urlsafe(32)
                 self.handles[self.H(handle)] = {"uid": uid, "gen": sess.gen}
                 mine = [h for h, v in self.handles.items() if v["uid"] == uid]
                 for h in mine[:-self.cfg.max_handles_per_uid]:
                     self._drop_handle_locked(h)
                 sess.last_active = self.now()
-            self.audit("start", uid, "ok", pub=sess.public)
-            return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl)}
+            self.audit("start", uid, "ok", pub=sess.public, mode=mode)
+            return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode}
 
     def _wait_ready(self, uid):
         path = sock_path(self.cfg, uid)
@@ -696,9 +1206,10 @@ class Broker:
             time.sleep(0.4)
         return False
 
-    def stop(self, uid, session=None, public=None, admin=False):
+    def stop(self, uid, session=None, public=None, admin=False, as_companion=False):
         """End a session: by the secret handle (its owner) or by public handle (owner or admin).
-        A failed stop is audited but does not count toward the lockout."""
+        A failed stop is audited but does not count toward the lockout. `as_companion`: the caller IS a companion
+        account (the Log off button inside its desktop): it may stop ONLY the companion-mode desktop it runs."""
         with self._lock:
             if self._locked(uid):
                 return dict(DENIED)
@@ -709,11 +1220,16 @@ class Broker:
                     sess = self.sessions.get(rec["gen"])
             elif session is None and isinstance(public, str):
                 for s in self.sessions.values():
-                    if _ct_eq(s.public, public) and (admin or s.uid == uid):
+                    if not _ct_eq(s.public, public):
+                        continue
+                    if as_companion:
+                        if s.mode == "companion" and s.run_uid == uid:
+                            sess = s
+                    elif admin or s.uid == uid:
                         sess = s
             if sess is None:
                 return self._fail(uid, "stop", count=False)
-            who = sess.uid
+            who = sess.run_uid
         with self._start_locks[who]:
             with self._lock:
                 if self.sessions.get(sess.gen) is sess:
@@ -734,13 +1250,14 @@ class Broker:
         self.audit("revoke", uid, "ok", pub=sess.public, bridge=bridge[0])
         return {"ok": True}
 
-    def list(self, uid, admin):
+    def list(self, uid, admin, companion=False):
         with self._lock:
             now = self.now()
             rows = []
             for s in self.sessions.values():
-                if admin or s.uid == uid:
-                    rows.append({"public": s.public, "uid": s.uid, "since": int(s.started),
+                if admin or s.uid == uid or (companion and s.run_uid == uid and s.mode == "companion"):
+                    rows.append({"public": s.public, "uid": s.uid, "run_uid": s.run_uid, "mode": s.mode,
+                                 "since": int(s.started),
                                  "streams": sum(1 for x in self.streams if x.gen == s.gen and x.active and not x.closed),
                                  "idle": int(now - s.last_active)})
         return {"ok": True, "sessions": rows}
@@ -753,8 +1270,8 @@ class Broker:
     def _end_locked(self, sess, why):
         """Revoke every handle, key and stream (reserved or live) of one session."""
         self.sessions.pop(sess.gen, None)
-        if self.by_uid.get(sess.uid) == sess.gen:
-            self.by_uid.pop(sess.uid, None)
+        if self.by_uid.get((sess.uid, sess.mode)) == sess.gen:
+            self.by_uid.pop((sess.uid, sess.mode), None)
         for hh in [h for h, v in self.handles.items() if v["gen"] == sess.gen]:
             self._drop_handle_locked(hh)
         for kh in [k for k, v in self.keys.items() if v["gen"] == sess.gen]:
@@ -763,6 +1280,54 @@ class Broker:
             st.close()
         self.streams = [s for s in self.streams if not s.closed]
         self.audit("session-end", sess.uid, "ok", pub=sess.public, why=why)
+
+    # -- companion account (owner-keyed by SO_PEERCRED; a user can only act on their OWN companion) -----------
+    # ADMIN GATE: none beyond the broker's uid policy (cockpit-guac-rdp member, real login account). The
+    # "Proving administrator mode" proof lives in the relay's in-memory token table, which the broker cannot
+    # verify; no new scheme was invented. See docs/SELKIES.md, "Separate account".
+    def companion_status(self, uid):
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "companion-status", count=False, why="uid-policy")
+        return self.companions.status(uid)
+
+    def companion_enable(self, uid):
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "companion-enable", why="uid-policy")
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+            last = self._last_companion.get(uid)
+            if last is not None and self.now() - last < self.cfg.companion_interval:
+                return {"ok": False, "error": "unavailable", "reason": "throttled"}
+            self._last_companion[uid] = self.now()
+        r = self.companions.enable(uid)
+        if r.get("ok"):
+            self.audit("companion-enable", uid, "ok", name=r.get("name"), created=r.get("created"))
+        else:
+            self.audit("companion-enable", uid, "refused", reason=r.get("error"))
+        return r
+
+    def companion_disable(self, uid):
+        """Stop the caller's companion desktop, lock the password, unmap. The account and its home are KEPT."""
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "companion-disable", why="uid-policy")
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+        comp = self.companions.active_for(uid)
+        if comp is not None:
+            cuid = comp[0]
+            with self._start_locks[cuid]:
+                with self._lock:
+                    sess = self.sessions.get(self.by_uid.get((uid, "companion")))
+                    if sess:
+                        self._end_locked(sess, "disabled")
+                self.sysd.stop(cuid)
+        r = self.companions.disable(uid)
+        self.audit("companion-disable", uid, "ok" if r.get("ok") else "refused", reason=r.get("error"))
+        if r.get("ok"):
+            r = dict(r, **self.companions.status(uid))
+        return r
 
     # -- keys ----------------------------------------------------------------
     def _mint_locked(self, uid, hsh, gen, bridge):
@@ -774,7 +1339,7 @@ class Broker:
             self.keys.pop(k, None)
         return key, exp
 
-    def issue(self, uid, bridge, session):
+    def issue(self, uid, bridge, session, mode=None):
         with self._lock:
             if self._locked(uid):
                 return dict(DENIED)
@@ -782,6 +1347,8 @@ class Broker:
             rec = self.handles.get(hh)
             sess = self.sessions.get(rec["gen"]) if rec else None
             ok = bool(rec and sess) and _ct_eq(rec["uid"], uid) and _ct_eq(sess.uid, uid)
+            if ok and mode is not None and sess.mode != mode:
+                ok = False
             if not ok:
                 return self._fail(uid, "issue")
             if not self._issue_rate_ok(uid):
@@ -819,7 +1386,7 @@ class Broker:
         self.audit("renew", uid, "ok", pub=sess.public, bridge=bridge[0])
         return {"ok": True, "key": nkey, "exp": exp, "ttl": int(self.cfg.key_ttl)}
 
-    def check_attach(self, uid, bridge, key, path, protocols, client=None):
+    def check_attach(self, uid, bridge, key, path, protocols, client=None, mode=None):
         """The ONLY place a key's expiry is checked. On success the stream slot is RESERVED here,
         under the same lock: returns (session, stream, None); else (None, None, denied).
 
@@ -833,7 +1400,8 @@ class Broker:
                 return None, None, dict(DENIED)
             rec, sess = self._lookup_locked(key, uid, bridge)
             if rec is None or not isinstance(path, str) or not _PATH_RE.match(path) \
-               or not isinstance(protocols or "", str) or not _PROTO_RE.match(protocols or ""):
+               or not isinstance(protocols or "", str) or not _PROTO_RE.match(protocols or "") \
+               or (mode is not None and sess.mode != mode):
                 return None, None, self._fail(uid, "attach")
             if sum(1 for s in self.streams if s.uid == uid and not s.closed) >= self.cfg.max_streams_per_uid:
                 return None, None, self._fail(uid, "attach", why="stream-limit")
@@ -897,7 +1465,7 @@ class Broker:
             self.streams = [s for s in self.streams if not s.closed]
             sessions = list(self.sessions.values())
         for s in sessions:
-            active, inv = self.sysd.state(s.uid)
+            active, inv = self.sysd.state(s.run_uid)
             with self._lock:
                 if s.gen not in self.sessions:
                     continue
@@ -911,14 +1479,14 @@ class Broker:
                     continue
             # idle: stop it UNDER the uid's start lock and re-check, so a start() that mints a new handle
             # between the check above and the stop below cannot have its unit killed from under it
-            with self._start_locks[s.uid]:
+            with self._start_locks[s.run_uid]:
                 with self._lock:
                     cur = self.sessions.get(s.gen)
                     if cur is not s or any(x.gen == s.gen and not x.closed for x in self.streams) \
                        or self.now() - s.last_active < self.cfg.idle_ttl:
                         continue
                     self._end_locked(s, "idle")
-                self.sysd.stop(s.uid)
+                self.sysd.stop(s.run_uid)
 
 
 # --------------------------------------------------------------------------- transport
@@ -1146,12 +1714,29 @@ class Server:
 
     def _dispatch(self, op, uid, bridge, req):
         b = self.b
+        mode = req.get("mode")
+        if mode is not None and mode not in MODES:
+            return dict(DENIED)
+        if b.companions.owner_of(uid) is not None:
+            # The caller IS a companion account (the Log off button in its own desktop): list and stop of the
+            # companion desktop it runs, nothing else.
+            if op == "list":
+                return b.list(uid, False, companion=True)
+            if op == "stop" and "session" not in req:
+                return b.stop(uid, public=req.get("public"), as_companion=True)
+            return dict(DENIED)
         if op == "probe":
             return b.probe(uid)
+        if op == "companion-status":
+            return b.companion_status(uid)
+        if op == "companion-enable":
+            return b.companion_enable(uid)
+        if op == "companion-disable":
+            return b.companion_disable(uid)
         if op == "start":
-            return b.start(uid)
+            return b.start(uid, mode or "login")
         if op == "issue":
-            return b.issue(uid, bridge, req.get("session"))
+            return b.issue(uid, bridge, req.get("session"), mode)
         if op == "renew":
             return b.renew(uid, bridge, req.get("key"))
         if op == "revoke":
@@ -1166,7 +1751,7 @@ class Server:
     def _attach(self, conn, uid, bridge, req):
         b = self.b
         sess, st, denied = b.check_attach(uid, bridge, req.get("key"), req.get("path"), req.get("protocols"),
-                                          req.get("client"))
+                                          req.get("client"), req.get("mode") if req.get("mode") in MODES else None)
         if denied:
             ctrl(conn, denied)
             return
@@ -1226,15 +1811,15 @@ class Server:
 
     def _upstream(self, sess, path, protocols):
         cfg = self.b.cfg
-        sock_path_ = sock_path(cfg, sess.uid)
-        pw = _read_secret(os.path.join(cfg.secret_dir, "%d.pw" % sess.uid), cfg.secret_uid)
+        sock_path_ = sock_path(cfg, sess.run_uid)
+        pw = _read_secret(os.path.join(cfg.secret_dir, "%d.pw" % sess.run_uid), cfg.secret_uid)
         if os.path.islink(sock_path_) or not stat.S_ISSOCK(os.lstat(sock_path_).st_mode):
             raise ValueError("not a socket")
         up = socket.socket(socket.AF_UNIX)
         try:
             up.settimeout(15)
             up.connect(sock_path_)
-            verify_upstream_peer(up, sess.uid)                  # BEFORE a single byte (the password) is sent
+            verify_upstream_peer(up, sess.run_uid)              # BEFORE a single byte (the password) is sent
             key = base64.b64encode(os.urandom(16)).decode()
             auth = base64.b64encode((BASIC_USER + ":" + pw).encode()).decode()
             req = ("GET %s HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -1329,6 +1914,7 @@ def main(argv=None):
     logging.basicConfig(level=getattr(logging, a.log_level.upper(), logging.INFO),
                         format="%(levelname)s %(name)s %(message)s", stream=sys.stderr)
     cfg = Config.from_env()
+    cfg.broker_socket = a.socket
     broker = Broker(cfg)
     log.info("selkies broker up: key ttl %ds, idle ttl %ds, uid range %d-%d, relay uid %s, selkies %s",
              cfg.key_ttl, cfg.idle_ttl, cfg.uid_min, cfg.uid_max, cfg.relay_uid,
