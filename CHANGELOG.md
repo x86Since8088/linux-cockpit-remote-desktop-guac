@@ -1,3 +1,20 @@
+## 1.13.4.20261206 - 2026-12-06
+
+- **Fullscreen scroll lock.** While any plugin element is fullscreen (Guacamole display or Selkies frame, main page or pop-out, `fullscreenchange`
+  and the webkit event, also when already fullscreen at load) `html` and `body` carry the class `fs-noscroll` (`overflow: hidden`) and wheel and
+  page keys no longer scroll the outer page; leaving fullscreen removes the class (nothing inline is overwritten).
+- **Capture mouse button** next to every Fullscreen button (main bar, pop-outs, Selkies bar): Pointer Lock with `unadjustedMovement` where
+  supported. Selkies: the page posts to the sandboxed frame, whose shell locks the client's input element (sandbox gains `allow-pointer-lock`;
+  `allow="pointer-lock"` is not a Chromium feature and is not set); a page click forwarded by postMessage satisfies Chromium's activation rule,
+  and an in-frame "Click to capture the mouse" overlay covers refusals. Guacamole: relative motion (`movementX/Y`) is fed to the display while locked.
+  Toast: "Mouse captured for fullscreen app support — press and hold Esc to release the mouse".
+- **Auto capture in Selkies fullscreen** when the remote cursor is hidden (the only grab signal Selkies sends: a `cursor,` message without an
+  image), debounced and edge-triggered. Heuristic; Guacamole has no such signal.
+- **Esc.** Keyboard Lock (`keyboard.lock(["Escape"])`) is refused inside Cockpit's iframe and the Selkies iframe, so press-and-hold Esc is not
+  available there: a plain Esc releases the lock (browser rule). A 1.5 s Esc-hold timer is in place for when the key does reach us.
+- Tests: `tests/js/fullscreen_capture.test.js` (scroll-lock save/restore, Esc-hold timing, relative motion, cursor-hidden auto-grab); the shell and
+  sandbox-token tests updated.
+
 ## 1.13.3.20261206 - 2026-12-06
 
 - **Selkies sound: the Opus decoder worker can load.** The client's Audio Decoder Worker (a blob: worker) `import()`s the libopus codec by

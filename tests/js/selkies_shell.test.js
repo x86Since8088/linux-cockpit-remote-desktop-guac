@@ -93,7 +93,7 @@ test("the page frames the client sandboxed WITHOUT allow-same-origin, and expose
     const m = ui.match(/setAttribute\("sandbox", "([^"]*)"\)/);
     assert.ok(m, "the iframe must be created with a sandbox attribute");
     const tokens = m[1].split(/\s+/);
-    assert.deepStrictEqual(tokens, ["allow-scripts"]);
+    assert.deepStrictEqual(tokens, ["allow-scripts", "allow-pointer-lock"]);   // pointer lock: Capture mouse + fullscreen auto-capture
     assert.ok(!tokens.includes("allow-same-origin") && !tokens.includes("allow-top-navigation"));
     assert.ok(!/global\.GuacSelkies\s*=/.test(ui), "no window.GuacSelkies facade any more");
     assert.ok(/ev\.source !== f\.contentWindow/.test(ui) && /ev\.origin !== "null"/.test(ui));

@@ -125,7 +125,7 @@ const decodeFrames = (frames) => frames.map((f) => {
         pwStat === "root:root" && acl.includes("user:alice:r--") && !acl.some((l) => /^group:[^:]/.test(l)) && /^group::---$/.test(acl.find((l) => l.startsWith("group::")) || ""), pwStat + " " + acl.join(" "));
 
     // ---- 3b. the frame is sandboxed and isolated from the page ----
-    check("the iframe is sandbox=\"allow-scripts\" with NO allow-same-origin", (await A.page.getAttribute("#selkies-frame", "sandbox")) === "allow-scripts");
+    check("the iframe is sandbox=\"allow-scripts allow-pointer-lock\" with NO allow-same-origin", (await A.page.getAttribute("#selkies-frame", "sandbox")) === "allow-scripts allow-pointer-lock");
     const inner = A.page.frames().find((f) => f.url().includes("guac-rdp-selkies"));
     const iso = await inner.evaluate(() => {
         const t = (f) => { try { return String(f()); } catch (e) { return e.name; } };
