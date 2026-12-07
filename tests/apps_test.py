@@ -232,6 +232,20 @@ class Launcher(unittest.TestCase):
         self.assertEqual(env["EDY_RDP_SELKIES_APP"], "ff")
         self.assertEqual(base["LANG"], "C", "the caller's mapping is not changed")
 
+    def test_the_x_cookie_is_copied_where_the_snap_profiles_allow_it(self):
+        with tempfile.TemporaryDirectory() as rt:
+            src = os.path.join(rt, "Xauthority")
+            open(src, "w").write("COOKIE")
+            env = {"XAUTHORITY": src, "XDG_RUNTIME_DIR": rt}
+            dst = self.x.private_xauth(env, "gimp")
+            self.assertEqual(dst, os.path.join(rt, "xauth_edy-rdp-selkies-app-gimp"))   # /run/user/<uid>/xauth_* is in the snap rules
+            self.assertEqual(env["XAUTHORITY"], dst)
+            self.assertEqual(open(dst).read(), "COOKIE")
+            self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o600)
+            self.assertEqual(open(src).read(), "COOKIE", "the original stays")
+            self.assertIsNone(self.x.private_xauth({"XAUTHORITY": os.path.join(rt, "none"), "XDG_RUNTIME_DIR": rt}, "gimp"))
+            self.assertIsNone(self.x.private_xauth({"XDG_RUNTIME_DIR": rt}, "gimp"))
+
     def test_workdir_falls_back_to_home(self):
         self.assertEqual(self.x.workdir({"cwd": "/definitely/not/there"}), os.path.expanduser("~"))
         self.assertEqual(self.x.workdir({}), os.path.expanduser("~"))

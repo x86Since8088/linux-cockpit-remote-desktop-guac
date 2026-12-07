@@ -20,7 +20,25 @@
     var popoutUsed = false;      // a pop-out opened for an application re-attaches to it once (env.popoutApp)
     var reconnectLeft = null;    // seconds the desktop had left when we pressed Connect (for the status line)
     var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
-    var SUPERSEDED_TEXT = "This Selkies desktop was opened in another window or tab";
+    // User-visible wording: the desktop says "Selkies desktop"; a single-application session (curApp) says the application's name.
+    function wording(app) {
+        var n = app ? app.name : "Selkies desktop";
+        return {
+            connected: n + " connected.",
+            takeBack: "Taking this " + n + " back\u2026",
+            superseded: "This " + n + " was opened in another window or tab",
+            disconnected: "Disconnected. Your " + n + " keeps running; it is stopped after the idle limit, or press End session.",
+            ended: app ? n + " ended." : "Selkies session ended.",
+            gone: app ? n + " was closed." : "Your Selkies desktop was logged off.",
+            goneHint: app ? " Start it again from the Applications tab." : " Press Connect to start it again.",
+            click: app ? "Click the window to capture the mouse" : "Click the desktop to capture the mouse",
+            fsDisconnect: "Close the stream; your " + n + " keeps running for the idle limit",
+            fsEnd: "Stop your " + n + " and everything running in it",
+            frameTitle: n
+        };
+    }
+    function W() { return wording(curApp); }
+    function supersededText() { return W().superseded; }
     var REASONS = {
         "not-installed": "Selkies is not installed on this host.",
         "client-version-mismatch": "The installed Selkies and the web client shipped with this plugin differ in version.",
@@ -226,7 +244,7 @@
         if (!isActive || !ctl) return;
         var st = ctl.state();
         if (reconnectTimer) return;
-        if (superseded) setBar(SUPERSEDED_TEXT + ".");
+        if (superseded) setBar(supersededText() + ".");
         else if (st.phase === "error") setBar("Session key problem: " + why(st.error));
         else setBar((curApp ? curApp.name + ": " : "") + "Connected. Session key renews in " + fmt(Math.max(0, st.ttlMs / 2 - (st.ttlMs - st.expInMs)))
                     + " (renewed " + st.renewals + "x)");
@@ -299,7 +317,7 @@
         if (ev === "locked") { if (cap.locked) cap.locked(); else { cap.captured(); cap.keyLock(); } }
         else if (ev === "released" || ev === "esc-hold") cap.keyUnlock();
         else if (ev === "needclick-auto") cap.toast(cap.CLICK_TEXT);
-        else if (ev === "needclick") cap.toast("Click the desktop to capture the mouse");
+        else if (ev === "needclick") cap.toast(W().click);
         else if (ev === "failed") cap.toast("The browser refused to capture the mouse", "err");
     }
     function onFsChange() {
@@ -331,8 +349,8 @@
         bar.className = "selkies-fsbar"; bar.id = "selkies-fsbar"; bar.setAttribute("role", "toolbar"); bar.setAttribute("aria-label", "Fullscreen controls");
         bar.appendChild(fsBtn("selkies-fs-capture", "Capture mouse", "Capture the mouse (Pointer Lock) for an application that needs it. Press Esc (hold it where the page says so) to release.", false, forceCapture));
         bar.appendChild(fsBtn("selkies-fs-exit", "Exit fullscreen", "Leave fullscreen", false, exitFs));
-        bar.appendChild(fsBtn("selkies-fs-disconnect", "Disconnect", "Close the stream; your Selkies desktop keeps running for the idle limit", false, disconnect));
-        bar.appendChild(fsBtn("selkies-fs-end", "End session", "Stop your Selkies desktop and everything running in it", true, endSession));
+        bar.appendChild(fsBtn("selkies-fs-disconnect", "Disconnect", W().fsDisconnect, false, disconnect));
+        bar.appendChild(fsBtn("selkies-fs-end", "End session", W().fsEnd, true, endSession));
         w.appendChild(f); w.appendChild(bar);
         return w;
     }
@@ -349,7 +367,7 @@
         var nonce = randomNonce(), f = document.createElement("iframe"), handed = false;
         frame = f;
         f.className = "selkies-frame"; f.id = "selkies-frame";
-        f.title = "Selkies desktop";
+        f.title = W().frameTitle;
         f.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
         f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen; autoplay");
         f.setAttribute("referrerpolicy", "no-referrer");
@@ -381,7 +399,7 @@
     function onStreamOpen() {
         tries = 0;
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
-        env.setStatus(reconnectLeft !== null && watcher ? watcher.reconnectedText(reconnectLeft) : "Selkies desktop connected.");
+        env.setStatus(reconnectLeft !== null && watcher ? watcher.reconnectedText(reconnectLeft) : W().connected);
         reconnectLeft = null;
     }
     // The broker said a newer attach for this user's session took over (explicit control frame, surfaced by the
@@ -397,18 +415,18 @@
         box.innerHTML = "";
         var n = document.createElement("div"), p = document.createElement("p"), b = document.createElement("button");
         n.className = "selkies-superseded"; n.id = "selkies-superseded"; n.setAttribute("role", "status");
-        p.textContent = SUPERSEDED_TEXT + ". It is shown there now; this page has stopped streaming so the two do not fight over it.";
+        p.textContent = supersededText() + ". It is shown there now; this page has stopped streaming so the two do not fight over it.";
         b.type = "button"; b.id = "selkies-takeback"; b.className = "sec"; b.textContent = "Take it back";
         b.addEventListener("click", takeBack);
         n.appendChild(p); n.appendChild(b); box.appendChild(n);
-        setBar(SUPERSEDED_TEXT + ".");
-        env.setStatus(SUPERSEDED_TEXT + ".");
+        setBar(supersededText() + ".");
+        env.setStatus(supersededText() + ".");
     }
     function takeBack() {
         if (!isActive || !superseded) return;
         superseded = false; tries = 0;
         $("display").innerHTML = "";
-        env.setStatus("Taking this Selkies desktop back…");
+        env.setStatus(W().takeBack);
         ctl.takeBack();
         var p = ctl.state().haveKey ? Promise.resolve() : ctl.begin();
         p.then(function () { if (isActive && !intentional) showFrame(); },
@@ -432,10 +450,10 @@
     // The broker has no session for this page any more (the user chose "Log off remote desktop" inside the
     // desktop, or it ended another way). Say so, stop every reconnect attempt, and give Connect back.
     function desktopGone() {
-        var text = curApp ? curApp.name + " was closed." : "Your Selkies desktop was logged off.";
+        var text = W().gone;
         setBar(text);
         finish(false);
-        env.setStatus(text + " Press Connect to start it again.");
+        env.setStatus(text + W().goneHint);
     }
     function retry(info) {
         tries++;
@@ -544,13 +562,13 @@
         });
     }
     function disconnect() {
-        env.setStatus("Disconnected. Your Selkies desktop keeps running; it is stopped after the idle limit, or press End session.");
+        env.setStatus(W().disconnected);
         finish(true);
     }
     function endSession() {
         env.setStatus("Ending your Selkies session…");
         intentional = true;
-        return ctl.end().then(function () { finish(false); env.setStatus("Selkies session ended."); });
+        return ctl.end().then(function () { finish(false); env.setStatus(W().ended); });
     }
 
     function renderDeps(body) {
@@ -611,7 +629,7 @@
     global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
-                             connectApp: connectApp, stopSession: stopSession, currentApp: function () { return curApp; },
+                             _wording: wording, connectApp: connectApp, stopSession: stopSession, currentApp: function () { return curApp; },
                              runningApps: function () { return probeInfo && probeInfo.apps ? probeInfo.apps : []; },
                              hostFacts: function () {
                                  var w = (probeInfo && probeInfo.app_wms) || {};

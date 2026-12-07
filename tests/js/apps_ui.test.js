@@ -249,8 +249,8 @@ test('idle watcher: an application session gets the same three warnings, named a
     reconnect() {}, reconnectApp: (a) => reconnects.push(a.app), setTimeout: () => 1, clearTimeout() {} });
   await w.poll();
   assert.deepStrictEqual(toasts.map((t) => t.key).sort(), ['app:gimp:login', 'app:gimp:login:input', 'app:gimp:login:life']);
-  assert.match(toasts.find((t) => t.key === 'app:gimp:login').text, /^Your GIMP desktop will be removed in 2 min/);
-  assert.match(toasts.find((t) => t.key === 'app:gimp:login:input').text, /^No input for 18 min; this GIMP desktop/);
+  assert.match(toasts.find((t) => t.key === 'app:gimp:login').text, /^GIMP will be removed in 2 min\. Reconnect to keep it\.$/);
+  assert.match(toasts.find((t) => t.key === 'app:gimp:login:input').text, /^No input for 18 min; GIMP will be removed in 2 min/);
   toasts.find((t) => t.key === 'app:gimp:login').run();
   assert.deepStrictEqual(reconnects, ['gimp']);
   await w.poll();
@@ -258,4 +258,39 @@ test('idle watcher: an application session gets the same three warnings, named a
   answer = Object.assign({}, answer, { apps: [] });
   await w.poll();
   assert.ok(toasts.every((t) => t.closed));
+});
+
+test('idle watcher: the life toast of an application says the name, a desktop keeps "Your <label> desktop"', async () => {
+  const T = TYPES_IDLE, toasts = [];
+  const answer = { ok: true, sessions: { login: true }, modes: { login: { idle_ttl: 900, idle_left: 120, warn: true, life_ttl: 3600, life_left: 200, life_warn: true } },
+                   apps: [{ app: 'gimp', name: 'GIMP', mode: 'login', life_ttl: 3600, life_left: 200, life_warn: true }] };
+  const w = client.createIdleWatcher({ text: T, probe: () => Promise.resolve(JSON.parse(JSON.stringify(answer))),
+    toast: (key, text) => { const t = { key, text, update() {}, close() {} }; toasts.push(t); return t; },
+    reconnect() {}, reconnectApp() {}, setTimeout: () => 1, clearTimeout() {} });
+  await w.poll();
+  assert.strictEqual(toasts.find((t) => t.key === 'app:gimp:login:life').text, 'GIMP reaches its maximum lifetime in 4 min and will be removed.');
+  assert.match(toasts.find((t) => t.key === 'login').text, /^Your This login desktop will be removed in 2 min\. Reconnect to keep it\./);
+  assert.match(toasts.find((t) => t.key === 'login:life').text, /^Your This login desktop reaches its maximum lifetime/);
+});
+
+test('selkies-ui wording: an application session names the application, the desktop keeps its wording', () => {
+  global.window = global;
+  delete require.cache[require.resolve('../../selkies-ui.js')];
+  require('../../selkies-ui.js');
+  const wording = global.GuacSelkiesUI._wording;
+  const d = wording(null), a = wording({ name: 'Text Editor' });
+  assert.strictEqual(d.connected, 'Selkies desktop connected.');
+  assert.strictEqual(a.connected, 'Text Editor connected.');
+  assert.strictEqual(d.takeBack, 'Taking this Selkies desktop back\u2026');
+  assert.strictEqual(a.takeBack, 'Taking this Text Editor back\u2026');
+  assert.strictEqual(d.gone, 'Your Selkies desktop was logged off.');
+  assert.strictEqual(a.gone, 'Text Editor was closed.');
+  assert.strictEqual(d.ended, 'Selkies session ended.');
+  assert.strictEqual(a.ended, 'Text Editor ended.');
+  assert.match(d.disconnected, /^Disconnected\. Your Selkies desktop keeps running/);
+  assert.match(a.disconnected, /^Disconnected\. Your Text Editor keeps running/);
+  assert.strictEqual(d.superseded, 'This Selkies desktop was opened in another window or tab');
+  assert.strictEqual(a.superseded, 'This Text Editor was opened in another window or tab');
+  assert.match(d.click, /desktop/);
+  for (const k of Object.keys(a)) assert.ok(!/desktop/i.test(a[k]), k + ' still says desktop: ' + a[k]);
 });

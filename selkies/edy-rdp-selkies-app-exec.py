@@ -83,6 +83,30 @@ def build_env(profile, schemas, base):
     return env
 
 
+def private_xauth(env, app):
+    """The snap AppArmor profiles deny $XDG_RUNTIME_DIR/Xauthority (Selkies' X cookie) but allow /run/user/<uid>/xauth_*: copy
+    the cookie there (0600, the user's own, a name of our own) and point XAUTHORITY at the copy for the application and the
+    window manager. Returns the copy's path, or None (no cookie / cannot copy: the start script's xhost grant still applies)."""
+    src, rt = env.get("XAUTHORITY"), env.get("XDG_RUNTIME_DIR")
+    if not src or not rt or not os.path.isfile(src):
+        return None
+    dst = os.path.join(rt, "xauth_edy-rdp-selkies-app-%s" % app)
+    tmp = dst + ".new"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
+            out.write(f.read())
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return None
+    env["XAUTHORITY"] = dst
+    return dst
+
+
 def workdir(profile):
     c = profile.get("cwd") or "~"
     if c == "~" or c.startswith("~/"):
@@ -130,6 +154,7 @@ def main(argv):
         stop_unit(app) if A.APP_ID_RE.match(app) else None
         return 3
     env = build_env(prof, schemas, os.environ)
+    xauth = private_xauth(env, app)
     wm, wmdir = start_wm(os.environ.get("EDY_RDP_SELKIES_APP_WM", "selkies"), env)
     if wm is not None:
         time.sleep(0.5)                                    # the window manager owns the screen before the first window maps
@@ -147,6 +172,11 @@ def main(argv):
             wm.terminate()
         if wmdir:
             shutil.rmtree(wmdir, ignore_errors=True)
+        if xauth:
+            try:
+                os.unlink(xauth)
+            except OSError:
+                pass
     stop_unit(app)
     return rc if rc >= 0 else 128 - rc
 
