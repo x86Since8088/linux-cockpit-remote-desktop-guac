@@ -390,27 +390,32 @@ def in_group(uid, group):
 
 
 def _read_shim_result(path, owner_uid):
-    """The shim unit's refusal, as {"reason", "shim", "message"} of plain words (a root-only file; anything else reads as a generic failure)."""
-    generic = {"reason": "failed", "shim": "", "message": ""}
+    """What the shim unit left in <tag>.shims.result (the file `edy-rdp-selkies-shim root apply` writes), as
+    {"ok", "reason", "shim", "message"} of plain words. A root-only file; a missing, loose or unreadable one is NOT a success:
+    it reads as a failure naming `result-missing` / `result-unreadable` as the shim, so the audit line never has an empty shim."""
+    def bad(why, msg):
+        return {"ok": False, "reason": "failed", "shim": why, "message": msg}
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
-        return generic
+        return bad("result-missing", "the shim unit left no result")
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != owner_uid or st.st_size > 4096:
-            return generic
+            return bad("result-unreadable", "the shim unit's result file has the wrong owner, mode or size")
         doc = json.loads(os.read(fd, 4097).decode("utf-8"))
     except (OSError, ValueError):
-        return generic
+        return bad("result-unreadable", "the shim unit's result is not readable")
     finally:
         os.close(fd)
     if not isinstance(doc, dict):
-        return generic
+        return bad("result-unreadable", "the shim unit's result is not a mapping")
     clean = lambda v, n: re.sub(r"[\x00-\x1f\x7f]", " ", v)[:n] if isinstance(v, str) else ""
+    if doc.get("ok") is True:
+        return {"ok": True, "reason": "", "shim": "", "message": ""}
     reason = doc.get("reason") if doc.get("reason") in ("locked", "unavailable", "failed", "refused") else "failed"
     shim = doc.get("shim") if isinstance(doc.get("shim"), str) and SH.SHIM_ID_RE.match(doc.get("shim")) else ""
-    return {"reason": reason, "shim": shim, "message": clean(doc.get("message"), 300)}
+    return {"ok": False, "reason": reason, "shim": shim or "unit", "message": clean(doc.get("message"), 300)}
 
 
 class Systemd:
@@ -586,15 +591,21 @@ class Systemd:
         with os.fdopen(fd, "w") as fh:
             json.dump(plan, fh)
         os.replace(base + ".shims.json.new", base + ".shims.json")
+        # NOT `start --wait`: the unit is Type=oneshot with RemainAfterExit, so it stays active after it succeeded and --wait would
+        # block until the timeout (systemctl(1)). A plain `start` of a oneshot returns when its ExecStart has finished, 0 on success.
+        rc = None
         try:
-            r = self._run("systemctl", "start", "--wait", SHIM_UNIT % tag, timeout=self.cfg.shim_timeout)
-            ok = r.returncode == 0
+            rc = self._run("systemctl", "start", SHIM_UNIT % tag, timeout=self.cfg.shim_timeout).returncode
         except (OSError, subprocess.SubprocessError):
-            ok = False
-        if not ok:
-            self.shim_failure[(uid, app)] = _read_shim_result(base + ".shims.result", self.cfg.secret_uid)
-            log.warning("the shim unit for %s failed", tag)
-        return ok
+            pass
+        res = _read_shim_result(base + ".shims.result", self.cfg.secret_uid)
+        if rc == 0 and res["ok"]:
+            return True
+        if res["ok"]:                                    # the unit wrote success but systemctl did not say so: do not trust half an answer
+            res = {"ok": False, "reason": "failed", "shim": "unit-status", "message": "systemctl start failed or timed out"}
+        self.shim_failure[(uid, app)] = res
+        log.warning("the shim unit for %s failed (systemctl rc=%s, shim=%s)", tag, rc, res["shim"])
+        return False
 
     def _shim_stop(self, uid, app=None):
         """Stop the shim unit (its ExecStop undoes the mounts) and drop the plan files. Quiet when there was nothing to undo."""

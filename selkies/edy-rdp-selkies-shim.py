@@ -157,8 +157,8 @@ def _write_result(path, res):
         with os.fdopen(fd, "w") as fh:
             json.dump(res, fh)
         os.replace(path + ".new", path)
-    except OSError:
-        pass
+    except OSError as e:
+        logging.getLogger("edy-rdp-selkies-shim").error("cannot write the result file %s: %s", path, e)   # the broker then reports result-missing
 
 
 def cmd_list(argv):
