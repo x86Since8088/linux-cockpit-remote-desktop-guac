@@ -614,7 +614,9 @@ class Systemd:
         if not (os.path.exists(base + ".shims.json") or os.path.exists(os.path.join(self.cfg.secret_dir, "shim-state", tag + ".json"))):
             return
         try:
-            self._run("systemctl", "stop", SHIM_UNIT % tag, timeout=self.cfg.shim_timeout)
+            r = self._run("systemctl", "stop", SHIM_UNIT % tag, timeout=self.cfg.shim_timeout)
+            if getattr(r, "returncode", 0):
+                log.error("stopping the shim unit for %s failed (rc=%s): its mount may still exist and the Steam lock stays held", tag, r.returncode)
         except (OSError, subprocess.SubprocessError) as e:
             log.warning("stopping the shim unit for %s failed: %s", tag, e)
         for sfx in (".shims.json", ".shims.result", ".shims.json.new"):
@@ -984,7 +986,8 @@ class Broker:
         try:
             sch, loaded = self.shim_loaded()
             ctx = self._shim_ctx(uid, mode, "app" if prof else "desktop", prof)
-            ents = SH.select(loaded.shims, ctx, (prof or {}).get("shims") or {}, self.cfg.shim_probe, with_lock=with_lock)
+            probe = self.cfg.shim_probe or SH.Probe(holds_dir=os.path.join(self.cfg.secret_dir, "shim-holds"), trusted_uid=self.cfg.secret_uid)
+            ents = SH.select(loaded.shims, ctx, (prof or {}).get("shims") or {}, probe, with_lock=with_lock)
         except (OSError, ValueError, KeyError, SH.ShimError) as e:
             log.warning("shims could not be evaluated: %s", e)
             return None

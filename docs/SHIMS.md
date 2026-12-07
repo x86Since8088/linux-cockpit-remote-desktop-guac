@@ -37,9 +37,15 @@ requires:                            # all must hold, else the shim is "unavaila
   - snap_installed: steam
   - command: openbox
   - shim_unavailable: other-shim-id  # "only when that one cannot apply" (a fallback)
-lock:                                # refuse to apply while a process of these accounts runs
-  process: {uid: either, exe_glob: "*/Steam/ubuntu12_32/steam"}   # uid: owner | run_as | either
-  message: "Steam is running ..."
+lock:                                # refuse to launch while ...
+  process:                           # ... a process of these accounts runs (any ONE of the globs matches)
+    uid: either                      # owner | run_as | either
+    exe_glob: "*/Steam/ubuntu12_32/steam"
+    cmdline_globs: ["*/snap/steam/*"]  # first three words of the command line
+    cgroup_globs: ["*snap.steam.*"]    # the process's cgroup path
+  hold: steam                        # this shim HOLDS lock "steam" for the owner while its root apply is active
+  held_by: steam                     # ... or: refuse while lock "steam" is held for this owner (by another shim's `hold`)
+  message: "Steam is running ..."    # needs `process` or `held_by`; a shim with a lock may have no `steps` (lock-only)
 steps:                               # the verbs below, in order; each may carry `when: {session: desktop|app}`
   - idmap_mount: {source: "...", target: "...", map: owner->run_as}
 cleanup:                             # unmount | sync | remove, run in reverse when the session ends
@@ -95,9 +101,11 @@ Owner request: the Separate account's Steam must use the OWNER's Steam profile (
 * `steam-companion-profile` (order 200, user toggle, default on): Separate account, application `steam` (the snap). Requires kernel
   >= 5.12, the owner's home on **ext4**, and the `steam:home` plug connected. It **idmap-mounts the owner's
   `~/snap/steam/common/.local/share/Steam` onto the same path in the Separate account's home**, mapping `owner -> run-as` (files of the owner
-  appear as the Separate account's; writes by the Separate account land on disk as the owner's). One Steam per profile at a time: the lock
-  refuses the launch while a Steam of either account runs ("close it there first"). The mount is recorded per session; a second session of
+  appear as the Separate account's; writes by the Separate account land on disk as the owner's). One Steam per profile at a time, in both directions
+  (next section): the launch is refused while a Steam of either account runs ("close it there first"). The mount is recorded per session; a second session of
   the same account shares it and the last one out unmounts. A mount whose id changed is not ours and is left alone.
+* `steam-owner-lock` (order 190, lock-only, not user-toggleable, always on): matches the Steam snap in the owner's own **login**. It has no
+  steps; it refuses that launch with "Steam is running in your Separate account; close it there first." while the lock `steam` is held.
 * `steam-companion-profile-sync` (order 210, user toggle): the fallback, only where the mount cannot be made (older kernel, other file
   system). Under the same lock it copies `config` and `userdata` into the Separate account on start and back to the owner when the session
   ends. Not live: changes in the Separate account reach the owner at the end of the session.
@@ -157,3 +165,29 @@ shim its state (`on`, `off`, `unavailable` with the reason, `locked`) and the st
 See the CHANGELOG. In short: the same environment, arguments, files and X11 helper calls as 1.17.2 in each of the four modes
 (`tests/golden/modes.json`, captured from the 1.17.2 start script, is compared on every run); the Selkies-only desktop entries are
 written per session instead of installed as static files; and a Selkies session now needs `python3-yaml`.
+
+## The Steam lock, both directions
+
+Two Steams on one profile corrupt it, so each side refuses while the other is up. Found on edt1 with 1.18.2: the lock was declared on the
+companion shim only (a login launch matched no lock) and looked for `ubuntu12_32/steam`, which does not run while Steam is bootstrapping
+(`steam.sh`, the runtime and the updater run first), so a second Steam started fine.
+
+* **The hold (reliable signal).** The shims `steam-companion-profile` and `steam-companion-profile-sync` carry `lock.hold: steam`. The root unit
+  writes `<secret>/shim-holds/steam.<owner uid>.<tag>.hold` (JSON, mode 0600, folder 0700, in the broker's root-only folder) after the plan
+  is accepted and BEFORE the first step, and removes it in cleanup ONLY after `/proc/self/mountinfo` shows that none of the mounts the tag made is a mount point any more (not on an unmount's return code). If one is still mounted, or the unmount failed, cleanup logs an error naming the path, keeps the hold and the state file, and exits 1 (the unit's stop fails and the journal shows it); the next stop, or the next apply of that tag (which retries the unfinished cleanup first and is refused while it fails), releases the hold once the path is really unmounted. So the companion side holds the lock for as long as its
+  mount is active, whether or not a Steam process exists yet. A failed apply cleans up and drops it; a refused apply never writes it; a
+  reboot clears it (`/run`). If cleanup cannot rebuild its context the record stays, which is the safe side. Residual: a mount not made by this tag (a changed mount id) at the same path also keeps the hold until it is gone.
+* **Who reads it.** `steam-owner-lock` (`lock.held_by: steam`, `runs_in: [login]`) is refused by the broker's start while a record exists for that
+  owner. The reader (`Probe.holds`) trusts a record only if the folder and the file are regular (no symlink), owned by root (the broker's
+  `secret_uid`), not accessible to group/other, small, and its content names the same lock and owner. A record a user could have written is ignored.
+* **The process check (second signal, both directions).** `lock.process` matches ANY of `exe_glob`, `cmdline_globs`, `cgroup_globs`. The
+  broker has no CAP_SYS_PTRACE, and `/proc/<pid>/exe` of another uid needs it, so the lock reads only what is world readable: the owner of
+  `/proc/<pid>`, `cmdline` (first three words: `/bin/bash .../Steam/steam.sh`, `snap run steam`, `/snap/steam/N/...`) and `cgroup`
+  (`snap.steam.*` scope of every process of the snap). The cgroup is the primary signal for the bootstrap. A command line that merely names the
+  snap in its first three words (`vim ~/snap/steam/...`) also counts: the lock errs toward refusing. The companion shims use it with
+  `uid: either`, so a Steam of the owner that is only bootstrapping blocks a companion launch.
+* **Not coverable.** We cannot stop the owner from starting Steam on the PHYSICAL desktop while the Separate account's Steam runs: that launch does not go through
+  us. The protection there is Steam's own single-instance behaviour plus our refusal when the Separate account launches (the process check above),
+  and the owner's login launches through us are refused by the hold.
+* Residual race: a launch checks the lock and a second one starts before the first's processes or hold exist. The apply serialises the
+  companion side with a flock; the owner side has no equivalent beyond the check.

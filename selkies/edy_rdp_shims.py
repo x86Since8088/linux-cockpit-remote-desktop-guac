@@ -302,8 +302,17 @@ def validate_shim(doc, schemas, shipped=False, file_stem=None):
     if file_stem is not None and doc["id"] != file_stem:
         return None, "id %r does not match the file name %r" % (doc["id"], file_stem)
     errs = []
+    lk = doc.get("lock") or {}
+    if not doc.get("steps") and not lk:
+        errs.append("a shim without steps needs a lock (a lock-only shim)")
+    if lk and not (lk.get("process") or lk.get("held_by")):
+        errs.append("lock needs a process or a held_by")
+    if doc.get("lock") is not None:
+        pr = lk.get("process")
+        if pr and not (pr.get("exe_glob") or pr.get("cmdline_globs") or pr.get("cgroup_globs")):
+            errs.append("lock.process needs exe_glob, cmdline_globs or cgroup_globs")
     root_steps = 0
-    for i, st in enumerate(doc["steps"]):
+    for i, st in enumerate(doc.get("steps") or []):
         verb = step_verb(st)
         _static_check_step(st, shipped, "steps[%d].%s" % (i, verb), errs)
         if step_class(verb, st[verb]) == "root":
@@ -323,6 +332,7 @@ def validate_shim(doc, schemas, shipped=False, file_stem=None):
     if errs:
         return None, errs[0]
     doc = json.loads(json.dumps(doc))
+    doc.setdefault("steps", [])
     doc["x-shipped"] = bool(shipped)
     return doc, None
 
@@ -393,8 +403,9 @@ class Probe:
     """What `requires` and `lock` look at. Replaceable in tests."""
 
     def __init__(self, proc_root="/proc", mountinfo="/proc/self/mountinfo", snapd_state="/var/lib/snapd/state.json", snap_bin="/snap/bin",
-                 release=None, path=None):
+                 release=None, path=None, holds_dir="/run/edy-rdp-selkies-secret/shim-holds", trusted_uid=0):
         self.proc_root, self.mountinfo, self.snapd_state, self.snap_bin = proc_root, mountinfo, snapd_state, snap_bin
+        self.holds_dir, self.trusted_uid = holds_dir, trusted_uid
         self._release = release
         self.path = path or os.environ.get("PATH", "/usr/bin:/bin")
 
@@ -470,6 +481,82 @@ class Probe:
                 out.append((uid, exe))
         return out
 
+    def process_info(self):
+        """[{uid, exe, cmdline, cgroup}] of the running processes, from what any account can read WITHOUT CAP_SYS_PTRACE: the owner of
+        /proc/<pid> (uid), /proc/<pid>/cmdline (its first three words: the program, the script or subcommand it runs) and /proc/<pid>/cgroup (world
+        readable). /proc/<pid>/exe is tried too but is only readable for our own uid or with ptrace rights, so a lock must not depend on it.
+        The Steam bootstrap (steam.sh, the runtime, the updater) has no `ubuntu12_32/steam` exe yet; its cgroup (snap.steam.*) and its
+        command line name the snap, which is why the lock matches those as well."""
+        out = []
+        try:
+            names = os.listdir(self.proc_root)
+        except OSError:
+            return out
+        for n in names:
+            if not n.isdigit():
+                continue
+            d = os.path.join(self.proc_root, n)
+            try:
+                uid = os.stat(d).st_uid
+            except OSError:
+                continue
+            exe = cmd = cg = ""
+            try:
+                exe = os.readlink(os.path.join(d, "exe"))
+            except OSError:
+                pass
+            try:
+                with open(os.path.join(d, "cmdline"), "rb") as fh:
+                    words = fh.read(4096).split(b"\0")
+                cmd = " ".join(w.decode("utf-8", "replace") for w in words[:3] if w)
+            except OSError:
+                pass
+            try:
+                with open(os.path.join(d, "cgroup"), "rb") as fh:
+                    cg = fh.read(2048).decode("utf-8", "replace").replace("\n", " ")
+            except OSError:
+                pass
+            if exe or cmd or cg:
+                out.append({"uid": uid, "exe": exe or cmd.split(" ")[0], "cmdline": cmd, "cgroup": cg})
+        return out
+
+    def holds(self, name, owner_uid):
+        """The lock records named `name` for `owner_uid` that the root unit wrote (shim-holds/<name>.<owner_uid>.<tag>.hold). A record
+        counts only when it cannot have been written by the user: the folder and the file are regular (no symlink), owned by `trusted_uid`
+        (root) and not accessible to group/other, and its content names the same lock and owner. Anything else is ignored."""
+        out = []
+        try:
+            dfd = os.open(self.holds_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return out
+        try:
+            dst = os.fstat(dfd)
+            if dst.st_uid != self.trusted_uid or dst.st_mode & 0o077:
+                return out
+            for n in os.listdir(dfd):
+                if not n.startswith("%s.%d." % (name, owner_uid)) or not n.endswith(".hold"):
+                    continue
+                try:
+                    fd = os.open(n, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dfd)
+                except OSError:
+                    continue
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != self.trusted_uid or st.st_mode & 0o077 or st.st_size > 4096:
+                        continue
+                    doc = json.loads(os.read(fd, 4097).decode("utf-8"))
+                except (OSError, ValueError):
+                    continue
+                finally:
+                    os.close(fd)
+                if isinstance(doc, dict) and doc.get("name") == name and doc.get("owner_uid") == owner_uid:
+                    out.append(doc)
+        except OSError:
+            pass
+        finally:
+            os.close(dfd)
+        return out
+
 
 def matches(shim, ctx):
     m = shim.get("match") or {}
@@ -516,16 +603,29 @@ def check_requires(shim, ctx, probe, shims=None):
     return None
 
 
+def _proc_matches(pr, info):
+    """A process matches when ANY of the declared globs matches: exe, the first three words of the command line, or the cgroup."""
+    if pr.get("exe_glob") and info.get("exe") and fnmatch.fnmatchcase(info["exe"], pr["exe_glob"]):
+        return True
+    if any(info.get("cmdline") and fnmatch.fnmatchcase(info["cmdline"], g) for g in pr.get("cmdline_globs") or []):
+        return True
+    return any(info.get("cgroup") and fnmatch.fnmatchcase(info["cgroup"], g) for g in pr.get("cgroup_globs") or [])
+
+
 def check_lock(shim, ctx, probe):
-    """None when free, else the shim's own message (a matching process of the named account runs)."""
+    """None when free, else the shim's own message. Locked when (a) a matching process of the named account runs, or (b) `held_by`
+    names a lock that a root-written, root-owned record holds for this owner (the other side's mount is active)."""
     lk = shim.get("lock")
     if not lk:
         return None
-    pr = lk["process"]
-    uids = {"owner": {ctx.owner_uid}, "run_as": {ctx.run_uid}, "either": {ctx.owner_uid, ctx.run_uid}}[pr["uid"]]
-    for uid, exe in probe.processes():
-        if uid in uids and fnmatch.fnmatchcase(exe, pr["exe_glob"]):
-            return lk["message"]
+    pr = lk.get("process")
+    if pr:
+        uids = {"owner": {ctx.owner_uid}, "run_as": {ctx.run_uid}, "either": {ctx.owner_uid, ctx.run_uid}}[pr["uid"]]
+        for info in probe.process_info():
+            if info["uid"] in uids and _proc_matches(pr, info):
+                return lk["message"]
+    if lk.get("held_by") and probe.holds(lk["held_by"], ctx.owner_uid):
+        return lk["message"]
     return None
 
 
@@ -544,7 +644,7 @@ def select(shims, ctx, toggles=None, probe=None, with_lock=True):
         enabled = bool(toggles.get(sid, sh.get("default_enabled", True))) if tog else True
         ent = {"id": sid, "title": sh["title"], "user_toggle": tog, "enabled": enabled, "state": "on", "reason": None,
                "source": sh.get("x-source"), "file": sh.get("x-file"), "shim": sh,
-               "root": any(step_class(step_verb(s), s[step_verb(s)]) == "root" for s in sh["steps"] + (sh.get("cleanup") or []))}
+               "root": any(step_class(step_verb(s), s[step_verb(s)]) == "root" for s in (sh.get("steps") or []) + (sh.get("cleanup") or []))}
         if not enabled:
             ent["state"] = "off"
         else:
