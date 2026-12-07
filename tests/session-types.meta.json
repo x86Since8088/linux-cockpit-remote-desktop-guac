@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "edy-rdp:schema:session-types.meta",
+  "title": "Meta-schema of schema/session-types.json: the structure of its x- extensions",
+  "type": "object",
+  "required": ["$schema", "$id", "properties", "x-refs", "x-facts", "x-order", "x-fields", "x-hint", "x-types"],
+  "properties": {
+    "$schema": {"const": "https://json-schema.org/draft/2020-12/schema"},
+    "$id": {"type": "string", "pattern": "^edy-rdp:schema:"},
+    "x-refs": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["file"], "additionalProperties": false,
+      "properties": {"file": {"type": "string"}, "functions": {"type": "array", "items": {"type": "string"}}, "ids": {"type": "array", "items": {"type": "string"}}}}},
+    "x-facts": {"type": "object", "additionalProperties": {"type": "string"}},
+    "x-order": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "x-hint": {"type": "object", "required": ["id"]},
+    "x-fields": {"type": "object", "additionalProperties": {"$ref": "#/$defs/field"}},
+    "x-types": {"type": "object", "minProperties": 1, "additionalProperties": {"$ref": "#/$defs/type"}}
+  },
+  "$defs": {
+    "cond": {"type": "object", "additionalProperties": true},
+    "patch": {"type": "object", "properties": {
+      "visible": {"type": "boolean"}, "applies": {"type": "boolean"}, "enabled": {"type": "boolean"}, "reason": {"type": "string"},
+      "note": {"type": "string"}, "default": {}, "requires": {"type": "object"}, "lockWhen": {"$ref": "#/$defs/cond"},
+      "options": {"type": "object", "additionalProperties": {"$ref": "#/$defs/option"}},
+      "rules": {"type": "array", "items": {"type": "object", "required": ["if", "then"], "additionalProperties": false,
+                "properties": {"if": {"$ref": "#/$defs/cond"}, "then": {"$ref": "#/$defs/patch"}}}},
+      "notes": {"type": "array", "items": {"type": "object", "required": ["if", "text"], "additionalProperties": false,
+                "properties": {"if": {"$ref": "#/$defs/cond"}, "text": {"type": "string"}}}}},
+      "additionalProperties": false},
+    "option": {"type": "object", "additionalProperties": false, "properties": {
+      "label": {"type": "string"}, "disabled": {"type": "boolean"}, "reason": {"type": "string"}, "requires": {"type": "string"},
+      "unavailableLabel": {"type": "string"}, "unavailableReason": {"type": "string"}}},
+    "field": {"type": "object", "required": ["id", "kind", "base"], "properties": {
+      "id": {"type": "string"}, "kind": {"enum": ["select", "checkbox", "text", "group"]}, "wrap": {"type": "string"}, "noteId": {"type": "string"},
+      "driver": {"type": "boolean"}, "manageEnabled": {"type": "boolean"}, "rememberPerTarget": {"type": "boolean"}, "applyDefault": {"type": "boolean"},
+      "owner": {"type": "string"}, "optionLabels": {"type": "object", "additionalProperties": {"type": "string"}},
+      "base": {"$ref": "#/$defs/patch"}}, "additionalProperties": false},
+    "type": {"type": "object", "required": ["label", "description", "kind", "admin", "vnc", "managed", "remote", "x-connection", "fields", "hint"],
+      "additionalProperties": false, "properties": {
+        "label": {"type": "string", "minLength": 1}, "description": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["managed", "local", "remote"]}, "admin": {"type": "boolean"}, "vnc": {"type": "boolean"},
+        "managed": {"type": "boolean"}, "remote": {"type": "boolean"},
+        "x-connection": {"type": "object", "required": ["port", "mode"]},
+        "fields": {"type": "object", "propertyNames": {"enum": ["target", "streaming", "authmode", "companion", "companionsetup", "host", "port", "user", "pass", "resolution", "scale", "clipboard", "audio", "xmouse", "trace"]},
+                   "additionalProperties": {"$ref": "#/$defs/patch"}},
+        "hint": {"type": "array", "items": {"type": "object", "required": ["if", "text"], "additionalProperties": false,
+                 "properties": {"if": {"$ref": "#/$defs/cond"}, "text": {"type": "string"}}}}}}
+  }
+}

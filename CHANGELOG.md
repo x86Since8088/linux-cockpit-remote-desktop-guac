@@ -1,3 +1,9 @@
+## 1.15.0.20261206 - 2026-12-06
+
+- **The Session window is declared as data.** `schema/session-types.json` (JSON Schema 2020-12, `$id` `edy-rdp:schema:session-types`, `x-` extensions for the UI rules, `x-refs` naming its consumers) lists every session type with its label, description, shown fields, per-option "disabled + reason", defaults and the field-to-field rules (e.g. streaming=Selkies makes the companion toggle apply). One small engine, `sessionform.js`, interprets it at page time and applies it whenever a field changes; runtime facts (the Selkies probe, the companion account, administrative access) overlay the static answer. Adding a session type is one edit to the schema: docs/SESSION-FORM.md.
+- **Scattered logic replaced.** `refreshUi`'s show/hide chain, selkies-ui.js's `GUAC_LABEL` and streaming relabeling, `companionApplies`/`COMPANION_RULES` (selkies-client.js), `CLIP_AUTO_SCENARIOS` and the `note` strings in `TARGETS` are gone; they are fields of the schema. Behaviour is unchanged except: a Remote host (VNC) now fills Port with 5900 (and Remote RDP 3389) until you type a port yourself (it used to keep whatever was there); Selkies options now carry the reason as a tooltip; the dead `headless` entry of the clipboard defaults is dropped.
+- **Tests.** The definition validates against its own meta-schema (`tests/session-types.meta.json`, `tests/session_schema_test.py`); drift tests tie it to index.html and `TARGETS`; engine tests cover every target x streaming x Selkies state x companion state; every `x-refs` entry resolves and every file with the `edy-rdp:schema session-types` marker is listed. install.sh ships `sessionform.js` and the `schema/` directory.
+
 ## 1.14.2.20261206 - 2026-12-06
 
 - **Shared folder's setgid bit works.** `RestrictSUIDSGID=yes` in the companion one-shot units made `fchmod(~/Remote-Shared, 02770)` fail with EPERM; both units now use `RestrictSUIDSGID=no` (a template test asserts it).

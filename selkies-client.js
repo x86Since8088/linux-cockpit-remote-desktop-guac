@@ -59,32 +59,6 @@
         return global.cockpit.channel({ payload: "stream", unix: BROKER, binary: true });
     }
 
-    // Where the "Use companion account" toggle can apply: the Session target + the Streaming engine. Pure.
-    // Returns {ok, reason}; reason is the hint shown beside a disabled toggle (empty when ok).
-    //   Isolated + Selkies   phase 1: the Selkies desktop runs as the separate account.
-    //   Isolated + Guacamole GNOME sign-in as the companion would need a stored credential: not built.
-    //   Wayland (VNC)        the relay starts sway per login uid (unit, gate and port are keyed by it): not small.
-    //   console/virtual/greeter show the physical session; remote RDP/VNC are other hosts.
-    // DATA, not branches: one row per Session target, keyed by the streaming engine ("*" = any engine). A row is
-    // {ok, reason}. The planned session-types schema can take this table as it stands.
-    var NOT_PHYSICAL = "Not applicable: this shows your own physical session";
-    var COMPANION_RULES = {
-        isolated:      { selkies: { ok: true, reason: "" },
-                         "*": { ok: false, reason: "Coming later: needs a managed credential for the companion" } },
-        "wayland-vnc": { "*": { ok: false, reason: "Coming later: the relay starts this desktop for your login only" } },
-        console:       { "*": { ok: false, reason: NOT_PHYSICAL } },
-        virtual:       { "*": { ok: false, reason: NOT_PHYSICAL } },
-        greeter:       { "*": { ok: false, reason: "Not applicable: this shows the login screen" } },
-        remote:        { "*": { ok: false, reason: "Not applicable: remote host" } },
-        vnc:           { "*": { ok: false, reason: "Not applicable: remote host" } }
-    };
-    var COMPANION_DEFAULT = { ok: false, reason: "Not applicable" };
-    function companionApplies(target, streaming) {
-        var row = Object.prototype.hasOwnProperty.call(COMPANION_RULES, target) ? COMPANION_RULES[target] : null;
-        var r = row ? (Object.prototype.hasOwnProperty.call(row, streaming) ? row[streaming] : row["*"]) : COMPANION_DEFAULT;
-        return { ok: r.ok, reason: r.reason };
-    }
-
     // create(opts) -> one streaming controller per page.
     //   opts.channelFactory  () -> cockpit-like channel (default: cockpit.channel to the broker)
     //   opts.setTimeout / clearTimeout / now   injectable clocks
@@ -384,7 +358,7 @@
         return { close: function () { kill("closed by the page", true); }, streams: function () { return count; } };
     }
 
-    var api = { companionApplies: companionApplies, COMPANION_RULES: COMPANION_RULES, create: create, createPortBridge: createPortBridge, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
+    var api = { create: create, createPortBridge: createPortBridge, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
     if (typeof module !== "undefined" && module.exports) module.exports = api;
     else global.GuacSelkiesLib = api;
 })(typeof window !== "undefined" ? window : globalThis);

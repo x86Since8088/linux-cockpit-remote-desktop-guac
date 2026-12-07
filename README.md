@@ -334,6 +334,7 @@ and concrete hardening recommendations.
 | `relay/control.py` | management API: list / terminate / register / elevate |
 | `relay/bridge.py` | orchestrates the per-connection FreeRDP3 bridge |
 | `selkies/edy_rdp_selkies_broker.py` | optional Selkies streaming: root broker (SO_PEERCRED, HMAC key store, upstream password injection); `selkies/edy-rdp-selkies-start.sh` is the per-session unit's launcher |
+| `sessionform.js`, `schema/session-types.json` | the Session window declared as data and the engine that applies it (docs/SESSION-FORM.md) |
 | `selkies-client.js`, `selkies-ui.js`, `selkies-web/` | optional Selkies streaming, page side: broker client, Session-modal field and toolbar, and the Selkies web client (its own Cockpit package `guac-rdp-selkies`) |
 | `relay/selfupdate.py` | self-update: version compare, GitHub release check, cache, health check, payload/rollback bookkeeping |
 | `relay/edy_rdp_reaper.py` | closes idle greeters + prunes the registry |

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //
+// edy-rdp:schema session-types
 // selkies-ui.js -- the "Streaming: Guacamole (default) / Selkies" choice in the Session modal and the
 // Selkies session toolbar. DOM glue only; credentials live in selkies-client.js. guac-rdp.js calls
 // the hooks (init / refresh / wants / connect / disconnect / active / renderDeps).
@@ -28,37 +29,20 @@
 
     function usable() { return !!(probeInfo && probeInfo.installed && probeInfo.usable); }
 
-    // What Guacamole does for each Session target (the option text names it), and which targets Selkies can serve.
-    var GUAC_LABEL = {
-        isolated: "Guacamole \u2014 GNOME Remote Login (RDP)",
-        virtual: "Guacamole (RDP)", console: "Guacamole (RDP)", greeter: "Guacamole (RDP)", remote: "Guacamole (RDP)",
-        "wayland-vnc": "Guacamole (VNC)", vnc: "Guacamole (VNC)"
-    };
-    var chosen = {};      // the engine picked per Session target, kept while this page is open
-    // refresh the Streaming field for the currently selected Session target. The select is never disabled as a
-    // whole: Guacamole is always selectable, Selkies only where it can run (its option says why when it cannot).
+    // The Streaming field and its note are declared in schema/session-types.json and applied by sessionform.js
+    // (edy-rdp:schema session-types). This file only supplies the runtime FACTS the schema overlays on its static
+    // rules: whether Selkies is installed/usable on this host now, why not, the companion's name and state.
+    function facts() {
+        var inst = !!(probeInfo && probeInfo.installed), us = usable();
+        var sentence = inst && !us ? why(probeInfo.reason) : "";
+        return { "selkies.installed": inst, "selkies.usable": us, "selkies.why": sentence, "selkies.whyShort": sentence.replace(/\.$/, ""),
+                 active: isActive, "companion.name": companionName(), "companion.mapped": companionMapped() };
+    }
+    // re-apply the Session form with the current facts, then the part of the companion UI the schema cannot express (its text)
     function refresh(target) {
-        if (!env) return;
-        var wrap = $("streamwrap"), sel = $("streaming"), note = $("streamnote");
-        if (!wrap) return;
-        if (!probeInfo || !probeInfo.installed) { wrap.hidden = true; return; }   // not installed: no choice at all
-        wrap.hidden = false;
-        var isolated = target === "isolated", ok = isolated && usable();
-        if (!Object.prototype.hasOwnProperty.call(chosen, target)) chosen[target] = sel.value;
-        var og = sel.querySelector('option[value="guac"]'), os = sel.querySelector('option[value="selkies"]');
-        og.disabled = false;
-        og.textContent = GUAC_LABEL[target] || "Guacamole";
-        os.disabled = !ok;
-        os.textContent = ok ? "Selkies \u2014 separate private desktop"
-            : !isolated ? "Selkies \u2014 Isolated session only"
-            : "Selkies \u2014 unavailable: " + why(probeInfo.reason).replace(/\.$/, "");
-        sel.disabled = false;
-        sel.value = (chosen[target] === "selkies" && ok) ? "selkies" : "guac";    // a disabled choice falls back to Guacamole
-        var text = !isolated ? "" : (!ok ? why(probeInfo.reason)
-            : sel.value === "selkies" ? "A separate private desktop (not GNOME), streamed over this Cockpit connection." : "");
-        if (isActive && text) text += " ";
-        if (isActive) text += "A change applies on the next Connect.";
-        note.textContent = text;
+        if (!env || !env.form) return;
+        env.form.setFacts(facts());
+        env.form.sync();
         refreshCompanion(target);
     }
 
@@ -67,8 +51,8 @@
     function companionMapped() { return !!(companionInfo && companionInfo.mapped); }
     // the toggle is ON and applies to this target + engine: the desktop will run as the companion
     function companionWanted(target) {
-        var cb = env && $("opt-companion"), sel = env && $("streaming");
-        return !!cb && cb.checked && lib.companionApplies(target, sel ? sel.value : "guac").ok;
+        var cb = env && $("opt-companion");
+        return !!cb && cb.checked && !!env.form.fieldState("companion", { target: target }).applies;
     }
     function explainText() {
         var n = companionName(), g = companionInfo && companionInfo.group ? companionInfo.group : "your group";
@@ -79,18 +63,9 @@
             + (companionInfo && companionInfo.home_link_name ? companionInfo.home_link_name : "<you>-home") + " to your home folder. "
             + "Removing the account later is a manual administrator step.";
     }
-    function refreshCompanion(target) {
-        var wrap = env && $("companionwrap");
-        if (!wrap) return;
-        var cb = $("opt-companion"), note = $("companionnote"), setup = $("companionsetup");
-        if (!probeInfo || !probeInfo.installed) { wrap.hidden = true; setup.hidden = true; return; }
-        wrap.hidden = false;
-        var sel = $("streaming"), ap = lib.companionApplies(target, sel ? sel.value : "guac");
-        cb.disabled = !ap.ok || isActive;
-        note.textContent = ap.ok ? "(" + companionName() + ", isolated from your session)" : ap.reason;
-        var need = ap.ok && cb.checked && !companionMapped();
-        setup.hidden = !need;
-        if (need) {
+    function refreshCompanion() {
+        var m = env && env.form && env.form.last();
+        if (m && m.fields.companionsetup.visible) {
             $("companionexplain").textContent = explainText();
             $("companion-setup").disabled = settingUp;
         }
@@ -472,10 +447,8 @@
         if (en) en.addEventListener("click", endSession);
         var dc = $("selkies-disconnect");
         if (dc) dc.addEventListener("click", disconnect);
-        var sel = $("streaming");
-        if (sel) sel.addEventListener("change", function () { chosen[$("target").value] = sel.value; refresh($("target").value); });
-        var cb = $("opt-companion"), cs = $("companion-setup");
-        if (cb) cb.addEventListener("change", function () { refreshCompanion($("target").value); });
+        // the Streaming and companion fields' change events are bound by the Session form (env.form.bind)
+        var cs = $("companion-setup");
         if (cs) cs.addEventListener("click", setupCompanion);
         ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); },
                          function () { probeInfo = null; refresh($("target").value); });
