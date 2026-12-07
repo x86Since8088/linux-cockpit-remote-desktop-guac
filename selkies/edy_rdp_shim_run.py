@@ -1030,6 +1030,23 @@ def write_hold(secret_dir, name, ctx, tag, sid):
     os.replace(tmp, path)
 
 
+def mountinfo_has(path, mountinfo="/proc/self/mountinfo"):
+    """True when `path` (or its resolved form) is a mount point in the mount table. Reads the table, not an unmount's return code. An
+    unreadable table counts as mounted: the lock errs toward staying held."""
+    want = {path, os.path.realpath(path)}
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                f = line.split()
+                if len(f) > 4:
+                    mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4])
+                    if mp in want:
+                        return True
+    except OSError:
+        return True
+    return False
+
+
 def release_holds(secret_dir, tag):
     """Remove every hold record of this tag (the end of cleanup: the mount is gone)."""
     d = os.path.join(secret_dir, HOLD_DIR)
@@ -1092,6 +1109,11 @@ def apply_root(tag, secret_dir, shims, mapping, ops, probe=None, getpwuid=pwd.ge
     ids = plan.get("ids")
     if not isinstance(ids, list) or len(ids) > 16 or not all(isinstance(i, str) and S.SHIM_ID_RE.match(i) for i in ids):
         raise S.ShimError("bad plan ids")
+    if RootState.load(os.path.join(secret_dir, "shim-state"), tag) is not None:
+        # a cleanup of this tag did not finish (a mount was still there): retry it before anything new is mounted; refuse while it fails
+        if cleanup_root(tag, secret_dir, shims, mapping, ops, getpwuid=getpwuid, shared_root=shared_root, runtime_root=runtime_root) != 0:
+            return 1, {"ok": False, "reason": "failed", "shim": "cleanup-retry",
+                       "message": "the previous session's mount is still in place and could not be removed"}
     state = RootState(os.path.join(secret_dir, "shim-state"), tag)
     state.data["ctx"] = {"owner_uid": ctx.owner_uid, "run_uid": ctx.run_uid, "session": ctx.session, "app_id": ctx.app_id, "app": ctx.app}
     state.data["shims"] = list(ids)
@@ -1150,6 +1172,7 @@ def cleanup_root(tag, secret_dir, shims, mapping, ops, getpwuid=pwd.getpwuid, sh
             log.warning("cleanup %s: cannot rebuild the context: %s", tag, e)
             return 1                                      # the hold stays: we cannot say the mount is gone
     rc = 0
+    recorded = [dict(m) for m in state.data.get("mounts", [])]
     for sid in reversed(state.data.get("shims", [])):
         sh = shims.get(sid)
         if not sh:
@@ -1165,6 +1188,21 @@ def cleanup_root(tag, secret_dir, shims, mapping, ops, getpwuid=pwd.getpwuid, sh
                 log.warning("cleanup %s %s: %s", sid, verb, e)
                 rc = 1
     unmount_recorded(state, ctx, ops)                     # whatever is still recorded
+    # The hold is released only when the mount table says every mount this tag made is gone (not on an unmount's return code). A mount that
+    # another tag still uses is that tag's business (it has its own hold). On "still mounted": keep the hold and the state (so a retry
+    # knows what to undo), say so loudly and fail, so the unit's stop result and the journal show it.
+    is_mounted = getattr(ops, "is_mounted", None) or mountinfo_has
+    still = [m for m in recorded if is_mounted(m["target"]) and not state.others_mounting(m["target"])]
+    if still:
+        for m in still:
+            log.error("cleanup %s: %s is still a mount point; the Steam lock stays held until it is unmounted", tag, m["target"])
+            audit("cleanup-incomplete", ",".join(state.data.get("shims", [])) or "-", ctx, path=m["target"])
+        state.data["mounts"] = still
+        try:
+            state.save()
+        except OSError as e:
+            log.error("cleanup %s: cannot keep the state: %s", tag, e)
+        return 1
     release_holds(secret_dir, tag)                        # only now: the mount is gone, the lock is free
     try:
         os.unlink(state.path)

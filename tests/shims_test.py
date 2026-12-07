@@ -154,6 +154,9 @@ class FakeOps:
     def names(self):
         return [c[0] for c in self.calls]
 
+    def is_mounted(self, path):                    # the mount table the cleanup consults, not the return code of detach
+        return path in self.mounted
+
 
 class FakeProbe(S.Probe):
     def __init__(self, kernel=(6, 8), fs="ext4", connected=True, procs=(), installed=True, holds=()):
@@ -586,6 +589,69 @@ class SteamLockBothWays(unittest.TestCase):
         self.assertEqual(self.cleanup(), 0)
         self.assertEqual(os.listdir(self.holds), [])
         self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "on", "allowed after cleanup")
+
+    # -- the hold outlives a mount that is still there --------------------------------------------------------------------------
+    def dst(self):
+        return os.path.join(self.w.run_home, "snap/steam/common/.local/share/Steam")
+
+    def test_a_failed_unmount_keeps_the_hold_the_state_and_fails_the_stop_loudly(self):
+        self.assertEqual(self.apply()[0], 0)
+        real = self.ops.detach
+        def boom(fd):
+            raise OSError(16, "Device or resource busy")
+        self.ops.detach = boom
+        with self.assertLogs(R.log, "ERROR") as cm:
+            self.assertEqual(self.cleanup(), 1)
+        self.assertTrue(any(self.dst() in l for l in cm.output), cm.output)
+        self.assertEqual(len(os.listdir(self.holds)), 1, "the hold stays")
+        self.assertTrue(os.path.exists(os.path.join(self.w.secret, "shim-state", self.TAG + ".json")), "so does the record of what to undo")
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "locked")
+        self.ops.detach = real
+
+    def test_still_mounted_keeps_the_hold_even_when_umount_returned_success(self):
+        self.apply()
+        self.ops.detach = lambda fd: None               # reports success, the mount table still lists the path
+        self.assertIn(self.dst(), self.ops.mounted)
+        with self.assertLogs(R.log, "ERROR"):
+            self.assertEqual(self.cleanup(), 1)
+        self.assertEqual(len(os.listdir(self.holds)), 1)
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "locked")
+
+    def test_a_later_successful_cleanup_releases_the_hold(self):
+        self.apply()
+        real = self.ops.detach
+        self.ops.detach = lambda fd: None
+        with self.assertLogs(R.log, "ERROR"):
+            self.cleanup()
+        self.ops.detach = real                           # the busy file is closed; the next stop works
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(os.listdir(self.holds), [])
+        self.assertNotIn(self.dst(), self.ops.mounted)
+        self.assertFalse(os.path.exists(os.path.join(self.w.secret, "shim-state", self.TAG + ".json")))
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "on")
+
+    def test_the_next_start_retries_an_unfinished_cleanup_and_is_refused_while_it_fails(self):
+        self.apply()
+        real = self.ops.detach
+        self.ops.detach = lambda fd: None
+        with self.assertLogs(R.log, "ERROR"):
+            self.cleanup()
+        with self.assertLogs(R.log, "ERROR"):
+            rc, res = self.apply()
+        self.assertEqual((rc, res["reason"], res["shim"]), (1, "failed", "cleanup-retry"))
+        self.assertEqual(len(os.listdir(self.holds)), 1)
+        self.ops.detach = real
+        rc, res = self.apply()                           # retried cleanup succeeds, then the new apply holds the lock again
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(len(os.listdir(self.holds)), 1)
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "locked")
+
+    def test_the_mount_table_check_reads_mountinfo_not_a_return_code(self):
+        mi = os.path.join(self.w.t, "mountinfo")
+        open(mi, "w").write("36 28 0:30 / /home/a\\040b/Steam rw - ext4 /dev/x rw\n37 28 0:31 / /other rw - tmpfs t rw\n")
+        self.assertTrue(R.mountinfo_has("/home/a b/Steam", mi))
+        self.assertFalse(R.mountinfo_has("/home/a b/Steam2", mi))
+        self.assertTrue(R.mountinfo_has("/x", os.path.join(self.w.t, "unreadable")), "an unreadable table counts as mounted")
 
     def test_a_failed_apply_does_not_leave_the_lock_behind(self):
         self.w.plan(self.TAG, ["steam-companion-profile"])

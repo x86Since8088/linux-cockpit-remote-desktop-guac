@@ -174,9 +174,9 @@ companion shim only (a login launch matched no lock) and looked for `ubuntu12_32
 
 * **The hold (reliable signal).** The shims `steam-companion-profile` and `steam-companion-profile-sync` carry `lock.hold: steam`. The root unit
   writes `<secret>/shim-holds/steam.<owner uid>.<tag>.hold` (JSON, mode 0600, folder 0700, in the broker's root-only folder) after the plan
-  is accepted and BEFORE the first step, and removes it in cleanup AFTER the unmount. So the companion side holds the lock for as long as its
+  is accepted and BEFORE the first step, and removes it in cleanup ONLY after `/proc/self/mountinfo` shows that none of the mounts the tag made is a mount point any more (not on an unmount's return code). If one is still mounted, or the unmount failed, cleanup logs an error naming the path, keeps the hold and the state file, and exits 1 (the unit's stop fails and the journal shows it); the next stop, or the next apply of that tag (which retries the unfinished cleanup first and is refused while it fails), releases the hold once the path is really unmounted. So the companion side holds the lock for as long as its
   mount is active, whether or not a Steam process exists yet. A failed apply cleans up and drops it; a refused apply never writes it; a
-  reboot clears it (`/run`). If cleanup cannot rebuild its context the record stays, which is the safe side.
+  reboot clears it (`/run`). If cleanup cannot rebuild its context the record stays, which is the safe side. Residual: a mount not made by this tag (a changed mount id) at the same path also keeps the hold until it is gone.
 * **Who reads it.** `steam-owner-lock` (`lock.held_by: steam`, `runs_in: [login]`) is refused by the broker's start while a record exists for that
   owner. The reader (`Probe.holds`) trusts a record only if the folder and the file are regular (no symlink), owned by root (the broker's
   `secret_uid`), not accessible to group/other, small, and its content names the same lock and owner. A record a user could have written is ignored.

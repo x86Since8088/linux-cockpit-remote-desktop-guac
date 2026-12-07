@@ -614,7 +614,9 @@ class Systemd:
         if not (os.path.exists(base + ".shims.json") or os.path.exists(os.path.join(self.cfg.secret_dir, "shim-state", tag + ".json"))):
             return
         try:
-            self._run("systemctl", "stop", SHIM_UNIT % tag, timeout=self.cfg.shim_timeout)
+            r = self._run("systemctl", "stop", SHIM_UNIT % tag, timeout=self.cfg.shim_timeout)
+            if getattr(r, "returncode", 0):
+                log.error("stopping the shim unit for %s failed (rc=%s): its mount may still exist and the Steam lock stays held", tag, r.returncode)
         except (OSError, subprocess.SubprocessError) as e:
             log.warning("stopping the shim unit for %s failed: %s", tag, e)
         for sfx in (".shims.json", ".shims.result", ".shims.json.new"):

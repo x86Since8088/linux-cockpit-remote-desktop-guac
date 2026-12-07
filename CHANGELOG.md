@@ -4,6 +4,7 @@
   - New shipped lock-only shim `steam-owner-lock` (`runs_in: [login]`, not user-toggleable): a Steam app launch in the owner's login is refused with "Steam is running in your Separate account; close it there first." while the Separate account's Steam holds the profile.
   - Reliable signal: `steam-companion-profile` and `steam-companion-profile-sync` HOLD lock `steam` while their root apply is active (a root-only record `shim-holds/steam.<uid>.<tag>.hold` next to the shim result, written before the first step, removed after the unmount), whether or not any process exists. The broker trusts a record only if root owns it and no one else can write or read it.
   - The process check also matches the Steam snap's bootstrap: `lock.process` takes `exe_glob`, `cmdline_globs` and `cgroup_globs` (world-readable `cmdline` and `cgroup`; no CAP_SYS_PTRACE needed). A companion launch is refused while the owner's Steam is still bootstrapping.
+  - The hold is released only after `/proc/self/mountinfo` shows the Steam mount is really gone: a failed or ineffective unmount keeps the hold and the state, logs an error naming the path and fails the unit's stop; the next stop or the next start of that tag retries it.
   - Schema `shim.json`: `lock.hold`, `lock.held_by`, `process.cmdline_globs/cgroup_globs`; `steps` is optional for a shim with a lock. Not coverable, documented: the owner starting Steam on the physical desktop (docs/SHIMS.md).
 
 ## 1.18.2.20261207 - 2026-12-07
