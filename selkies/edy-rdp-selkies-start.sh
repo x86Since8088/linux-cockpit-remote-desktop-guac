@@ -138,12 +138,19 @@ is_companion() {                                 # the uid is some user's compan
     awk -v u="$uid" '$2==u{f=1} END{exit f?0:1}' "${EDY_RDP_COMPANIONS_FILE:-/etc/edy-rdp/companions}"
 }
 x11_suffix() { if [[ -n "$app" ]]; then printf -- '-app-%s' "$app"; fi; }
+PROC_ROOT="${EDY_RDP_SELKIES_PROC:-/proc}"       # the override exists for the unit tests
+proc_environ() {                                 # $1 = a /proc/<pid> dir -> its environment, one NAME=value per line. Silent and false when it is
+    # not readable: a process of our uid can still refuse (non-dumpable, snap-confine, sandbox, exited meanwhile). The error is the SHELL's
+    # own ("line N: /proc/<pid>/environ: Permission denied" is printed by the failed `<` redirection, BEFORE a later `2>/dev/null` on the
+    # command applies), so the test and the redirections are done in a group whose stderr is closed first.
+    [[ -O "$1" && -r "$1/environ" ]] || return 1
+    { tr '\0' '\n' < "$1/environ"; } 2>/dev/null
+}
 x11_find_display() {                             # DISPLAY of a process of THIS unit run (they carry EDY_RDP_SELKIES_INVOCATION)
     local want="EDY_RDP_SELKIES_INVOCATION=${INVOCATION_ID:-}" d envs v
     [[ -n "${INVOCATION_ID:-}" ]] || return 1
-    for d in /proc/[0-9]*; do
-        [[ -O "$d" ]] || continue
-        envs="$(tr '\0' '\n' < "$d/environ" 2>/dev/null)" || continue
+    for d in "$PROC_ROOT"/[0-9]*; do
+        envs="$(proc_environ "$d")" || continue
         grep -qxF -- "$want" <<< "$envs" || continue
         v="$(grep -m1 '^DISPLAY=:' <<< "$envs")" || continue
         printf '%s\n' "${v#DISPLAY=}"; return 0
@@ -152,9 +159,40 @@ x11_find_display() {                             # DISPLAY of a process of THIS 
 }
 ACT_VARS="DISPLAY XAUTHORITY XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM"
 x11_apply_activation_env() {                     # $1 DISPLAY $2 XAUTHORITY: what D-Bus/systemd-activated services of THIS user manager get
+    # Each command is bounded (a hung bus must not block the start): after 5 s a warning and on.
     ( export DISPLAY="$1" XAUTHORITY="$2" XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb
-      systemctl --user import-environment $ACT_VARS >/dev/null 2>&1 || true
-      dbus-update-activation-environment --systemd $ACT_VARS >/dev/null 2>&1 || true )
+      timeout 5 systemctl --user import-environment $ACT_VARS >/dev/null 2>&1 \
+          || echo "edy-rdp-selkies-start: systemctl --user import-environment failed or timed out (continuing)" >&2
+      timeout 5 dbus-update-activation-environment --systemd $ACT_VARS >/dev/null 2>&1 \
+          || echo "edy-rdp-selkies-start: dbus-update-activation-environment failed or timed out (continuing)" >&2 )
+}
+portal_recover() {                               # COMPANION user manager only: a portal stuck from an earlier attempt (it started with no DISPLAY)
+    # xdg-desktop-portal-gtk failed with "cannot open display:" and xdg-desktop-portal then waits its 120 s activation timeout for it.
+    # Reset what failed and stop xdg-desktop-portal(-gtk), so the NEXT call re-activates them with the environment imported right after.
+    local u st stuck=0
+    for u in xdg-desktop-portal-gtk.service xdg-desktop-portal.service; do
+        st="$(timeout 5 systemctl --user show -p ActiveState --value "$u" 2>/dev/null)" || st=""
+        case "$st" in failed|activating) stuck=1 ;; esac
+    done
+    (( stuck )) || return 0
+    timeout 5 systemctl --user reset-failed xdg-desktop-portal-gtk.service xdg-desktop-portal.service >/dev/null 2>&1 || true
+    timeout 10 systemctl --user stop xdg-desktop-portal.service xdg-desktop-portal-gtk.service >/dev/null 2>&1 \
+        || echo "edy-rdp-selkies-start: could not stop a stuck xdg-desktop-portal (continuing)" >&2
+    return 0
+}
+x11_record() {                                   # $1 DISPLAY $2 XAUTHORITY: the record `reap` and the "desktop wins" test read
+    local rt="$RUNTIME_ROOT/$uid"
+    ( umask 077; printf 'DISPLAY=%s\nXAUTHORITY=%s\n' "$1" "$2" > "$rt/edy-rdp-selkies-x11$(x11_suffix)" ) 2>/dev/null || true
+}
+x11_activate() {                                 # $1 DISPLAY $2 XAUTHORITY: COMPANION only, SYNCHRONOUS (returns after both commands did)
+    # The companion's user manager exists only for Selkies, so its activated services (xdg-desktop-portal(-gtk), the gnome-terminal
+    # server, ...) may get the Selkies display. ONE DISPLAY fits: the desktop's if it runs, else the newest application's (a portal
+    # dialog of another application may then open on the other display). Never done for THIS LOGIN.
+    is_companion || return 0
+    x11_record "$1" "$2"
+    if [[ -n "$app" && -f "$RUNTIME_ROOT/$uid/edy-rdp-selkies-x11" ]]; then return 0; fi
+    portal_recover
+    x11_apply_activation_env "$1" "$2"
 }
 x11_clear_activation_env() {
     systemctl --user unset-environment $ACT_VARS >/dev/null 2>&1 || true
@@ -166,26 +204,22 @@ x11_session() {                                  # $1 = PID of the session proce
     copy="$rt/xauth_edy-rdp-selkies$suf"; rec="$rt/edy-rdp-selkies-x11$suf"
     while :; do
         disp="$(x11_find_display)" && break
-        i=$((i+1)); (( i <= wait * 2 )) || return 0
+        i=$((i+1)); (( i <= wait * 5 )) || return 0
         { [[ -z "$sp" ]] || kill -0 "$sp" 2>/dev/null; } || return 0
-        sleep 0.5
+        sleep 0.2
     done
     cookie="${EDY_RDP_SELKIES_XAUTH_SRC:-$rt/Xauthority}"
     if [[ -r "$cookie" ]]; then
         ( umask 077; cp -f -- "$cookie" "$copy.new" && mv -f -- "$copy.new" "$copy" ) 2>/dev/null || rm -f -- "$copy.new"
     fi
+    # The companion's activation environment comes FIRST (before the xhost grant, which can take seconds): a desktop application
+    # started from the panel asks the portal as soon as it runs. An APPLICATION session does it earlier still, in the launcher
+    # (phase x11-activate-app, before the window manager and the program start), so the helper leaves it alone there.
+    if [[ -z "$app" ]]; then x11_activate "$disp" "$copy"; else x11_record "$disp" "$copy"; fi
     user="$(id -un 2>/dev/null)" || user=""
     if [[ -n "$user" ]] && command -v xhost >/dev/null 2>&1; then
         DISPLAY="$disp" XAUTHORITY="$cookie" timeout 10 xhost "+SI:localuser:$user" >/dev/null 2>&1 \
             || echo "edy-rdp-selkies: xhost grant failed (snap apps may not reach the display)" >&2
-    fi
-    ( umask 077; printf 'DISPLAY=%s\nXAUTHORITY=%s\n' "$disp" "$copy" > "$rec" ) 2>/dev/null || true
-    if is_companion; then
-        # The companion's user manager exists only for Selkies, so its activated services (xdg-desktop-portal(-gtk), the
-        # gnome-terminal server, ...) may get the Selkies display. ONE DISPLAY fits: the desktop's if it runs, else the newest
-        # application's (a portal dialog of another application may then open on the other display). Never done for THIS LOGIN.
-        if [[ -n "$app" && -f "$rt/edy-rdp-selkies-x11" ]]; then :
-        else x11_apply_activation_env "$disp" "$copy"; fi
     fi
 }
 x11_reap() {                                     # ExecStopPost, as the user: remove the copy and the record; hand the activation env on
@@ -250,6 +284,12 @@ case "$phase" in
     # the background helper of `run` (and the unit tests' entry): args after the uid [app]: the session PID
     if [[ -n "$app" ]]; then x11_session "${4:-}"; else x11_session "${3:-}"; fi
     ;;
+  x11-activate|x11-activate-app)
+    # SYNCHRONOUS, run by the application launcher (edy-rdp-selkies-app-exec) once Xvfb is up and BEFORE it starts the window manager
+    # or the program, with DISPLAY and XAUTHORITY of the session in its environment. Companion only (a no-op for This login).
+    [[ -n "${DISPLAY:-}" ]] || exit 0
+    x11_activate "$DISPLAY" "${XAUTHORITY:-}"
+    ;;
   reap|reap-app)
     # Runs as the user in ExecStopPost, after the unit's cgroup was killed. Everything the desktop
     # started carries EDY_RDP_SELKIES_INVOCATION=<this unit run's id> in its environment; the
@@ -264,11 +304,10 @@ case "$phase" in
     self=$$
     kill_matching() {
         local sig=$1 d p
-        for d in /proc/[0-9]*; do
-            p=${d#/proc/}
+        for d in "$PROC_ROOT"/[0-9]*; do
+            p=${d#"$PROC_ROOT"/}
             [[ "$p" != "$self" && "$p" != "$PPID" ]] || continue
-            [[ -O "$d" ]] || continue
-            if tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qxF -- "$want"; then kill "-$sig" "$p" 2>/dev/null || true; fi
+            if proc_environ "$d" | grep -qxF -- "$want"; then kill "-$sig" "$p" 2>/dev/null || true; fi
         done
     }
     kill_matching TERM
@@ -318,13 +357,16 @@ case "$phase" in
     # org.freedesktop.host.portal.Registry; the value is APPENDED to any GDK_DEBUG already set. GTK_USE_PORTAL=0 is the GTK3
     # switch; GIO_USE_PORTALS (gio/gportalsupport.c) only turns portals ON when it starts with "1" outside a sandbox, so "0" pins
     # GLib's own portal use (GNetworkMonitor, GProxyResolver, GAppInfo) off.
+    # ADW_DISABLE_PORTAL=1: libadwaita (GNOME apps: gnome-calculator, Ptyxis) reads the Settings portal itself (AdwSettingsImplPortal),
+    # which GDK's no-portals does not cover; adw_settings_impl_portal_new() returns before it creates the org.freedesktop.portal.Desktop
+    # proxy when adw_get_disable_portal() is true (libadwaita src/adw-settings-impl.c: g_getenv ("ADW_DISABLE_PORTAL") with first char '1').
     # Do NOT "fix" This login by importing DISPLAY into the user manager (systemctl --user set-environment /
     # dbus-update-activation-environment): that would point the portals and every other activated service of the user's REAL
     # session at the Selkies display.
     # COMPANION: its user manager exists only for Selkies, so there the display IS imported (x11_session, in the background, once
     # Xvfb is up) and the portals keep working (the snap file chooser goes through the portal): no no-portals variables.
     if ! is_companion; then
-        export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}no-portals" GTK_USE_PORTAL=0 GIO_USE_PORTALS=0
+        export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}no-portals" GTK_USE_PORTAL=0 GIO_USE_PORTALS=0 ADW_DISABLE_PORTAL=1
     fi
     # cookie copy for snap apps + xhost grant + (companion) activation environment: needs the display number, so it runs beside
     # Selkies. `exec` below keeps this PID, which the helper watches.
