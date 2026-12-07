@@ -176,6 +176,9 @@ echo "== headless session-port firewall: stateful rule + reserved ports (I61) ==
 # reproduces the incident. The kernel half SKIPs where userns are unavailable.
 bash "$SRC/tests/headless_nft_test.sh" || { echo "  FAIL"; fail=1; }
 
+echo "== headless state dir (renamed relay group) + refusal reason =="
+bash "$SRC/tests/headless_state_dir_test.sh" || { echo "  FAIL"; fail=1; }
+
 echo "== Playwright end-to-end (external harness, if present) =="
 # The browser suite lives in the working-tree harness cockpit-e2e/ (outside this
 # repo, since it needs a live Cockpit + a throwaway test user). Point E2E_DIR at it

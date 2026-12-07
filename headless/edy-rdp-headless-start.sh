@@ -9,12 +9,14 @@
 # Port = HEADLESS_PORT_BASE + (uid - UID_BASE).  Reachable only via loopback
 # (firewalled by edy-rdp-headless.nft); the SO_PEERCRED relay is the intended
 # path. An ephemeral RDP gate credential is minted per bring-up and written to
-# /run/edy-rdp/headless/<uid>.env (root:edy-rdp 0640) for the relay to read.
+# /run/edy-rdp/headless/<uid>.env (root:cockpit-guac-rdp 0640) for the relay to read.
 set -uo pipefail
 
 HEADLESS_PORT_BASE=${HEADLESS_PORT_BASE:-33000}
 UID_BASE=${UID_BASE:-1000}
 STATE=/run/edy-rdp/headless
+# The relay group was renamed edy-rdp -> cockpit-guac-rdp (1.x); a literal edy-rdp here made every `install -d`/chgrp fail silently.
+GRP=${EDY_RDP_GROUP:-cockpit-guac-rdp}
 
 uid="${1:?usage: edy-rdp-headless-start <uid>}"
 user=$(id -un "$uid" 2>/dev/null) || { echo "no such uid $uid" >&2; exit 2; }
@@ -49,9 +51,9 @@ if [ "$seat_shell" = 1 ]; then
   echo "[headless] REFUSING isolated session: $user already has a seat GNOME desktop." >&2
   echo "[headless] Isolated RDP would share /run/user/$uid with it and has previously killed gnome-shell on disconnect." >&2
   # publish the human reason for the relay to surface to the browser (0640 root:edy-rdp)
-  install -d -o root -g edy-rdp -m 0750 "$STATE" 2>/dev/null || true
+  install -d -o root -g "$GRP" -m 0750 "$STATE" || echo "[headless] cannot create $STATE (group $GRP): the reason below cannot reach the relay" >&2
   ( umask 027; printf '%s' "you are logged into the physical desktop on this machine as $user; the Isolated desktop cannot run alongside a local login. Use the Console or Virtual session instead, or log out locally first." > "$STATE/$uid.err" )
-  chgrp edy-rdp "$STATE/$uid.err" 2>/dev/null || true
+  chgrp "$GRP" "$STATE/$uid.err" 2>/dev/null || true
   exit 3
 fi
 rm -f "$STATE/$uid.err" 2>/dev/null || true
@@ -94,24 +96,24 @@ runU systemctl --user restart gnome-remote-desktop-headless.service
 #     REUSED for the life of that gnome-shell session (so a reconnect is reissued the
 #     SAME desktop); the id file is removed on teardown, so a torn-down-then-recreated
 #     desktop gets a NEW id. Persist it alongside the runtime state.
-install -d -o root -g edy-rdp -m 0750 "$STATE"
+install -d -o root -g "$GRP" -m 0750 "$STATE"
 idf="$STATE/$uid.desktop"
 if [ "${fresh:-0}" = 1 ] || [ ! -s "$idf" ]; then
   desktop_id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "d-$uid-$$-$RANDOM")
   created=$(date +%s)
   ( umask 027; printf 'DESKTOP_ID=%s\nCREATED=%s\n' "$desktop_id" "$created" > "$idf" )
-  chgrp edy-rdp "$idf" 2>/dev/null || true; chmod 0640 "$idf" 2>/dev/null || true
+  chgrp "$GRP" "$idf" 2>/dev/null || true; chmod 0640 "$idf" 2>/dev/null || true
 else
   # shellcheck disable=SC1090
   . "$idf"; desktop_id="$DESKTOP_ID"; created="$CREATED"
 fi
 
-# 5. publish port+cred+desktop-id for the relay (root:edy-rdp 0640)
+# 5. publish port+cred+desktop-id for the relay (root:cockpit-guac-rdp 0640)
 umask 027
 tmp=$(mktemp "$STATE/.$uid.XXXXXX")
 printf 'PORT=%s\nUSER=%s\nCRED=%s\nDESKTOP_ID=%s\nCREATED=%s\n' \
        "$port" "$user" "$cred" "$desktop_id" "$created" > "$tmp"
-chgrp edy-rdp "$tmp"; chmod 0640 "$tmp"; mv "$tmp" "$STATE/$uid.env"
+chgrp "$GRP" "$tmp"; chmod 0640 "$tmp"; mv "$tmp" "$STATE/$uid.env"
 
 # 6. wait for the RDP port
 for i in $(seq 1 15); do ss -ltnH 2>/dev/null | grep -q ":$port " && break; sleep 0.5; done

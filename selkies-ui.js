@@ -17,6 +17,7 @@
     var timersTouched = false;   // the user edited a timer field: only then does Connect send the timers (else the running desktop keeps its own)
     var curMode = "login";
     var curApp = null;           // {id, name, mode}: this page streams ONE application (Applications tab), not the desktop
+    var probed = Promise.resolve();   // settles (never rejects) when the first Selkies probe answered or failed
     var popoutUsed = false;      // a pop-out opened for an application re-attaches to it once (env.popoutApp)
     var reconnectLeft = null;    // seconds the desktop had left when we pressed Connect (for the status line)
     var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
@@ -168,7 +169,7 @@
             probe: function () { return ctl.probe().then(function (r) { if (r && r.ok) { probeInfo = r; idleNote(); if (r.modes && r.sessions && r.sessions[isActive ? curMode : (companionWanted($("target").value) ? "companion" : "login")]) fillTimersFrom(r.modes[isActive ? curMode : (companionWanted($("target").value) ? "companion" : "login")]); } return r; }); },
             reconnectApp: function (a) {
                 if (isActive) return;
-                openApp({ resume: a.app, mode: a.mode }, { id: a.app, name: a.name || a.app, mode: a.mode }, env.appOpenIn ? env.appOpenIn(a.app) : "popout")
+                openApp({ resume: a.app, mode: a.mode, sid: a.public }, { id: a.app, name: a.name || a.app, mode: a.mode, sid: a.public }, env.appOpenIn ? env.appOpenIn(a.app) : "popout")
                     .catch(function () { /* reported */ });
             },
             reconnect: function (mode) {
@@ -559,30 +560,60 @@
             return h && h.req && Date.now() - h.ts < HANDOFF_MS ? h : null;
         } catch (e) { return null; }
     }
+    // A pop-out shows ONE session. A launch hand-over (the opener's request, read once) starts a new one; otherwise the window
+    // re-attaches to exactly the session named by its sid (never to another instance, never starting anything). A window without a
+    // sid (an old link) asks for the running session of that application. If that session is gone the window says so and offers
+    // "Launch again": it does not start a new instance on its own.
     function connectFromPopout(po) {
         var h = takeHandoff(po.app);
-        if (h && env.applySession) env.applySession(h.session || {});
-        return connectApp(h ? h.req : { resume: po.app, mode: po.mode }, { id: po.app, name: (h && h.name) || po.name || po.app, mode: (h && h.mode) || po.mode });
+        if (h) { po.sid = null; if (env.applySession) env.applySession(h.session || {}); }
+        var info = { id: po.app, name: (h && h.name) || po.name || po.app, mode: (h && h.mode) || po.mode, sid: h ? undefined : po.sid || undefined };
+        var req = h ? h.req : po.sid ? { resume: po.app, mode: po.mode, sid: po.sid } : { resume: po.app, mode: po.mode };
+        return connectApp(req, info);
+    }
+    function appEnded(po, info) {
+        var text = "This " + (info.name || po.app) + " session has ended.";
+        if (env.appEnded) env.appEnded(text, function () { relaunch(po, info); }); else env.setStatus(text, "err");
+    }
+    function relaunch(po, info) {
+        var A = global.GuacAppsUI;
+        if (!A || !A.launchRequest) { env.setStatus("Launch " + (info.name || po.app) + " again from the Applications page.", "err"); return Promise.resolve(); }
+        return A.launchRequest(po.app).then(function (r) {
+            if (!r) { env.setStatus((info.name || po.app) + " is not in your Applications any more.", "err"); return; }
+            po.sid = null;
+            if (env.applySession) env.applySession(r.session || {});
+            return connectApp(r.req, r.info).catch(function () { /* reported in the status line */ });
+        });
     }
     function popoutHash(info) {
         return "#seat&target=isolated&stream=selkies&app=" + encodeURIComponent(info.id) + "&appmode=" + (info.mode || "login")
-            + "&appname=" + encodeURIComponent(String(info.name || info.id).slice(0, 64)) + "&go=1";
+            + "&appname=" + encodeURIComponent(String(info.name || info.id).slice(0, 64)) + (info.sid ? "&sid=" + encodeURIComponent(info.sid) : "") + "&go=1";
     }
     // openIn: "popout" opens (or focuses) the application's window; anything else, and a call from inside a pop-out, connects in this page.
     // Returns a Promise; with a pop-out it resolves at once ({popout: window} or {blocked: true}), the window does the rest.
     function openApp(req, info, openIn) {
         if (openIn !== "popout" || (env.popoutApp && env.popoutApp()) || typeof global.open !== "function") return connectApp(req, info);
-        var w = appWins[info.id];
+        // One window per SESSION: its name carries the session id, so a later Connect (the card, Active Sessions) focuses exactly
+        // that window. A launch has no id yet: the window gets a provisional name and renames itself once the session exists.
+        var sid = info.sid || null, wkey = sid || "launch-" + info.id, wname = appPopoutName(wkey), url = global.location.href.split("#")[0] + popoutHash(info);
+        var w = appWins[wkey];
         if (!req.resume) putHandoff(info, req);               // a launch: a window that is already open picks it up from the storage event
         if (w && !w.closed) { try { w.focus(); } catch (e) { /* ignore */ } return Promise.resolve({ popout: w }); }
-        w = global.open(global.location.href.split("#")[0] + popoutHash(info), appPopoutName(info.id), POPOUT_FEATURES);
+        if (sid) {                                           // an open window of that name (the map was lost by a reload) is focused, never navigated
+            w = global.open("", wname, POPOUT_FEATURES);
+            var fresh = false;
+            try { fresh = !!w && String(w.location.href) === "about:blank"; } catch (e) { fresh = false; }
+            if (w && fresh) { try { w.location.href = url; } catch (e) { /* ignore */ } }
+        } else {
+            w = global.open(url, wname, POPOUT_FEATURES);
+        }
         if (!w) {
             try { global.localStorage.removeItem(HANDOFF + info.id); } catch (e) { /* ignore */ }
             var text = "Your browser blocked the window for " + (info.name || info.id) + ". Allow pop-ups for this site, or click Open window.";
             if (env.appBlocked) env.appBlocked(text, function () { openApp(req, info, openIn); }); else env.setStatus(text, "err");
             return Promise.resolve({ blocked: true });
         }
-        appWins[info.id] = w;
+        appWins[wkey] = w;
         try { w.focus(); } catch (e) { /* ignore */ }
         return Promise.resolve({ popout: w });
     }
@@ -602,7 +633,7 @@
     function connectApp(req, info) {
         if (!ctl || !usable()) { env.setStatus(why(probeInfo ? probeInfo.reason : "not-installed"), "err"); return Promise.reject(new Error("unavailable")); }
         if (isActive) finish(true);                                 // one stream per page: leave the desktop or the other application
-        curApp = { id: info.id, name: info.name || info.id, mode: info.mode || "login" };
+        curApp = { id: info.id, name: info.name || info.id, mode: info.mode || "login", sid: info.sid || null };
         curMode = curApp.mode;
         ctl.setMode(curMode); ctl.setApp(req);
         reconnectLeft = null; intentional = false; isActive = true; tries = 0; superseded = false;
@@ -611,13 +642,22 @@
         $("selkies-bar").hidden = false; setBar("Starting\u2026");
         env.setBusy(true);
         return ctl.begin().then(function () {
+            var st = ctl.state(), sid = st && typeof st.sid === "string" ? st.sid : null;
+            if (curApp && sid) {                                        // the session exists: this window now belongs to exactly it
+                curApp.sid = sid;
+                if (env.popoutApp && env.popoutApp()) {
+                    if (env.setSid) env.setSid(sid);
+                    try { global.name = appPopoutName(sid); } catch (e) { /* ignore */ }
+                }
+            }
             showFrame();
             if (!tickTimer) tickTimer = global.setInterval(tick, 1000);
             tick();
             if (watcher) watcher.poll();
         }, function (e) {
-            var code = e && e.message, name = curApp ? curApp.name : "";
-            env.setStatus(name + " could not be started: " + why(code), "err");
+            var code = e && e.message, name = curApp ? curApp.name : "", po = env.popoutApp ? env.popoutApp() : null;
+            if (code === "not-running" && req.resume && po) appEnded(po, info);   // the pop-out's session is gone: say so, no new start
+            else env.setStatus(name + (req.resume ? " could not be reached: " : " could not be started: ") + why(code), "err");
             finish(false);
             throw e;
         });
@@ -697,11 +737,26 @@
         });
         var cs = $("companion-setup");
         if (cs) cs.addEventListener("click", setupCompanion);
-        ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; startIdleWatcher(); refresh($("target").value); idleNote(); return loadCompanion(); },
-                         function () { probeInfo = null; refresh($("target").value); });
+        probed = ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; startIdleWatcher(); refresh($("target").value); idleNote(); return loadCompanion(); },
+                         function () { probeInfo = null; refresh($("target").value); }).then(function () { /* settled */ }, function () { /* settled */ });
+    }
+    // An application's pop-out ALWAYS connects through the Selkies application path (re-attach or start by id and mode), whatever the
+    // Streaming/Source fields say, and only once the probe has answered. Selkies unusable: the reason is shown, nothing else is tried.
+    function connectPopoutApp() {
+        var po = env && env.popoutApp ? env.popoutApp() : null;
+        if (!po) return Promise.resolve();
+        return probed.then(function () {
+            popoutUsed = true;
+            if (!ctl || !usable()) {
+                env.setStatus(why(probeInfo ? probeInfo.reason : "not-installed"), "err");
+                if (env.setBusy) env.setBusy(false);
+                return;
+            }
+            return connectFromPopout(po).catch(function () { /* reported in the status line */ });
+        });
     }
 
-    global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
+    global.GuacSelkiesUI = { whenProbed: function () { return probed; }, connectPopoutApp: connectPopoutApp, init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
                              _wording: wording, connectApp: connectApp, openApp: openApp, appOpenIn: appOpenIn, appPopoutName: appPopoutName, _takeHandoff: takeHandoff, stopSession: stopSession, currentApp: function () { return curApp; },

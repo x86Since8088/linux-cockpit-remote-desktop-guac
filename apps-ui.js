@@ -243,8 +243,8 @@
         var p = it.profile, s = sel();
         if (!s || !s.usable()) { status(T["x-texts"].needSelkies, "err"); return Promise.resolve(); }
         var run = running[p.id], mode = (run && run.mode) || p.runs_in, openIn = s.appOpenIn(p);
-        var req = run ? { resume: p.id, mode: mode } : it.source === "admin" ? { catalog: p.id, mode: p.runs_in } : { app: p, mode: p.runs_in };
-        var info = { id: p.id, name: p.name, mode: run ? mode : p.runs_in, session: p.session || {} };
+        var req = run ? { resume: p.id, mode: mode, sid: run.public } : it.source === "admin" ? { catalog: p.id, mode: p.runs_in } : { app: p, mode: p.runs_in };
+        var info = { id: p.id, name: p.name, mode: run ? mode : p.runs_in, session: p.session || {}, sid: run ? run.public : undefined };
         status(fill(T["x-texts"][run ? "connecting" : "launching"], { name: p.name }));
         if (openIn === "popout") {
             return s.openApp(req, info, "popout").then(function (r) { if (r && r.popout) return refreshRunning().catch(function () {}); }, function () { /* reported */ });
@@ -440,10 +440,22 @@
         }, 10000);
         return go;
     }
+    var initP = null;
+    // The request that STARTS an application again from its saved profile (a pop-out whose session ended: "Launch again").
+    // null when the profile is not in the user's list or the administrator catalog any more.
+    function launchRequest(id) {
+        return (initP || Promise.resolve()).then(function () { return pageSchema ? loadProfiles() : null; }).then(function () {
+            var it = itemById(id);
+            if (!it) return null;
+            var p = it.profile;
+            return { req: it.source === "admin" ? { catalog: p.id, mode: p.runs_in } : { app: p, mode: p.runs_in },
+                     info: { id: p.id, name: p.name, mode: p.runs_in }, session: p.session || {} };
+        }, function () { return null; });
+    }
     function init(e) {
         env = e;
         if (!global.cockpit || !$("apps-root")) return Promise.resolve();
-        return Promise.all([global.cockpit.user(), global.GuacSessionForm.loadAll(["schema/apps-page.json", "schema/app-profile.json", "schema/session-types.json"])]).then(function (r) {
+        return initP = Promise.all([global.cockpit.user(), global.GuacSessionForm.loadAll(["schema/apps-page.json", "schema/app-profile.json", "schema/session-types.json"])]).then(function (r) {
             home = r[0].home || "";
             registry = r[1];
             profSchema = registry["edy-rdp:schema:app-profile"];
@@ -456,7 +468,7 @@
         }, function (err) { status("The Applications page definition could not be loaded: " + (err && err.message ? err.message : err), "err"); });
     }
 
-    var api = { init: init, show: show, launch: launch, openInFor: openInFor, renderCatalog: renderCatalog, openEditor: openEditor, saveEditor: saveEditor,
+    var api = { init: init, show: show, launch: launch, launchRequest: launchRequest, openInFor: openInFor, renderCatalog: renderCatalog, openEditor: openEditor, saveEditor: saveEditor,
                 listInstalled: listInstalled, loadProfiles: loadProfiles, parseDesktopEntry: parseDesktopEntry, splitExec: splitExec, profileFromEntry: profileFromEntry,
                 isSnap: isSnap, iconNode: iconNode, slug: slug, uniqueId: uniqueId, iconCandidates: iconCandidates, parseBlocks: parseBlocks, SCAN: SCAN };
     // test seam (tests/js/apps_ui.test.js): the module's private state without a Cockpit page

@@ -2682,6 +2682,66 @@ class Applications(unittest.TestCase):
         b3._wait_ready = lambda uid, app=None: True
         self.assertEqual(b3.restore(), 0)
 
+    def test_resume_by_public_id_is_exactly_that_session_and_owner_checked(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        first = b.start(ME, None, None, profile=self.prof())
+        pub = first["public"]
+        r = b.resume(ME, None, None, public=pub)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["public"], r["app"], r["mode"], r["app_name"]), (pub, "gimp", "login", "GIMP"))
+        self.assertTrue(b.issue(ME, BR1, r["session"])["ok"])
+        self.assertTrue(b.resume(ME, "login", "gimp", public=pub)["ok"], "mode and app, when given, must match")
+        # another uid, a wrong app, a wrong mode, an unknown id and a malformed id are all refused, and nothing starts
+        for who, mode, app, p in ((ME + 1, None, None, pub), (ME, None, "other", pub), (ME, "companion", None, pub),
+                                  (ME, None, None, "0" * 16), (ME, None, None, "../x"), (ME, None, None, 5)):
+            r = b.resume(who, mode, app, public=p)
+            self.assertFalse(r["ok"], (who, mode, app, p))
+        self.assertEqual(b.resume(ME + 1, None, None, public=pub)["reason"], "not-running", "no oracle for another user's id")
+        self.assertEqual(len(sysd.specs), 1, "resume never starts anything")
+
+    def test_an_ended_public_id_is_not_running_and_starts_nothing(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        pub = b.start(ME, None, None, profile=self.prof())["public"]
+        self.assertTrue(b.stop(ME, public=pub)["ok"])
+        r = b.resume(ME, None, None, public=pub)
+        self.assertEqual((r["ok"], r["reason"]), (False, "not-running"))
+        self.assertEqual(len(sysd.specs), 1)
+
+    def test_the_public_id_survives_a_broker_restart(self):
+        d = tempfile.mkdtemp(); path = os.path.join(d, "sessions.json")
+        b, sysd, clock, _, alive = self.mk(sessions_file=path)
+        alive.add(BR1)
+        pub = b.start(ME, None, None, profile=self.prof())["public"]
+        self.assertIn(pub, open(path).read(), "the public id is stored (it is not a secret)")
+        c = B.Config(**dict(b.cfg.__dict__))
+        b2 = B.Broker(c, sysd=sysd, now=clock, secret=b"z" * 32, alive=lambda br: tuple(br) in alive, audit_fn=lambda l: None)
+        b2._wait_ready = lambda uid, app=None: True
+        self.assertEqual(b2.restore(), 1)
+        self.assertEqual(list(b2.sessions.values())[0].public, pub, "same id although the per-process key changed")
+        r = b2.resume(ME, None, None, public=pub)
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(b2.resume(ME + 1, None, None, public=pub)["ok"])
+        # a tampered id in the file is replaced by a fresh one, never trusted
+        doc = json.loads(open(path).read())
+        for rec in doc["sessions"]:
+            rec["public"] = "not-a-public-id"
+        open(path, "w").write(json.dumps(doc)); os.chmod(path, 0o600)
+        b3 = B.Broker(c, sysd=sysd, now=clock, secret=b"y" * 32, alive=lambda br: tuple(br) in alive, audit_fn=lambda l: None)
+        b3._wait_ready = lambda uid, app=None: True
+        self.assertEqual(b3.restore(), 1)
+        self.assertRegex(list(b3.sessions.values())[0].public, r"^[0-9a-f]{16}$")
+
+    def test_the_wire_dispatch_resumes_by_public_id(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        srv = B.Server(b, None)
+        pub = srv._dispatch("start", ME, BR1, {"mode": "login", "app": self.prof()})["public"]
+        self.assertTrue(srv._dispatch("resume", ME, BR1, {"public": pub, "app": "gimp", "mode": "login"})["ok"])
+        self.assertTrue(srv._dispatch("resume", ME, BR1, {"public": pub})["ok"])
+        self.assertFalse(srv._dispatch("resume", ME + 1, BR1, {"public": pub})["ok"])
+
     def test_the_wire_dispatch_carries_start_and_resume(self):
         b, sysd, clock, lines, alive = self.mk()
         alive.add(BR1)

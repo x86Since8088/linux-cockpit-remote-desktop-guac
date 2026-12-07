@@ -371,6 +371,9 @@ def verify_upstream_peer(sock, uid):
         raise ValueError("upstream peer pid gone")
 
 
+PUBLIC_RE = re.compile(r"^[0-9a-f]{16}\Z")      # a session's public id (hex of an HMAC / its persisted copy)
+
+
 def _ct_eq(a, b):
     """Constant-time equality of two plain values (compared as their repr bytes)."""
     return hmac.compare_digest(repr(a).encode(), repr(b).encode())
@@ -1077,20 +1080,38 @@ class Broker:
             with self._lock:
                 self._app_pending.discard(key)
 
-    def resume(self, uid, mode, app):
+    def _session_by_public_locked(self, uid, public, mode=None, app=None):
+        """The caller's OWN application session with this public id (stable across a broker restart), or None. The id is the
+        instance key of the attach protocol: a later multi-instance change only has to change how sessions are keyed, not this."""
+        for x in self.sessions.values():
+            if x.app and x.uid == uid and _ct_eq(x.public, public) and (mode is None or x.mode == mode) and (app is None or x.app == app):
+                return x
+        return None
+
+    def resume(self, uid, mode, app, public=None):
         """A fresh session handle for the caller's own RUNNING application session (the page lost its handle: a reload, another
-        window, the Active Sessions list). Never starts anything."""
+        window, the Active Sessions list). Never starts anything. With `public` (the session id a pop-out carries as sid=) it is
+        EXACTLY that session, owner-checked by uid; mode and app, when given, must match it. A missing, ended or foreign id is
+        "not-running" (no oracle for other users' ids)."""
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "resume", why="uid-policy")
-        if mode not in MODES or not isinstance(app, str) or not AP.APP_ID_RE.match(app):
+        if public is not None:
+            if not isinstance(public, str) or not PUBLIC_RE.match(public) \
+                    or (mode is not None and mode not in MODES) or (app is not None and not (isinstance(app, str) and AP.APP_ID_RE.match(app))):
+                return self._fail(uid, "resume", count=False, why="bad-request")
+        elif mode not in MODES or not isinstance(app, str) or not AP.APP_ID_RE.match(app):
             return self._fail(uid, "resume", count=False, why="bad-request")
         with self._lock:
             if self._locked(uid):
                 return dict(DENIED)
-            sess = self.sessions.get(self.by_app.get((uid, mode, app)))
+            if public is not None:
+                sess = self._session_by_public_locked(uid, public, mode, app)
+            else:
+                sess = self.sessions.get(self.by_app.get((uid, mode, app)))
             if sess is None:
-                self.audit("resume", uid, "unavailable", app=app)
+                self.audit("resume", uid, "unavailable", app=app or "-")
                 return {"ok": False, "error": "unavailable", "reason": "not-running"}
+            mode, app = sess.mode, sess.app
             handle = secrets.token_urlsafe(32)
             self.handles[self.H(handle)] = {"uid": uid, "gen": sess.gen}
             mine = [h for h, v in self.handles.items() if v["uid"] == uid]
@@ -1100,7 +1121,7 @@ class Broker:
             view = self._idle_locked(sess, self.now())
         self.audit("resume", uid, "ok", pub=sess.public, mode=mode)
         return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode,
-                "timers": view, "clamped": [], "app": app}
+                "timers": view, "clamped": [], "app": app, "app_name": sess.app_name}
 
     def _start(self, uid, mode, req_timers, prof):
         app_id = prof["id"] if prof else None
@@ -1377,7 +1398,7 @@ class Broker:
         if not path:
             return
         recs = [dict({"gen": x.gen, "uid": x.uid, "mode": x.mode, "run_uid": x.run_uid, "invocation": x.invocation,
-                      "started": x.started, "disconnected": x.o_disc, "input": x.o_input, "lifetime": x.o_life, "keep": bool(x.keep),
+                      "started": x.started, "public": x.public, "disconnected": x.o_disc, "input": x.o_input, "lifetime": x.o_life, "keep": bool(x.keep),
                       "shims": list(x.shims)},
                      **({"app": x.app, "app_name": x.app_name, "app_icon": x.app_icon} if x.app else {}))
                 for x in self.sessions.values()]
@@ -1440,7 +1461,10 @@ class Broker:
                     with self._lock:
                         if ((uid, mode) in self.by_uid if app is None else (uid, mode, app) in self.by_app) or gen in self.sessions:
                             continue
-                        sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid, app=app, app_name=app_name, app_icon=app_icon)
+                        pub = r.get("public")        # the SAME public id across a broker restart or deploy (it is not a secret)
+                        if not (isinstance(pub, str) and PUBLIC_RE.match(pub)) or any(x.public == pub for x in self.sessions.values()):
+                            pub = self._public(gen)
+                        sess = Session(uid, gen, inv, self.now(), pub, mode, run_uid, app=app, app_name=app_name, app_icon=app_icon)
                         sess.started = min(started, self.now())
                         self.sessions[gen] = sess
                         if app is None:
@@ -1995,6 +2019,8 @@ class Server:
         if op == "start":
             return b.start(uid, mode, req.get("timers"), profile=req.get("app"), catalog=req.get("catalog"))
         if op == "resume":
+            if "public" in req:                                  # the pop-out's sid=: exactly that session
+                return b.resume(uid, mode, req.get("app"), public=req.get("public"))
             return b.resume(uid, mode or "login", req.get("app"))
         if op == "set-timers":
             return b.set_timers(uid, req.get("timers"), session=req.get("session") if "session" in req else None,

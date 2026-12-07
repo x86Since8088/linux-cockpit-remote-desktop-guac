@@ -80,6 +80,7 @@
         })();
         var mode = "login";          // "companion" runs the desktop as the user's separate account (setMode before begin)
         var app = null;              // see setApp
+        var publicId = null;         // the public id of the session begin() reached (the pop-out's sid=)
         var superseded = false;      // the broker told us another page took the desktop: no attach until takeBack()
 
         // ---- the secrets: closure variables only --------------------------------
@@ -97,7 +98,7 @@
         function state() {
             return { phase: phase, haveKey: !!key, expInMs: key ? Math.max(0, expMs - now()) : 0,
                      ttlMs: ttlMs, renewals: renewals, reissues: reissues, error: lastError,
-                     streams: streams.length, superseded: superseded };
+                     streams: streams.length, superseded: superseded, sid: publicId };
         }
 
         // ---- one request/response over a fresh short channel --------------------
@@ -165,7 +166,9 @@
             superseded = false;
             setPhase("starting", "");
             var req = mode === "companion" ? { op: "start", mode: "companion" } : { op: "start" };
-            if (app && app.resume) req = { op: "resume", mode: mode, app: app.resume };
+            // {resume: <app id>, sid: <public session id>} re-attaches to EXACTLY that session (the broker checks the owner); without a sid
+            // (an old link) it asks for the running session of that application. Never starts anything.
+            if (app && app.resume) req = app.sid ? { op: "resume", mode: mode, app: app.resume, public: app.sid } : { op: "resume", mode: mode, app: app.resume };
             else if (app) { req.mode = mode; if (app.app) req.app = app.app; else req.catalog = app.catalog; }
             if (startTimers && !app) { req.timers = startTimers; startTimers = null; }
             return rpc(req, 90000).then(function (r) {
@@ -174,6 +177,7 @@
                     setPhase("error", why); throw new Error(why);
                 }
                 handle = r.session;
+                publicId = typeof r.public === "string" ? r.public : null;
                 ttlMs = (r.ttl || 600) * 1000;
                 return rpc({ op: "issue", session: handle }, 30000);
             }).then(function (r) {
