@@ -295,3 +295,12 @@ test('page: the retained behaviours stay (Connect enabled when Disconnect is dis
   assert.ok(SCHEMA['x-fields'].companion.base.note.includes('isolated from your session'));
   assert.ok(!/GUAC_LABEL|COMPANION_RULES|CLIP_AUTO_SCENARIOS/.test(js + read('selkies-ui.js') + read('selkies-client.js')), 'the scattered tables are gone');
 });
+
+// ---- the engine was generalised for the Applications page: the Session window must not change --------------------
+test('snapshot: the Session window evaluates exactly as before the engine was generalised (every target x streaming x Selkies x companion x admin x sign-in x active)', () => {
+  const snap = require('./fixtures/make_session_form_snapshot.js').snapshot(form.evaluate);
+  const want = JSON.parse(read('tests/js/fixtures/session_form_snapshot.json'));
+  assert.strictEqual(Object.keys(snap).length, 1344);
+  const diff = Object.keys(want).filter((k) => snap[k] !== want[k]);
+  assert.deepStrictEqual(diff, [], 'cases that changed: ' + diff.slice(0, 5).join(', '));
+});

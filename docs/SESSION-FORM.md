@@ -35,3 +35,14 @@ the `edy-seat-chosen` sessionStorage key are not part of the form and are untouc
 3. Add the matching `<option value="...">` (same label) to `#target` in index.html and the entry to `TARGETS` in guac-rdp.js
    (port, mode, flags). The drift tests (`tests/js/session_form.test.js`) fail until the three agree. Add the new target to the `WANT` table
    in that test.
+
+## The same engine drives the Applications page (1.17.0)
+
+`sessionform.js` is not specific to the Session window. A schema names its own type field (`x-type-field`, default `target`; the
+Applications editor uses `runs_in`), may omit `x-types`, and may pull fields from another shipped schema by `$ref` to its `$id`
+(`edy-rdp:schema:session-types#/x-fields/resolution`, resolved by `resolve(schema, registry)`). `render` builds a form from `x-sections`
+(widgets: text, lines = one array item per line, env = NAME=value lines, select, checkbox), `valuesFromProfile` / `profileFromValues` map
+between the form and a JSON document by each field's `path`, and `validateProfile` is the JavaScript twin of `selkies/edy_rdp_apps.py`
+(`tests/app_profile_cases.json` runs through both). The Session window's behaviour is pinned by a snapshot of 1344 evaluations
+(`tests/js/fixtures/session_form_snapshot.json`, generated from the engine as it was in 1.16.0 and compared in `session_form.test.js`).
+Adding a field to the Applications editor: `docs/APPS.md`.

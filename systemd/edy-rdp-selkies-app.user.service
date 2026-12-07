@@ -1,0 +1,22 @@
+[Unit]
+# One APPLICATION of the Applications page (docs/APPS.md), streamed by Selkies on its own: the templated sibling of
+# edy-rdp-selkies.service. A USER unit, installed to /usr/lib/systemd/user/edy-rdp-selkies-app@.service; the instance %i is
+# the application id (^[a-z0-9][a-z0-9-]{0,47}$, checked by the broker and again by the start script). Started and stopped only
+# by the root broker with `systemctl --user -M <user>@.host`, never enabled. Every instance has its own socket
+# (edy-rdp-selkies-app-%i.sock in the user's runtime directory), upstream password, private audio sink and profile file, so a
+# user can run several applications and the normal desktop at the same time.
+Description=edy-rdp Selkies single-application session %i (this user's own session)
+
+[Service]
+Type=simple
+# Same rules as edy-rdp-selkies.service: the user manager's XDG_RUNTIME_DIR and the real session bus, and none of the sandboxing
+# that would stop snap applications, sudo or systemd user scopes working. The settings come from the broker, root-owned.
+EnvironmentFile=-/run/edy-rdp-selkies-secret/%U-app-%i.env
+ExecStart=@LIBEXEC@/edy-rdp-selkies-start run-app %U %i
+# Kill what escaped the cgroup (snap scopes, systemd-run --scope shells) and unload this instance's audio sink.
+ExecStopPost=@LIBEXEC@/edy-rdp-selkies-start reap-app %U %i
+Slice=app.slice
+# CPUQuota= / MemoryMax= / TasksMax= are applied by the broker at every start, as for the desktop.
+Restart=no
+KillMode=control-group
+TimeoutStopSec=15

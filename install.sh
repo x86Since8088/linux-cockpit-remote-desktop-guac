@@ -35,7 +35,7 @@ set -Eeuo pipefail
 # there is no second list to disagree with this one.
 PROJECT=cockpit-guac-rdp
 PAGE_NAME=guac-rdp
-PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css sessionform.js selkies-client.js selkies-ui.js)
+PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css sessionform.js selkies-client.js selkies-ui.js apps-ui.js)
 # An asset directory linked WHOLE - the JC-6 escape hatch, and the only one.
 # It must contain servable assets and nothing else; the top level stays per-file
 # and the payload root is never linked.
@@ -75,6 +75,7 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
          selkies/edy-rdp-selkies-start.sh:edy-rdp-selkies-start
          selkies/edy-rdp-selkies-logoff.py:edy-rdp-selkies-logoff
          selkies/edy-rdp-selkies-firefox.sh:edy-rdp-selkies-firefox
+         selkies/edy-rdp-selkies-app-exec.py:edy-rdp-selkies-app-exec
          depcheck/edy-rdp-depsnapshot.py:edy-rdp-depsnapshot
          selfupdate/edy-rdp-selfupdate-apply.py:edy-rdp-selfupdate-apply
          selfupdate/edy-rdp-selfupdate-rollback.py:edy-rdp-selfupdate-rollback)
@@ -84,7 +85,8 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
 # bootstrap run.
 LIBS=(lib/edy-rdp-env.sh:edy-rdp-env.sh
       lib/edy-rdp-requires.sh:edy-rdp-requires.sh
-      selkies/edy_rdp_companion.py:edy_rdp_companion.py)
+      selkies/edy_rdp_companion.py:edy_rdp_companion.py
+      selkies/edy_rdp_apps.py:edy_rdp_apps.py)
 UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        edy-rdp-relay.service edy-rdp-reaper.service edy-rdp-reaper.timer
        edy-rdp-headless@.service edy-rdp-firewall.service
@@ -131,6 +133,8 @@ SYSFILES=(systemd/edy-rdp-tmpfiles.conf:/usr/lib/tmpfiles.d/edy-rdp.conf
           # The Selkies desktop is a USER unit (it runs in the user's own systemd user manager); a
           # user manager reads units from /usr/lib/systemd/user, not from /etc/systemd/system.
           systemd/edy-rdp-selkies.user.service:/usr/lib/systemd/user/edy-rdp-selkies.service
+          # One application of the Applications page: the templated sibling (one instance per application id).
+          systemd/edy-rdp-selkies-app.user.service:/usr/lib/systemd/user/edy-rdp-selkies-app@.service
           # "Log off remote desktop": in a data dir ONLY the Selkies desktop puts on XDG_DATA_DIRS, never
           # in /usr/share/applications (it must not appear in the physical GNOME menu).
           selkies/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop:/usr/share/edy-rdp/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop
@@ -886,7 +890,7 @@ selkies_stop_user_desktops() {
     local u
     for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $2}'); do
         [[ "$u" =~ ^[a-z_][a-z0-9_.-]*$ ]] || continue
-        systemctl --user -M "$u@.host" stop edy-rdp-selkies.service 2>/dev/null || true
+        systemctl --user -M "$u@.host" stop edy-rdp-selkies.service 'edy-rdp-selkies-app@*.service' 2>/dev/null || true
     done
     # linger the broker enabled for a user who had no manager (markers: /var/lib/edy-rdp-selkies/linger-<uid>)
     local m id

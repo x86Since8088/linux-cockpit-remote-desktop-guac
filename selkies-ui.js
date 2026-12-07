@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //
 // edy-rdp:schema session-types
+// edy-rdp:schema apps-page
 // selkies-ui.js -- the "Streaming: Guacamole (default) / Selkies" choice in the Session modal and the
 // Selkies session toolbar. DOM glue only; credentials live in selkies-client.js. guac-rdp.js calls
 // the hooks (init / refresh / wants / connect / disconnect / active / renderDeps).
@@ -15,6 +16,8 @@
     var watcher = null;          // idle cleanup watcher (selkies-client.js createIdleWatcher)
     var timersTouched = false;   // the user edited a timer field: only then does Connect send the timers (else the running desktop keeps its own)
     var curMode = "login";
+    var curApp = null;           // {id, name, mode}: this page streams ONE application (Applications tab), not the desktop
+    var popoutUsed = false;      // a pop-out opened for an application re-attaches to it once (env.popoutApp)
     var reconnectLeft = null;    // seconds the desktop had left when we pressed Connect (for the status line)
     var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
     var SUPERSEDED_TEXT = "This Selkies desktop was opened in another window or tab";
@@ -26,7 +29,14 @@
         "not-ready": "Your Selkies session did not come up in time.",
         "denied": "The session was refused (it ended or expired). Connect again.",
         "upstream": "The Selkies session did not answer.",
-        "no-companion": "The separate account is not set up yet. Use Set up separate account in the Session window."
+        "no-companion": "The separate account is not set up yet. Use Set up separate account in the Session window.",
+        "too-many-apps": "You already run the most applications this host allows. Close one first.",
+        "containers-unsupported": "Containers are not available yet.",
+        "bad-profile": "The application's settings were refused by the host.",
+        "unknown-catalog-app": "That application is not in the administrator catalog.",
+        "mode-mismatch": "The application cannot run there.",
+        "not-running": "That application is no longer running.",
+        "throttled": "Please wait a few seconds and try again."
     };
     function $(id) { return env.$(id); }
     function why(code) { return REASONS[code] || ("Selkies is unavailable (" + code + ")."); }
@@ -135,9 +145,13 @@
             text: T, toast: env.idleToast,
             onPoll: function (sum) {
                 var b = $("selkies-keep");
-                if (b) { b.textContent = T.keepBadge; b.hidden = !(isActive && sum.keep && sum.keep[curMode]); }
+                if (b) { b.textContent = T.keepBadge; b.hidden = !(isActive && sum.keep && sum.keep[curApp ? "app:" + curApp.id + ":" + curApp.mode : curMode]); }
             },
             probe: function () { return ctl.probe().then(function (r) { if (r && r.ok) { probeInfo = r; idleNote(); if (r.modes && r.sessions && r.sessions[isActive ? curMode : (companionWanted($("target").value) ? "companion" : "login")]) fillTimersFrom(r.modes[isActive ? curMode : (companionWanted($("target").value) ? "companion" : "login")]); } return r; }); },
+            reconnectApp: function (a) {
+                if (isActive) return;
+                connectApp({ resume: a.app, mode: a.mode }, { id: a.app, name: a.name || a.app, mode: a.mode }).catch(function () { /* reported */ });
+            },
             reconnect: function (mode) {
                 // the same action as Connect for that mode: pick Isolated + Selkies with the companion toggle at that mode, press Connect
                 if (isActive) return;
@@ -164,12 +178,14 @@
                 if (typeof x.life_left === "number") state += F(T.lifeCountdown, { minutes: min(x.life_left) });
                 var d = function (sec) { return sec ? min(sec) + " min" : off; };
                 return { mode: x.mode, public: x.public, uid: x.uid, since: x.since, connected: x.streams > 0, keep: !!x.keep,
+                         app: x.app || "", appName: x.app_name || "", appIcon: x.app_icon || "",
                          label: (T.modes[x.mode] || {}).label || x.mode, text: state,
                          timersLine: F(T.timersLine, { disc: d(x.idle_ttl), input: d(x.input_ttl), life: d(x.life_ttl) }),
                          overrides: x.overrides || {}, labels: { edit: T.edit, save: T.save, cancel: T.cancel, keep: T.modes && "Keep Running" } };
             });
         }, function () { return []; });
     }
+    function stopSession(publicHandle) { return ctl ? ctl.stopPublic(publicHandle) : Promise.reject(new Error("unavailable")); }
     // change the timers of a running desktop (public handle from listRows); minutes in, the broker validates and clamps
     function setTimersOf(publicHandle, form) {
         var T = idleSchema();
@@ -212,7 +228,7 @@
         if (reconnectTimer) return;
         if (superseded) setBar(SUPERSEDED_TEXT + ".");
         else if (st.phase === "error") setBar("Session key problem: " + why(st.error));
-        else setBar("Connected. Session key renews in " + fmt(Math.max(0, st.ttlMs / 2 - (st.ttlMs - st.expInMs)))
+        else setBar((curApp ? curApp.name + ": " : "") + "Connected. Session key renews in " + fmt(Math.max(0, st.ttlMs / 2 - (st.ttlMs - st.expInMs)))
                     + " (renewed " + st.renewals + "x)");
     }
 
@@ -416,7 +432,7 @@
     // The broker has no session for this page any more (the user chose "Log off remote desktop" inside the
     // desktop, or it ended another way). Say so, stop every reconnect attempt, and give Connect back.
     function desktopGone() {
-        var text = "Your Selkies desktop was logged off.";
+        var text = curApp ? curApp.name + " was closed." : "Your Selkies desktop was logged off.";
         setBar(text);
         finish(false);
         env.setStatus(text + " Press Connect to start it again.");
@@ -447,6 +463,10 @@
     }
 
     function connect() {
+        var po = !popoutUsed && env.popoutApp ? env.popoutApp() : null;      // a pop-out opened for a running application
+        popoutUsed = true;
+        if (po && !curApp) return connectApp({ resume: po.app, mode: po.mode }, { id: po.app, name: po.name || po.app, mode: po.mode });
+        curApp = null; ctl.setApp(null);
         var tgt = $("target").value;
         if (companionWanted(tgt) && !companionMapped()) {          // the toggle is on but there is no account yet: set it up first
             refreshCompanion(tgt);
@@ -493,9 +513,35 @@
         else if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
         frame = null; capNonce = null; wrap = null;
         if (release !== false) ctl.release();
+        curApp = null; ctl.setApp(null);
         var bar = $("selkies-bar"); if (bar) bar.hidden = true;
         env.setBusy(false);
         refresh($("target").value);
+    }
+    // ---- one application instead of the desktop (the Applications tab, docs/APPS.md) ------------------------
+    // req: {app: <profile>} | {catalog: <id>} | {resume: <id>} (+ mode); info: {id, name, mode}. The same frame, bridge, key
+    // renewal, reconnect and idle handling as the desktop; only the start request differs (selkies-client.js setApp).
+    function connectApp(req, info) {
+        if (!ctl || !usable()) { env.setStatus(why(probeInfo ? probeInfo.reason : "not-installed"), "err"); return Promise.reject(new Error("unavailable")); }
+        if (isActive) finish(true);                                 // one stream per page: leave the desktop or the other application
+        curApp = { id: info.id, name: info.name || info.id, mode: info.mode || "login" };
+        curMode = curApp.mode;
+        ctl.setMode(curMode); ctl.setApp(req);
+        reconnectLeft = null; intentional = false; isActive = true; tries = 0; superseded = false;
+        env.setStatus((req.resume ? "Connecting to " : "Starting ") + curApp.name + "\u2026");
+        $("selkies-bar").hidden = false; setBar("Starting\u2026");
+        env.setBusy(true);
+        return ctl.begin().then(function () {
+            showFrame();
+            if (!tickTimer) tickTimer = global.setInterval(tick, 1000);
+            tick();
+            if (watcher) watcher.poll();
+        }, function (e) {
+            var code = e && e.message, name = curApp ? curApp.name : "";
+            env.setStatus(name + " could not be started: " + why(code), "err");
+            finish(false);
+            throw e;
+        });
     }
     function disconnect() {
         env.setStatus("Disconnected. Your Selkies desktop keeps running; it is stopped after the idle limit, or press End session.");
@@ -525,6 +571,15 @@
             : companionInfo.collision ? companionInfo.name + " exists but is not ours: it will not be used"
             : "not set up (" + (companionInfo.name || "no valid name") + ")", !!(companionInfo && companionInfo.collision));
         row("Offered in the Session modal", usable() ? "yes" : "no" + (probeInfo.reason ? " (" + probeInfo.reason + ")" : ""), !usable());
+        // Applications tab (docs/APPS.md): the window manager that frames a single application. Selkies' own is built in; the others are
+        // OPTIONAL host packages (shown, never required: an application that asks for one that is missing gets Selkies' own).
+        var wms = probeInfo.app_wms || {};
+        row("Applications: window manager (default)", (probeInfo.app_wm || "selkies") + (wms[probeInfo.app_wm || "selkies"] && !wms[probeInfo.app_wm || "selkies"].available ? " (not installed: Selkies' own is used)" : ""));
+        Object.keys(wms).forEach(function (w) {
+            if (!wms[w].binary) return;
+            row("Applications: " + w + " (optional)", wms[w].available ? "installed" : "not installed (optional host package " + wms[w].binary + ")");
+        });
+        row("Applications per user (at most)", String(probeInfo.max_apps || "?"));
     }
 
     function init(e) {
@@ -556,6 +611,13 @@
     global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
+                             connectApp: connectApp, stopSession: stopSession, currentApp: function () { return curApp; },
+                             runningApps: function () { return probeInfo && probeInfo.apps ? probeInfo.apps : []; },
+                             hostFacts: function () {
+                                 var w = (probeInfo && probeInfo.app_wms) || {};
+                                 return { "selkies.usable": usable(), "companion.mapped": companionMapped(),
+                                          "wm.openbox": !!(w.openbox && w.openbox.available), "wm.matchbox": !!(w.matchbox && w.matchbox.available) };
+                             },
                              companionWanted: companionWanted, listRows: listRows, setTimersOf: setTimersOf, timersFromMinutes: timersFromMinutes,
                              _state: function () { return ctl ? ctl.state() : null; } };
 })(window);

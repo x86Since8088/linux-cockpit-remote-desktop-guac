@@ -1,0 +1,236 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "edy-rdp:schema:app-profile",
+  "title": "Application profile",
+  "description": "One application of the Applications page of Remote Desktop for Cockpit as data: what to run (an argument list, never a shell string), where it runs, the session fields it reuses from the Session window (schema/session-types.json, by $ref) and its environment. The page (apps-ui.js, through sessionform.js), the broker (selkies/edy_rdp_apps.py, which validates every launch again) and the per-app launcher read this one file; add a field by editing it and schema/apps-page.json (docs/APPS.md). Stored per user in ~/.config/edy-rdp/apps/<id>.json, or by an administrator in /etc/edy-rdp/apps.d/<id>.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "name",
+    "command",
+    "runs_in"
+  ],
+  "x-refs": [
+    {
+      "file": "selkies/edy_rdp_apps.py",
+      "functions": [
+        "check",
+        "validate_profile",
+        "env_denied",
+        "profile_timers",
+        "single_instance_wrapper",
+        "load_catalog"
+      ]
+    },
+    {
+      "file": "selkies/edy_rdp_selkies_broker.py",
+      "functions": [
+        "start",
+        "list",
+        "restore",
+        "sweep"
+      ]
+    },
+    {
+      "file": "selkies/edy-rdp-selkies-app-exec.py",
+      "functions": [
+        "main",
+        "build_env"
+      ]
+    },
+    {
+      "file": "sessionform.js",
+      "functions": [
+        "check",
+        "resolve",
+        "profileFromValues"
+      ]
+    },
+    {
+      "file": "apps-ui.js",
+      "functions": [
+        "parseDesktopEntry",
+        "profileFromEntry",
+        "launch"
+      ]
+    }
+  ],
+  "properties": {
+    "id": {
+      "title": "Id",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,47}$",
+      "description": "Lower-case letters, digits and hyphens; names the profile file and the running instance."
+    },
+    "name": {
+      "title": "Name",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "icon": {
+      "title": "Icon",
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$|^/usr/share/(?!.*\\.\\.)[A-Za-z0-9._+/@-]{1,240}$",
+      "description": "A desktop icon name (for example org.mozilla.firefox) or a file under /usr/share."
+    },
+    "command": {
+      "title": "Command and arguments",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "prefixItems": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9/][A-Za-z0-9._+/@-]*$"
+        }
+      ],
+      "items": {
+        "type": "string",
+        "maxLength": 1024,
+        "pattern": "^[^\\u0000]*$"
+      },
+      "description": "The program and its arguments as a list; no shell is involved, so quotes, pipes and $variables mean nothing."
+    },
+    "cwd": {
+      "title": "Working folder",
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^$|^/[^\\u0000]*$|^~(/[^\\u0000]*)?$",
+      "description": "An absolute folder or ~ for the home folder; empty means the home folder."
+    },
+    "runs_in": {
+      "title": "Runs in",
+      "enum": [
+        "login",
+        "companion",
+        "container"
+      ],
+      "default": "login"
+    },
+    "wm": {
+      "title": "Window manager",
+      "enum": [
+        "",
+        "selkies",
+        "openbox",
+        "matchbox"
+      ],
+      "default": "",
+      "description": "Empty uses the host setting EDY_RDP_SELKIES_APP_WM (default selkies)."
+    },
+    "session": {
+      "title": "Session",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resolution": {
+          "$ref": "edy-rdp:schema:session-types#/properties/resolution"
+        },
+        "scale": {
+          "$ref": "edy-rdp:schema:session-types#/properties/scale"
+        },
+        "audio": {
+          "$ref": "edy-rdp:schema:session-types#/properties/audio",
+          "default": true
+        },
+        "clipboard": {
+          "$ref": "edy-rdp:schema:session-types#/properties/clipboard",
+          "default": true
+        },
+        "keep": {
+          "$ref": "edy-rdp:schema:session-types#/properties/keep"
+        },
+        "tdisc": {
+          "$ref": "edy-rdp:schema:session-types#/properties/tdisc"
+        },
+        "tinput": {
+          "$ref": "edy-rdp:schema:session-types#/properties/tinput"
+        },
+        "tlife": {
+          "$ref": "edy-rdp:schema:session-types#/properties/tlife"
+        }
+      }
+    },
+    "env": {
+      "title": "Environment variables",
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^[A-Z_][A-Z0-9_]*$",
+        "maxLength": 64
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 4096,
+        "pattern": "^[^\\u0000]*$"
+      }
+    }
+  },
+  "x-env-deny": {
+    "description": "Variable names a profile may not set: they would point the app at another display, bus, home or sound sink, change what is preloaded, or collide with this plugin's own settings. Checked by the page, the broker and the launcher.",
+    "names": [
+      "DISPLAY",
+      "WAYLAND_DISPLAY",
+      "XAUTHORITY",
+      "XDG_RUNTIME_DIR",
+      "XDG_DATA_DIRS",
+      "XDG_SESSION_TYPE",
+      "XDG_CURRENT_DESKTOP",
+      "DESKTOP_SESSION",
+      "DBUS_SESSION_BUS_ADDRESS",
+      "DBUS_SYSTEM_BUS_ADDRESS",
+      "PULSE_SINK",
+      "PULSE_SERVER",
+      "PULSE_SOURCE",
+      "PULSE_RUNTIME_PATH",
+      "HOME",
+      "USER",
+      "LOGNAME",
+      "SHELL",
+      "LD_PRELOAD",
+      "LD_LIBRARY_PATH",
+      "GDK_BACKEND",
+      "QT_QPA_PLATFORM",
+      "SDL_VIDEODRIVER",
+      "MOZ_ENABLE_WAYLAND",
+      "ELECTRON_OZONE_PLATFORM_HINT",
+      "CLUTTER_BACKEND",
+      "DISABLE_WAYLAND",
+      "INVOCATION_ID",
+      "SESSION_MANAGER"
+    ],
+    "prefixes": [
+      "SELKIES_",
+      "EDY_RDP_",
+      "LD_",
+      "XDG_SESSION_"
+    ]
+  },
+  "x-single-instance": {
+    "$comment": "Commands that hand a launch to a running instance of themselves (so the window would open on the physical desktop), by base name, and the Selkies-private wrapper in /usr/libexec/edy-rdp that runs them with their own profile. Add an app here and ship its wrapper (docs/APPS.md).",
+    "firefox": "edy-rdp-selkies-firefox"
+  },
+  "x-wms": {
+    "selkies": {
+      "label": "Selkies (built in)",
+      "binary": null,
+      "description": "Selkies' own window manager with the application alone: no panel, the window maximised, dialogs centred. Nothing to install."
+    },
+    "openbox": {
+      "label": "Openbox",
+      "binary": "openbox",
+      "description": "Optional host package openbox; every normal window maximised."
+    },
+    "matchbox": {
+      "label": "Matchbox",
+      "binary": "matchbox-window-manager",
+      "description": "Optional host package matchbox-window-manager, made for single-application kiosks."
+    }
+  }
+}

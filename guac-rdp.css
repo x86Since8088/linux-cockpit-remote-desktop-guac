@@ -387,3 +387,31 @@ html.fs-noscroll, body.fs-noscroll { overflow: hidden !important; }
 .selkies-fswrap:-webkit-full-screen .selkies-fsbar:hover, .selkies-fswrap:-webkit-full-screen .selkies-fsbar:focus-within { transform:none; }
 .selkies-fsbar button { padding:.1rem .6rem; font-size:.8rem; white-space:nowrap; }
 
+
+/* Applications tab (apps-ui.js): the catalog cards, the editor and the "Add from installed apps" list. The editor and the list
+   share one native <dialog> (#apps-editor), the same idiom as #sessioncard. */
+.apps-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(16rem, 1fr)); gap:.75rem; padding:.5rem .9rem; }
+.app-card { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:.7rem .8rem; display:flex; flex-direction:column; gap:.4rem; }
+.app-card .app-head { display:flex; align-items:center; gap:.5rem; }
+.app-icon { display:inline-flex; align-items:center; justify-content:center; width:2rem; height:2rem; border-radius:6px; background:var(--line); color:var(--ink); font-weight:700; }
+.app-img { width:2rem; height:2rem; object-fit:contain; }
+.app-iconbox { display:inline-flex; vertical-align:middle; margin-right:.4rem; }
+.app-iconbox .app-icon, .app-iconbox .app-img { width:1.25rem; height:1.25rem; font-size:.75rem; }
+.app-meta { display:flex; gap:.3rem; flex-wrap:wrap; }
+.app-card .app-cmd { padding:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.app-card .app-actions { display:flex; gap:.4rem; flex-wrap:wrap; }
+.badge.app-admin { background:var(--line); color:var(--ink); }
+.badge.app-snap { background:var(--line); color:var(--muted); }
+#apps-editor[open] { display:flex; flex-direction:column; gap:.6rem; background:var(--panel); color:var(--ink); border:1px solid var(--line);
+  border-radius:6px; box-shadow:0 8px 32px rgba(0,0,0,.5); padding:1rem 1.2rem; width:34rem; max-width:calc(100vw - 2rem); max-height:calc(100vh - 2rem); overflow:auto; }
+#apps-editor::backdrop { background:rgba(0,0,0,.55); }
+#apps-editor .row { display:flex; gap:.5rem; align-items:center; }
+#apps-editor .f { display:flex; flex-direction:column; align-items:stretch; gap:.15rem; margin-bottom:.4rem; }
+#apps-editor label { color:var(--muted); font-weight:600; font-size:.75rem; }
+#apps-editor input, #apps-editor select, #apps-editor textarea { font:inherit; }
+#apps-editor .sf-area { width:100%; box-sizing:border-box; font-family:monospace; }
+#apps-editor fieldset.sf-section { border:1px solid var(--line); border-radius:4px; padding:.4rem .6rem; }
+#apps-editor .hint { padding:.1rem 0; }
+#apps-editor .hint.err { color:var(--err); }
+.apps-installed { max-height:50vh; overflow:auto; }
+.app-installed-row { padding:.2rem 0; border-bottom:1px solid var(--line); }

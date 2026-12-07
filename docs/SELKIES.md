@@ -453,6 +453,14 @@ Broker ops: `start` takes an optional `timers` ({disconnected, input, lifetime i
   --with-selkies`, and Playwright: Session modal, desktop, typing, inside the desktop `systemctl --user is-system-running` answers and `systemd-run --user --scope true` succeeds on the user's real bus, TTL renewal, a second user, leak scan, no CSP refusal / AudioWorklet error on load, a second login of the same
   user superseding the first (no ping-pong, Take it back).
 
+## One application instead of the desktop (1.17.0)
+
+The same broker, unit, frame and key handling stream a single application: see `docs/APPS.md` (the Applications tab, the profile, the
+`edy-rdp-selkies-app@<id>.service` template, `prepare-app`/`run-app`/`cleanup-app`/`reap-app` phases of `edy-rdp-selkies-start`, the launcher
+`edy-rdp-selkies-app-exec`, window managers). Broker ops `start` (with `app` or `catalog`) and `resume`; settings `EDY_RDP_SELKIES_MAX_APPS` and
+`EDY_RDP_SELKIES_APP_WM`. The desktop path is unchanged except: the per-user stream cap allows the desktop plus the applications, `stop` releases the
+user's lingering manager only when nothing else of that user is running, and `probe` and `list` carry the extra application fields.
+
 ## Known limits
 
 See `todo.md`: the Selkies session does not

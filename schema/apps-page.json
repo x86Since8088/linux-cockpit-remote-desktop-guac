@@ -1,0 +1,742 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "edy-rdp:schema:apps-page",
+  "title": "Applications page",
+  "description": "The Applications page of Remote Desktop for Cockpit as data: the catalog (cards and their actions), the editor (sections, the widget, label, help and rules of every field), the Add from installed apps panel and the texts. apps-ui.js renders it through sessionform.js; the fields' types and limits come from schema/app-profile.json and the session fields from schema/session-types.json, both by $ref. Add a field: one entry in properties, one in x-fields, its name in a section (docs/APPS.md).",
+  "type": "object",
+  "x-type-field": "runs_in",
+  "x-refs": [
+    {
+      "file": "apps-ui.js",
+      "functions": [
+        "init",
+        "renderCatalog",
+        "openEditor",
+        "saveEditor",
+        "launch",
+        "connectRunning",
+        "parseDesktopEntry",
+        "profileFromEntry",
+        "listInstalled",
+        "loadProfiles"
+      ]
+    },
+    {
+      "file": "index.html",
+      "ids": [
+        "tab-apps",
+        "panel-apps",
+        "apps-root",
+        "apps-status"
+      ]
+    },
+    {
+      "file": "sessionform.js",
+      "functions": [
+        "render",
+        "resolve",
+        "profileFromValues",
+        "valuesFromProfile",
+        "validateProfile",
+        "create",
+        "evaluate"
+      ]
+    },
+    {
+      "file": "selkies-ui.js",
+      "functions": [
+        "connectApp",
+        "stopSession",
+        "listRows"
+      ]
+    },
+    {
+      "file": "guac-rdp.js",
+      "functions": [
+        "selectTab",
+        "renderSessions",
+        "selkiesRows"
+      ]
+    }
+  ],
+  "x-facts": {
+    "companion.mapped": "the separate account is set up (bool)",
+    "wm.openbox": "the optional host package openbox is installed (bool)",
+    "wm.matchbox": "the optional host package matchbox-window-manager is installed (bool)",
+    "command.snap": "the command is a snap application (bool); snap apps run in This login or Separate account only",
+    "editing": "an existing profile is open: its id is fixed (bool)",
+    "readonly": "the profile belongs to the administrator catalog: nothing can be changed (bool)",
+    "selkies.usable": "Selkies is usable on this host (bool)"
+  },
+  "properties": {
+    "id": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/id"
+    },
+    "name": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/name"
+    },
+    "icon": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/icon"
+    },
+    "command": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/command"
+    },
+    "cwd": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/cwd"
+    },
+    "runs_in": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/runs_in"
+    },
+    "wm": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/wm"
+    },
+    "resolution": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/resolution"
+    },
+    "scale": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/scale"
+    },
+    "audio": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/audio"
+    },
+    "clipboard": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/clipboard"
+    },
+    "keep": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/keep"
+    },
+    "tdisc": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/tdisc"
+    },
+    "tinput": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/tinput"
+    },
+    "tlife": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/tlife"
+    },
+    "env": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/env"
+    }
+  },
+  "x-order": [
+    "name",
+    "id",
+    "icon",
+    "command",
+    "cwd",
+    "runs_in",
+    "wm",
+    "resolution",
+    "scale",
+    "audio",
+    "clipboard",
+    "keep",
+    "tdisc",
+    "tinput",
+    "tlife",
+    "env"
+  ],
+  "x-sections": [
+    {
+      "id": "app",
+      "title": "Application",
+      "fields": [
+        "name",
+        "id",
+        "icon",
+        "command",
+        "cwd"
+      ]
+    },
+    {
+      "id": "runs",
+      "title": "Runs in",
+      "fields": [
+        "runs_in",
+        "wm"
+      ]
+    },
+    {
+      "id": "session",
+      "title": "Session",
+      "intro": "The same fields as the Session window.",
+      "fields": [
+        "resolution",
+        "scale",
+        "audio",
+        "clipboard",
+        "keep",
+        "tdisc",
+        "tinput",
+        "tlife"
+      ]
+    },
+    {
+      "id": "env",
+      "title": "Environment",
+      "fields": [
+        "env"
+      ]
+    }
+  ],
+  "x-fields": {
+    "name": {
+      "id": "ap-name",
+      "kind": "text",
+      "path": "name",
+      "label": "Name",
+      "size": 32,
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "assist": "Free text; the Id below follows it until you edit the Id.",
+      "manageEnabled": true,
+      "errorText": "Give the application a name (1 to 64 characters, no control characters)."
+    },
+    "id": {
+      "id": "ap-id",
+      "kind": "text",
+      "path": "id",
+      "label": "Id",
+      "size": 24,
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "editing": true
+            },
+            "then": {
+              "enabled": false,
+              "note": "The Id of a saved application cannot change. Duplicate it to get another."
+            }
+          },
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "hint": "Lower-case letters, digits and hyphens. Names the profile file and the running instance.",
+      "assist": "Derived from the Name (a slug); fixed once the application is saved.",
+      "manageEnabled": true,
+      "errorText": "Use lower-case letters, digits and hyphens, up to 48, starting with a letter or digit."
+    },
+    "icon": {
+      "id": "ap-icon",
+      "kind": "text",
+      "path": "icon",
+      "label": "Icon",
+      "size": 40,
+      "omitEmpty": true,
+      "placeholder": "org.mozilla.firefox or /usr/share/icons/...",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "hint": "A desktop icon name, or a file under /usr/share.",
+      "assist": "Filled in by Add from installed apps; typed by hand otherwise. No drop-down: the host's icon theme has thousands of names.",
+      "manageEnabled": true,
+      "errorText": "An icon name such as org.mozilla.firefox, or a file under /usr/share."
+    },
+    "command": {
+      "id": "ap-command",
+      "kind": "lines",
+      "path": "command",
+      "label": "Command and arguments",
+      "rows": 4,
+      "driver": true,
+      "placeholder": "/usr/bin/firefox\n--new-window",
+      "hint": "One argument per line, the program first. No shell is involved: quotes, pipes and $variables mean nothing here.",
+      "assist": "Filled in by Add from installed apps (the Exec line, field codes removed). One per line is the assist for an argument list: it cannot be mis-quoted.",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "manageEnabled": true,
+      "errorText": "One argument per line; the first line is the program (a name or an absolute path, not an option)."
+    },
+    "cwd": {
+      "id": "ap-cwd",
+      "kind": "text",
+      "path": "cwd",
+      "label": "Working folder",
+      "size": 40,
+      "omitEmpty": true,
+      "placeholder": "~",
+      "hint": "Empty or ~ is your home folder.",
+      "assist": "Defaults to your home folder (empty); the host's desktop entries rarely set one.",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "manageEnabled": true,
+      "errorText": "An absolute folder, or ~ for your home folder."
+    },
+    "runs_in": {
+      "id": "ap-runs-in",
+      "kind": "select",
+      "path": "runs_in",
+      "label": "Runs in",
+      "driver": true,
+      "manageEnabled": true,
+      "optionLabels": {
+        "login": "This login",
+        "companion": "Separate account",
+        "container": "Container"
+      },
+      "base": {
+        "visible": true,
+        "default": "login",
+        "options": {
+          "login": {
+            "label": "This login"
+          },
+          "companion": {
+            "label": "Separate account",
+            "requires": "companion.mapped",
+            "unavailableLabel": "Separate account (not set up)",
+            "unavailableReason": "Set up the separate account in the Session window first."
+          },
+          "container": {
+            "label": "Container",
+            "disabled": true,
+            "reason": "Containers arrive in phase A2"
+          }
+        },
+        "notes": [
+          {
+            "if": {
+              "runs_in": "login"
+            },
+            "text": "Runs as you, in your own login session: your files, settings and snap apps."
+          },
+          {
+            "if": {
+              "runs_in": "companion"
+            },
+            "text": "Runs as your separate account (same files through the shared folder, own settings)."
+          },
+          {
+            "if": {
+              "command.snap": true
+            },
+            "text": " This is a snap application: it runs in This login or Separate account only."
+          }
+        ],
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "assist": "A drop-down of the places an application can run; unavailable choices say why."
+    },
+    "wm": {
+      "id": "ap-wm",
+      "kind": "select",
+      "path": "wm",
+      "label": "Window manager",
+      "omitEmpty": true,
+      "manageEnabled": true,
+      "base": {
+        "visible": true,
+        "default": "",
+        "options": {
+          "": {
+            "label": "Host default"
+          },
+          "selkies": {
+            "label": "Selkies (built in)"
+          },
+          "openbox": {
+            "label": "Openbox",
+            "requires": "wm.openbox",
+            "unavailableLabel": "Openbox (not installed)",
+            "unavailableReason": "Optional host package: openbox."
+          },
+          "matchbox": {
+            "label": "Matchbox",
+            "requires": "wm.matchbox",
+            "unavailableLabel": "Matchbox (not installed)",
+            "unavailableReason": "Optional host package: matchbox-window-manager."
+          }
+        },
+        "notes": [
+          {
+            "if": {},
+            "text": "Keeps dialogs on top and the window filling the stream. Host default is EDY_RDP_SELKIES_APP_WM."
+          }
+        ],
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "assist": "A drop-down of the supported window managers; packages that are not installed are disabled with the reason."
+    },
+    "resolution": {
+      "$ref": "edy-rdp:schema:session-types#/x-fields/resolution",
+      "id": "ap-resolution",
+      "wrap": "ap-resolution-wrap",
+      "noteId": "ap-resolution-note",
+      "path": "session.resolution",
+      "label": "Resolution",
+      "omitEmpty": false,
+      "hint": "Selkies sizes the stream to the browser window; this is kept for engines that need a fixed size.",
+      "assist": "A drop-down (the Session window's).",
+      "manageEnabled": true,
+      "base": {
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ],
+        "visible": true
+      }
+    },
+    "scale": {
+      "$ref": "edy-rdp:schema:session-types#/x-fields/scale",
+      "id": "ap-scale",
+      "wrap": "ap-scale-wrap",
+      "noteId": "ap-scale-note",
+      "path": "session.scale",
+      "label": "Scale",
+      "assist": "A drop-down (the Session window's).",
+      "manageEnabled": true,
+      "base": {
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ],
+        "visible": true
+      }
+    },
+    "audio": {
+      "$ref": "edy-rdp:schema:session-types#/x-fields/audio",
+      "id": "ap-audio",
+      "wrap": "ap-audio-wrap",
+      "noteId": "ap-audio-note",
+      "path": "session.audio",
+      "label": "Sound",
+      "assist": "A check box.",
+      "manageEnabled": true,
+      "base": {
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ],
+        "visible": true
+      }
+    },
+    "clipboard": {
+      "$ref": "edy-rdp:schema:session-types#/x-fields/clipboard",
+      "id": "ap-clipboard",
+      "wrap": "ap-clipboard-wrap",
+      "noteId": "ap-clipboard-note",
+      "path": "session.clipboard",
+      "label": "Clipboard",
+      "assist": "A check box.",
+      "manageEnabled": true,
+      "base": {
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ],
+        "visible": true
+      }
+    },
+    "keep": {
+      "id": "ap-keep",
+      "kind": "checkbox",
+      "path": "session.keep",
+      "label": "Keep Running",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "hint": "The disconnected and no-input timers never end this application; the maximum lifetime still does.",
+      "assist": "A check box.",
+      "manageEnabled": true
+    },
+    "tdisc": {
+      "id": "ap-tdisc",
+      "kind": "text",
+      "path": "session.tdisc",
+      "omitEmpty": true,
+      "label": "Disconnected timer (minutes)",
+      "size": 6,
+      "placeholder": "default",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "assist": "Empty = the host default; the same field as the Session window.",
+      "manageEnabled": true
+    },
+    "tinput": {
+      "id": "ap-tinput",
+      "kind": "text",
+      "path": "session.tinput",
+      "omitEmpty": true,
+      "label": "No-input timer (minutes)",
+      "size": 6,
+      "placeholder": "default",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "assist": "Empty = off; the same field as the Session window.",
+      "manageEnabled": true
+    },
+    "tlife": {
+      "id": "ap-tlife",
+      "kind": "text",
+      "path": "session.tlife",
+      "omitEmpty": true,
+      "label": "Maximum lifetime (minutes)",
+      "size": 6,
+      "placeholder": "default",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "assist": "Empty = off; the same field as the Session window.",
+      "manageEnabled": true
+    },
+    "env": {
+      "id": "ap-env",
+      "kind": "env",
+      "path": "env",
+      "omitEmpty": true,
+      "label": "Environment variables",
+      "rows": 4,
+      "placeholder": "NAME=value",
+      "hint": "One NAME=value per line. DISPLAY, HOME, XDG_RUNTIME_DIR, the PULSE_* and DBUS_* names, LD_*, SELKIES_* and EDY_RDP_* cannot be set: they would break the session.",
+      "assist": "One NAME=value per line is the assist for a free-form list; names are checked against the allow pattern and the deny list as you save.",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "manageEnabled": true,
+      "errorText": "One NAME=value per line; names are UPPER_CASE letters, digits and underscores, and not one the host reserves (HOME, DISPLAY, LD_*, XDG_SESSION_*, SELKIES_*, EDY_RDP_*, ...)."
+    }
+  },
+  "x-catalog": {
+    "empty": "No applications yet. Use Add from installed apps, or New application.",
+    "toolbar": [
+      {
+        "id": "apps-new",
+        "label": "New application"
+      },
+      {
+        "id": "apps-add",
+        "label": "Add from installed apps"
+      },
+      {
+        "id": "apps-refresh",
+        "label": "Refresh"
+      }
+    ],
+    "card": {
+      "runsInLabels": {
+        "login": "This login",
+        "companion": "Separate account",
+        "container": "Container"
+      },
+      "badges": {
+        "admin": "admin",
+        "running": "Running",
+        "snap": "Snap"
+      },
+      "actions": [
+        {
+          "id": "launch",
+          "label": "Launch",
+          "runningLabel": "Running — Connect",
+          "primary": true
+        },
+        {
+          "id": "edit",
+          "label": "Edit",
+          "sources": [
+            "user"
+          ]
+        },
+        {
+          "id": "duplicate",
+          "label": "Duplicate"
+        },
+        {
+          "id": "delete",
+          "label": "Delete",
+          "sources": [
+            "user"
+          ],
+          "danger": true,
+          "confirm": "Delete the application {name}? Its profile file is removed; a running session is not stopped."
+        }
+      ]
+    }
+  },
+  "x-editor": {
+    "save": "Save",
+    "cancel": "Cancel",
+    "saveAndLaunch": "Save and launch",
+    "adminNote": "This application belongs to the administrator catalog and cannot be changed here. Duplicate it to make your own copy.",
+    "newTitle": "New application",
+    "editTitle": "Edit application",
+    "viewTitle": "Application (administrator catalog)"
+  },
+  "x-installed": {
+    "title": "Add from installed apps",
+    "intro": "Reads the desktop entries of this host as you: /usr/share/applications, /var/lib/snapd/desktop/applications, the Flatpak exports and ~/.local/share/applications. Entries marked NoDisplay or Hidden are skipped.",
+    "filter": "Filter by name",
+    "none": "No desktop entries were found.",
+    "pick": "Add",
+    "snapNote": "This login / Separate account only",
+    "dirs": [
+      "/usr/share/applications",
+      "/var/lib/snapd/desktop/applications",
+      "/var/lib/flatpak/exports/share/applications",
+      "~/.local/share/flatpak/exports/share/applications",
+      "~/.local/share/applications"
+    ]
+  },
+  "x-storage": {
+    "user": "~/.config/edy-rdp/apps",
+    "admin": "/etc/edy-rdp/apps.d"
+  },
+  "x-texts": {
+    "saved": "Saved {name}.",
+    "deleted": "Deleted {name}.",
+    "launching": "Starting {name}…",
+    "invalid": "Fix the highlighted fields.",
+    "loadFailed": "Could not read your applications: {why}",
+    "adminFailed": "The administrator catalog could not be read ({why}).",
+    "launchFailed": "{name} could not be started: {why}",
+    "needSelkies": "Selkies is not available on this host, so applications cannot be launched.",
+    "tooMany": "You already run {max} applications. Close one first.",
+    "connecting": "Connecting to {name}…"
+  }
+}

@@ -1,0 +1,719 @@
+[
+ {
+  "name": "minimal",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "full",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "icon": "org.mozilla.firefox",
+   "cwd": "~/work",
+   "wm": "openbox",
+   "env": {
+    "MOZ_FOO": "1",
+    "LANG": "C"
+   },
+   "session": {
+    "resolution": "1920x1080",
+    "scale": "fit",
+    "audio": true,
+    "clipboard": false,
+    "keep": true,
+    "tdisc": "30",
+    "tinput": "20",
+    "tlife": "480"
+   }
+  }
+ },
+ {
+  "name": "companion",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "companion"
+  }
+ },
+ {
+  "name": "container is schema-valid (the broker refuses it)",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "container"
+  }
+ },
+ {
+  "name": "absolute icon",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "icon": "/usr/share/pixmaps/x.png"
+  }
+ },
+ {
+  "name": "bad id: upper",
+  "valid": false,
+  "doc": {
+   "id": "Firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "bad id: leading hyphen",
+  "valid": false,
+  "doc": {
+   "id": "-x",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "bad id: too long",
+  "valid": false,
+  "doc": {
+   "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "bad id: trailing newline",
+  "valid": false,
+  "doc": {
+   "id": "abc\n",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "id max length",
+  "valid": true,
+  "doc": {
+   "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "missing name",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "empty name",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "control char in name",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "a\u0007b",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "empty command",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "command not a list",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": "firefox",
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "argv0 starts with a dash",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "-evil"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "argv0 with a space",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/my app"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "argv0 with a dollar",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "$HOME/x"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "argv0 relative name",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "firefox"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "argument with NUL",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "firefox",
+    "a\u0000b"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "too many arguments",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "firefox",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "runs_in": "login"
+  }
+ },
+ {
+  "name": "runs_in unknown",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "vm"
+  }
+ },
+ {
+  "name": "wm unknown",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "wm": "i3"
+  }
+ },
+ {
+  "name": "wm empty = host default",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "wm": ""
+  }
+ },
+ {
+  "name": "unknown top-level field",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "extra": 1
+  }
+ },
+ {
+  "name": "cwd relative",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "cwd": "work"
+  }
+ },
+ {
+  "name": "cwd tilde",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "cwd": "~"
+  }
+ },
+ {
+  "name": "icon with dot-dot",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "icon": "/usr/share/../etc/passwd"
+  }
+ },
+ {
+  "name": "icon outside /usr/share",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "icon": "/etc/passwd"
+  }
+ },
+ {
+  "name": "env: lower-case name",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "home": "x"
+   }
+  }
+ },
+ {
+  "name": "env: denied HOME",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "HOME": "/root"
+   }
+  }
+ },
+ {
+  "name": "env: denied LD_PRELOAD",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "LD_PRELOAD": "/x.so"
+   }
+  }
+ },
+ {
+  "name": "env: denied prefix SELKIES_",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "SELKIES_PORT": "1"
+   }
+  }
+ },
+ {
+  "name": "env: denied prefix EDY_RDP_",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "EDY_RDP_X": "1"
+   }
+  }
+ },
+ {
+  "name": "env: denied DISPLAY",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "DISPLAY": ":9"
+   }
+  }
+ },
+ {
+  "name": "env: value not a string",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "FOO": 1
+   }
+  }
+ },
+ {
+  "name": "env: 33 entries",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "V0": "x",
+    "V1": "x",
+    "V2": "x",
+    "V3": "x",
+    "V4": "x",
+    "V5": "x",
+    "V6": "x",
+    "V7": "x",
+    "V8": "x",
+    "V9": "x",
+    "V10": "x",
+    "V11": "x",
+    "V12": "x",
+    "V13": "x",
+    "V14": "x",
+    "V15": "x",
+    "V16": "x",
+    "V17": "x",
+    "V18": "x",
+    "V19": "x",
+    "V20": "x",
+    "V21": "x",
+    "V22": "x",
+    "V23": "x",
+    "V24": "x",
+    "V25": "x",
+    "V26": "x",
+    "V27": "x",
+    "V28": "x",
+    "V29": "x",
+    "V30": "x",
+    "V31": "x",
+    "V32": "x"
+   }
+  }
+ },
+ {
+  "name": "env: 32 entries",
+  "valid": true,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "env": {
+    "V0": "x",
+    "V1": "x",
+    "V2": "x",
+    "V3": "x",
+    "V4": "x",
+    "V5": "x",
+    "V6": "x",
+    "V7": "x",
+    "V8": "x",
+    "V9": "x",
+    "V10": "x",
+    "V11": "x",
+    "V12": "x",
+    "V13": "x",
+    "V14": "x",
+    "V15": "x",
+    "V16": "x",
+    "V17": "x",
+    "V18": "x",
+    "V19": "x",
+    "V20": "x",
+    "V21": "x",
+    "V22": "x",
+    "V23": "x",
+    "V24": "x",
+    "V25": "x",
+    "V26": "x",
+    "V27": "x",
+    "V28": "x",
+    "V29": "x",
+    "V30": "x",
+    "V31": "x"
+   }
+  }
+ },
+ {
+  "name": "session: unknown field",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "session": {
+    "nonsense": 1
+   }
+  }
+ },
+ {
+  "name": "session: bad resolution",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "session": {
+    "resolution": "1x1"
+   }
+  }
+ },
+ {
+  "name": "session: audio not a bool",
+  "valid": false,
+  "doc": {
+   "id": "firefox",
+   "name": "Firefox",
+   "command": [
+    "/usr/bin/firefox",
+    "--new-window"
+   ],
+   "runs_in": "login",
+   "session": {
+    "audio": "yes"
+   }
+  }
+ },
+ {
+  "name": "not an object (list)",
+  "valid": false,
+  "doc": [
+   1,
+   2
+  ]
+ }
+]

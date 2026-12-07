@@ -1,0 +1,261 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: BSD-3-Clause
+// The Applications page (apps-ui.js, schema/apps-page.json, schema/app-profile.json):
+//   desktop entries   parsing, Exec field codes, snap marking, ids, icons
+//   profile           the page's validator agrees with tests/app_profile_cases.json (the broker's runs the same file: tests/apps_test.py)
+//   page schema       fields, sections, ids and x-refs agree with index.html and the code; the engine's answers for the editor
+//   controller        the start / resume requests, the idle watcher for application sessions
+'use strict';
+const assert = require('node:assert');
+const test = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+const ROOT = path.join(__dirname, '..', '..');
+const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
+const json = (f) => JSON.parse(read(f));
+const form = require('../../sessionform.js');
+const apps = require('../../apps-ui.js');
+const client = require('../../selkies-client.js');
+const PROFILE = json('schema/app-profile.json'), PAGE = json('schema/apps-page.json'), TYPES = json('schema/session-types.json');
+const REG = { [PROFILE.$id]: PROFILE, [PAGE.$id]: PAGE, [TYPES.$id]: TYPES };
+const HTML = read('index.html');
+const CASES = json('tests/app_profile_cases.json');
+
+// ---- desktop entries ----------------------------------------------------------------------------------------
+const FIREFOX = `[Desktop Entry]
+Version=1.0
+Name=Firefox Web Browser
+Name[de]=Firefox Webbrowser
+Exec=firefox %u
+Icon=firefox
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
+
+[Desktop Action new-window]
+Name=Open a New Window
+Exec=firefox --new-window %u
+`;
+test('desktop entry: the [Desktop Entry] group only, plain Name (not a localised one), actions ignored', () => {
+  const e = apps.parseDesktopEntry(FIREFOX);
+  assert.deepStrictEqual(e, { name: 'Firefox Web Browser', exec: 'firefox %u', icon: 'firefox', path: '' });
+});
+test('desktop entry: NoDisplay, Hidden, Terminal, wrong Type and missing Exec/Name are skipped', () => {
+  const mk = (extra) => '[Desktop Entry]\nType=Application\nName=X\nExec=x\n' + extra;
+  assert.ok(apps.parseDesktopEntry(mk('')));
+  ['NoDisplay=true', 'Hidden=true', 'Terminal=true'].forEach((x) => assert.strictEqual(apps.parseDesktopEntry(mk(x + '\n')), null, x));
+  assert.ok(apps.parseDesktopEntry(mk('NoDisplay=false\n')), 'false is not true');
+  assert.strictEqual(apps.parseDesktopEntry('[Desktop Entry]\nType=Link\nName=X\nURL=http://x\n'), null);
+  assert.strictEqual(apps.parseDesktopEntry('[Desktop Entry]\nType=Application\nName=X\n'), null);
+  assert.strictEqual(apps.parseDesktopEntry('[Desktop Entry]\nType=Application\nExec=x\n'), null);
+  assert.strictEqual(apps.parseDesktopEntry(''), null);
+  assert.strictEqual(apps.parseDesktopEntry('Type=Application\nName=X\nExec=x\n'), null, 'keys outside the group do not count');
+});
+test('desktop entry: control characters in the name are removed, the name is capped, escapes are decoded', () => {
+  const e = apps.parseDesktopEntry('[Desktop Entry]\nType=Application\nName=A\\sB\u0007C' + 'x'.repeat(100) + '\nExec=x\n');
+  assert.ok(e.name.startsWith('A B C'), JSON.stringify(e.name));
+  assert.strictEqual(e.name.length, 64);
+});
+test('Exec: field codes are removed as whole arguments, %% stays a percent sign, no shell quoting survives', () => {
+  const S = apps.splitExec;
+  assert.deepStrictEqual(S('firefox %u'), ['firefox']);
+  assert.deepStrictEqual(S('gimp-2.10 %U'), ['gimp-2.10']);
+  assert.deepStrictEqual(S('/usr/bin/app --file=%f --x %F %i %c %k'), ['/usr/bin/app', '--x']);
+  assert.deepStrictEqual(S('env BAMF_DESKTOP_FILE_HINT=/x/y.desktop /usr/bin/app %U'), ['env', 'BAMF_DESKTOP_FILE_HINT=/x/y.desktop', '/usr/bin/app']);
+  assert.deepStrictEqual(S('app 100%%'), ['app', '100%']);
+  assert.deepStrictEqual(S('"/opt/My App/run" --name="a b" "q\\"uote"'), ['/opt/My App/run', '--name=a b', 'q"uote']);
+  assert.deepStrictEqual(S('app "" x'), ['app', '', 'x'], 'an empty quoted argument is an argument');
+  assert.deepStrictEqual(S('app $HOME `x` ; rm'), ['app', '$HOME', '`x`', ';', 'rm'], 'shell syntax is just text: there is no shell');
+  assert.strictEqual(S('app "unterminated'), null);
+  assert.deepStrictEqual(S('  app   x  '), ['app', 'x']);
+});
+test('profileFromEntry: a valid profile with a unique id, the icon kept only when the schema allows it, cwd only when absolute', () => {
+  const entry = { name: 'Firefox Web Browser', exec: 'firefox %u', icon: 'firefox', path: '' };
+  const r = apps.profileFromEntry(entry, {}, '/usr/share/applications/firefox.desktop');
+  assert.deepStrictEqual(r.profile, { id: 'firefox-web-browser', name: 'Firefox Web Browser', command: ['firefox'], runs_in: 'login', icon: 'firefox' });
+  assert.deepStrictEqual(form.validateProfile(PROFILE, REG, r.profile), []);
+  assert.strictEqual(r.snap, false);
+  const r2 = apps.profileFromEntry(entry, { 'firefox-web-browser': true, 'firefox-web-browser-2': true });
+  assert.strictEqual(r2.profile.id, 'firefox-web-browser-3');
+  const r3 = apps.profileFromEntry({ name: 'X', exec: 'x', icon: '/etc/passwd', path: 'rel' }, {});
+  assert.ok(!('icon' in r3.profile) && !('cwd' in r3.profile));
+  const r4 = apps.profileFromEntry({ name: 'X', exec: 'x', icon: '/usr/share/pixmaps/x.png', path: '/srv/x' }, {});
+  assert.strictEqual(r4.profile.icon, '/usr/share/pixmaps/x.png'); assert.strictEqual(r4.profile.cwd, '/srv/x');
+  assert.ok(apps.profileFromEntry({ name: 'X', exec: '"broken', icon: '', path: '' }, {}).error);
+  assert.ok(apps.profileFromEntry({ name: 'X', exec: '%U', icon: '', path: '' }, {}).error, 'nothing left to run');
+});
+test('ids: slug and uniqueness stay inside the id pattern', () => {
+  const re = new RegExp(PROFILE.properties.id.pattern);
+  ['Firefox Web Browser', '  --A_b--  ', 'Ünïcode!', '', 'x'.repeat(200), '123'].forEach((n) => assert.ok(re.test(apps.slug(n)), n + ' -> ' + apps.slug(n)));
+  assert.strictEqual(apps.slug('GIMP 2.10'), 'gimp-2-10');
+  const taken = {}; for (let i = 0; i < 5; i++) { const id = apps.uniqueId('x'.repeat(60), taken); assert.ok(re.test(id), id); assert.ok(!taken[id]); taken[id] = true; }
+});
+test('snap applications are recognised by command or by the desktop-entry directory', () => {
+  assert.strictEqual(apps.isSnap(['/snap/bin/firefox'], ''), true);
+  assert.strictEqual(apps.isSnap(['snap', 'run', 'firefox'], ''), true);
+  assert.strictEqual(apps.isSnap(['env', 'X=1', '/snap/bin/code'], ''), true);
+  assert.strictEqual(apps.isSnap(['firefox'], '/var/lib/snapd/desktop/applications/firefox_firefox.desktop'), true);
+  assert.strictEqual(apps.isSnap(['/usr/bin/gimp'], '/usr/share/applications/gimp.desktop'), false);
+  assert.strictEqual(apps.isSnap(['/usr/bin/snapshot'], ''), false);
+});
+test('icons: only plain files under the standard icon directories, never a path outside /usr/share', () => {
+  assert.deepStrictEqual(apps.iconCandidates(''), []);
+  assert.deepStrictEqual(apps.iconCandidates('/usr/share/pixmaps/x.png'), ['/usr/share/pixmaps/x.png']);
+  assert.deepStrictEqual(apps.iconCandidates('/etc/shadow'), []);
+  assert.deepStrictEqual(apps.iconCandidates('../../etc/passwd'), []);
+  const c = apps.iconCandidates('firefox');
+  assert.ok(c.includes('/usr/share/icons/hicolor/48x48/apps/firefox.png') && c.includes('/usr/share/icons/hicolor/scalable/apps/firefox.svg') && c.every((p) => p.startsWith('/usr/share/')));
+});
+test('the directory scanner output splits into path + text blocks; the scanner script is a fixed string with directories as arguments', () => {
+  const b = apps.parseBlocks('\x1e/a/x.desktop\n[Desktop Entry]\nName=X\n\n\x1e/b/y.desktop\nName=Y\n');
+  assert.deepStrictEqual(b.map((x) => x.path), ['/a/x.desktop', '/b/y.desktop']);
+  assert.ok(b[0].text.startsWith('[Desktop Entry]'));
+  assert.deepStrictEqual(apps.parseBlocks(''), []);
+  assert.ok(/"\$@"/.test(apps.SCAN) && !/\$\{?dir|\+/.test(apps.SCAN));
+});
+
+// ---- the profile validator ----------------------------------------------------------------------------------
+test('profile validator: the shared corpus (the broker runs the same file)', () => {
+  CASES.forEach((c) => assert.strictEqual(form.validateProfile(PROFILE, REG, c.doc).length === 0, c.valid, c.name));
+});
+
+// ---- the page schema agrees with the code ----------------------------------------------------------------------
+test('page schema: order, sections and properties name the same fields; ids are unique and exist where the code expects them', () => {
+  assert.deepStrictEqual(PAGE['x-order'].slice().sort(), Object.keys(PAGE['x-fields']).sort());
+  assert.deepStrictEqual(PAGE['x-order'].slice().sort(), Object.keys(PAGE.properties).sort());
+  assert.deepStrictEqual(PAGE['x-sections'].flatMap((s) => s.fields).sort(), Object.keys(PAGE['x-fields']).sort());
+  const ids = Object.values(PAGE['x-fields']).map((f) => f.id);
+  assert.strictEqual(new Set(ids).size, ids.length);
+  const page = form.resolve(PAGE, REG);
+  Object.keys(page['x-fields']).forEach((n) => assert.ok(page.properties[n], n + ' has a property'));
+  ['tab-apps', 'panel-apps', 'apps-root', 'apps-status'].forEach((i) => assert.ok(HTML.includes('id="' + i + '"'), i));
+  assert.ok(HTML.includes('id="panel-apps"') && HTML.indexOf('id="tab-apps"') < HTML.indexOf('id="tab-sessions"'));
+  const src = read('apps-ui.js');
+  ['ap-name', 'ap-id', 'ap-command'].forEach((i) => assert.ok(ids.includes(i) && src.includes('$("' + i + '")'), i));
+});
+test('page schema: every wm in the profile schema has an editor option; "container" is disabled with its reason', () => {
+  const wm = PAGE['x-fields'].wm.base.options;
+  assert.deepStrictEqual(Object.keys(wm), PROFILE.properties.wm.enum);
+  assert.deepStrictEqual(Object.keys(PROFILE['x-wms']), PROFILE.properties.wm.enum.filter(Boolean));
+  const c = PAGE['x-fields'].runs_in.base.options.container;
+  assert.strictEqual(c.disabled, true); assert.strictEqual(c.reason, 'Containers arrive in phase A2');
+  assert.deepStrictEqual(Object.keys(PAGE['x-fields'].runs_in.base.options), PROFILE.properties.runs_in.enum);
+});
+test('page schema: x-refs name real functions and ids; marker files match x-refs, for both Applications schemas', () => {
+  [PROFILE, PAGE].forEach((sch) => {
+    const name = sch.$id.replace('edy-rdp:schema:', '');
+    sch['x-refs'].forEach((r) => {
+      const src = read(r.file);
+      (r.functions || []).forEach((fn) => assert.ok(new RegExp('function\\s+' + fn + '\\b|def\\s+' + fn + '\\b|\\b' + fn + '\\s*[:=]\\s*function|\\b' + fn + '\\s*:').test(src), name + ' ' + r.file + ': ' + fn));
+      (r.ids || []).forEach((id) => assert.ok(src.includes('id="' + id + '"'), name + ' ' + r.file + ': id ' + id));
+    });
+    const walk = (dir, out) => { fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true }).forEach((d) => {
+      const rel = dir ? dir + '/' + d.name : d.name;
+      if (d.isDirectory()) { if (!/^(\.git|node_modules|tests|docs|selkies-web|guacamole-common-js|schema)$/.test(d.name)) walk(rel, out); }
+      else if (/\.(js|html|py|sh)$/.test(d.name)) out.push(rel); }); return out; };
+    const marked = walk('', []).filter((f) => new RegExp('edy-rdp:schema ' + name + '\\b').test(read(f))).sort();
+    assert.deepStrictEqual(marked, sch['x-refs'].map((r) => r.file).sort(), name);
+  });
+});
+test('page: apps-ui.js loads after sessionform.js and selkies-ui.js and before guac-rdp.js, and ships in the payload', () => {
+  const order = [...HTML.matchAll(/<script[^>]*src="([^"]+)"/g)].map((m) => m[1]);
+  const at = (n) => order.indexOf(n);
+  assert.ok(at('sessionform.js') < at('selkies-ui.js') && at('selkies-ui.js') < at('apps-ui.js') && at('apps-ui.js') < at('guac-rdp.js'));
+  assert.match(read('install.sh'), /^PAGE=\([^)]*\bapps-ui\.js\b/m);
+  assert.ok(read('guac-rdp.js').includes('var TAB_NAMES = ["connect", "apps", "sessions"'));
+});
+test('versions agree: VERSION, manifest.json and the page footer', () => {
+  const v = read('VERSION').trim();
+  assert.strictEqual(json('manifest.json').version, v);
+  assert.ok(HTML.includes('<span id="appver">' + v + '</span>'));
+});
+
+// ---- the editor's answers (the engine on the apps-page schema) --------------------------------------------------
+function fakeEditor() {
+  const els = {};
+  const page = form.resolve(PAGE, REG);
+  Object.keys(page['x-fields']).forEach((n) => {
+    const f = page['x-fields'][n]; if (f.kind === 'group') return;
+    const e = { id: f.id, value: '', checked: false, hidden: false, disabled: false, textContent: '', opts: {} };
+    if (f.kind === 'select') ((page.properties[n] || {}).enum || []).forEach((v) => { e.opts[v] = { value: v, disabled: false, textContent: v, title: '' }; });
+    e.querySelector = (sel) => e.opts[/value="([^"]*)"/.exec(sel)[1]] || null;
+    els[f.id] = e;
+    [f.wrap, f.noteId].filter(Boolean).forEach((i) => { els[i] = { id: i, hidden: false, textContent: '' }; });
+  });
+  els['ap-runs-in'].value = 'login';
+  return { page, els, doc: { getElementById: (i) => els[i] || null } };
+}
+const FACTS = { 'companion.mapped': false, 'wm.openbox': false, 'wm.matchbox': false, 'command.snap': false, editing: false, readonly: false, 'selkies.usable': true };
+test('editor: companion, openbox and matchbox are disabled with a reason until the host can do them; container always', () => {
+  const t = fakeEditor(), e = form.create(t.page, { doc: t.doc });
+  e.setFacts(FACTS); e.sync();
+  const o = t.els['ap-runs-in'].opts, w = t.els['ap-wm'].opts;
+  assert.strictEqual(o.login.disabled, false); assert.strictEqual(o.companion.disabled, true); assert.strictEqual(o.container.disabled, true);
+  assert.strictEqual(o.container.title, 'Containers arrive in phase A2');
+  assert.strictEqual(o.companion.title, 'Set up the separate account in the Session window first.');
+  assert.strictEqual(w.selkies.disabled, false); assert.strictEqual(w.openbox.disabled, true); assert.strictEqual(w.matchbox.disabled, true);
+  assert.strictEqual(w.openbox.title, 'Optional host package: openbox.');
+  e.setFacts({ 'companion.mapped': true, 'wm.openbox': true }); e.sync();
+  assert.strictEqual(o.companion.disabled, false); assert.strictEqual(w.openbox.disabled, false); assert.strictEqual(w.matchbox.disabled, true);
+});
+test('editor: the Id is fixed once saved; an administrator entry is read-only; a snap command adds its note', () => {
+  const t = fakeEditor(), e = form.create(t.page, { doc: t.doc });
+  e.setFacts(FACTS); e.sync();
+  assert.strictEqual(t.els['ap-id'].disabled, false); assert.strictEqual(t.els['ap-name'].disabled, false);
+  e.setFacts({ editing: true }); e.sync();
+  assert.strictEqual(t.els['ap-id'].disabled, true); assert.strictEqual(t.els['ap-name'].disabled, false);
+  e.setFacts({ readonly: true }); e.sync();
+  ['ap-name', 'ap-id', 'ap-command', 'ap-runs-in', 'ap-wm', 'ap-cwd'].forEach((i) => assert.strictEqual(t.els[i].disabled, true, i));
+  e.setFacts({ readonly: false, editing: false, 'command.snap': true }); e.sync();
+  const note = e.last().fields.runs_in.note;
+  assert.match(note, /snap application/);
+});
+test('editor: profile <-> form values round-trips, one command argument per line, NAME=value environment lines', () => {
+  const prof = { id: 'gimp', name: 'GIMP', command: ['/usr/bin/gimp', '--new-instance', 'a b.png'], runs_in: 'login', cwd: '~/pics', icon: 'gimp', wm: 'openbox',
+                 env: { LANG: 'C', X: 'a=b' }, session: { resolution: '1920x1080', scale: 'fit', audio: false, clipboard: true, keep: true, tdisc: '30', tinput: '', tlife: '480' } };
+  const vals = form.valuesFromProfile(PAGE_RESOLVED(), prof);
+  assert.strictEqual(vals.command, '/usr/bin/gimp\n--new-instance\na b.png');
+  assert.strictEqual(vals.env, 'LANG=C\nX=a=b');
+  const back = form.profileFromValues(PAGE_RESOLVED(), vals);
+  assert.deepStrictEqual(back.errors, {});
+  const want = JSON.parse(JSON.stringify(prof)); want.session.tinput = '';
+  delete back.profile.session.tinput;       // empty text fields are stored as given: the timers stay "default"
+  delete want.session.tinput;
+  assert.deepStrictEqual(back.profile, want);
+  assert.deepStrictEqual(form.validateProfile(PROFILE, REG, back.profile), []);
+  assert.deepStrictEqual(form.profileFromValues(PAGE_RESOLVED(), Object.assign({}, vals, { env: 'oops' })).errors, { env: 'line 1: write NAME=value' });
+});
+function PAGE_RESOLVED() { return form.resolve(PAGE, REG); }
+test('editor: an error maps back to the field that owns it', () => {
+  const p = PAGE_RESOLVED();
+  assert.strictEqual(form.fieldOfError(p, '$.session.tdisc: has the wrong form'), 'tdisc');
+  assert.strictEqual(form.fieldOfError(p, '$.command[0]: has the wrong form'), 'command');
+  assert.strictEqual(form.fieldOfError(p, '$.env{lower}: has the wrong form'), 'env');
+  assert.strictEqual(form.fieldOfError(p, '$.id: has the wrong form'), 'id');
+});
+test('editor: the deny list is the schema\'s and the page enforces it', () => {
+  assert.ok(form.envDenied('LD_PRELOAD', PROFILE['x-env-deny']) && form.envDenied('SELKIES_X', PROFILE['x-env-deny']) && !form.envDenied('LANG', PROFILE['x-env-deny']));
+  const errs = form.validateProfile(PROFILE, REG, { id: 'a', name: 'a', runs_in: 'login', command: ['a'], env: { HOME: '/x' } });
+  assert.ok(errs.some((e) => /HOME/.test(e)));
+});
+
+// ---- the idle watcher (the start/resume requests are tested in selkies_client.test.js) ---------------------------------
+const TYPES_IDLE = TYPES['x-idle'];
+test('idle watcher: an application session gets the same three warnings, named after the application, and its toasts close when it ends', async () => {
+  const T = TYPES_IDLE, toasts = [], reconnects = [];
+  let answer = { ok: true, sessions: {}, modes: {}, apps: [{ app: 'gimp', name: 'GIMP', mode: 'login', idle_left: 120, warn: true, keep: false, input_ttl: 1200, input_left: 100, input_warn: true, life_ttl: 3600, life_left: 200, life_warn: true }] };
+  const w = client.createIdleWatcher({ text: T, probe: () => Promise.resolve(JSON.parse(JSON.stringify(answer))),
+    toast: (key, text, action, run) => { const t = { key, text, action, run, closed: false, update(x) { this.text = x; }, close() { this.closed = true; } }; toasts.push(t); return t; },
+    reconnect() {}, reconnectApp: (a) => reconnects.push(a.app), setTimeout: () => 1, clearTimeout() {} });
+  await w.poll();
+  assert.deepStrictEqual(toasts.map((t) => t.key).sort(), ['app:gimp:login', 'app:gimp:login:input', 'app:gimp:login:life']);
+  assert.match(toasts.find((t) => t.key === 'app:gimp:login').text, /^Your GIMP desktop will be removed in 2 min/);
+  assert.match(toasts.find((t) => t.key === 'app:gimp:login:input').text, /^No input for 18 min; this GIMP desktop/);
+  toasts.find((t) => t.key === 'app:gimp:login').run();
+  assert.deepStrictEqual(reconnects, ['gimp']);
+  await w.poll();
+  assert.strictEqual(toasts.length, 3, 'updated in place, not repeated');
+  answer = Object.assign({}, answer, { apps: [] });
+  await w.poll();
+  assert.ok(toasts.every((t) => t.closed));
+});

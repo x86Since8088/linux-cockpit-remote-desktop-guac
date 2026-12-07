@@ -3,6 +3,7 @@
 #
 # edy_rdp_selkies_broker -- the ROOT broker between a Cockpit bridge and a user's Selkies
 # streaming session (the optional "Streaming: Selkies" choice of the Isolated desktop).
+# edy-rdp:schema app-profile -- the one-application sessions validate the page's profile against schema/app-profile.json.
 #
 # Why a broker. cockpit-ws never forwards a browser cookie to the bridge, so a cookie
 # cannot be the credential for a backend reached through Cockpit. The credential is a
@@ -57,6 +58,7 @@ import os
 import pwd
 import re
 import secrets
+import shutil
 import socket
 import stat
 import struct
@@ -66,6 +68,7 @@ import threading
 import time
 import urllib.parse
 
+import edy_rdp_apps as AP
 import edy_rdp_companion as C
 from edy_rdp_companion import (COMPANION_SUFFIX, COMPANION_FILE, COMPANION_DISABLED_FILE, COMPANION_NAME_RE,  # noqa: F401 -- re-exported
                                COMPANION_GPU_GROUPS, COMPANION_FORBIDDEN_GROUPS, SHARED_NAME, Companions,
@@ -84,6 +87,11 @@ STATE_DIR = "/var/lib/edy-rdp-selkies"      # linger-<uid> markers: users whose 
 LINGER_DIR = "/var/lib/systemd/linger"      # logind's own linger files (read only, to tell "already lingering")
 START_HELPER = "/usr/libexec/edy-rdp/edy-rdp-selkies-start"
 USER_UNIT = "edy-rdp-selkies.service"       # a USER unit, run in the user's own systemd user manager
+APP_UNIT = "edy-rdp-selkies-app@%s.service" # the templated sibling for ONE application (docs/APPS.md): instance = the application id
+APP_SOCK_FMT = "edy-rdp-selkies-app-%s.sock"
+APP_CATALOG_DIR = "/etc/edy-rdp/apps.d"      # the admin catalog: root-owned *.json, read by the broker only when a launch names a catalog id
+DEFAULT_MAX_APPS = 4
+APP_WM_BINARIES = {"openbox": "openbox", "matchbox": "matchbox-window-manager"}   # the optional host packages behind the non-Selkies window managers
 DEFAULT_TASKS_MAX = "16384"
 BASIC_USER = "edy"
 RELAY_USER = "edy-relay"
@@ -179,6 +187,12 @@ class Config:
         self.max_input_idle = 0.0
         self.max_lifetime = 0.0
         self.allow_keep_running = True
+        self.max_apps = DEFAULT_MAX_APPS    # one-application sessions per user (EDY_RDP_SELKIES_MAX_APPS); the normal desktops do not count
+        self.audio_ok = True                # EDY_RDP_SELKIES_AUDIO is not "off": an application's own Sound setting can still turn it off
+        self.app_wm = "selkies"             # the window manager of an application with none chosen (EDY_RDP_SELKIES_APP_WM)
+        self.app_schema_dir = None          # where app-profile.json lives (None: next to the payload's selkies/ directory)
+        self.catalog_dir = APP_CATALOG_DIR
+        self.which = shutil.which
         self.sessions_file = None       # timer settings of running sessions (no keys, no handles); main() sets the real one
         self.start_timeout = 45.0
         self.fail_max = 8               # denied attempts per uid ...
@@ -188,7 +202,7 @@ class Config:
         self.issue_window = 60.0        # ... in this window
         self.start_interval = 2.0       # minimum seconds between start requests of one uid
         self.probe_cache = 5.0          # seconds installed_version() is cached
-        self.max_streams_per_uid = 4
+        self.max_streams_per_uid = 8     # 4 before the Applications page: a desktop plus several applications can each be streamed
         self.max_handles_per_uid = 16
         self.max_keys_per_handle = 4
         self.max_conns_per_uid = 16     # open connections (short requests + streams) per uid
@@ -280,9 +294,15 @@ class Config:
             inputs[name] = opt0("EDY_RDP_SELKIES_INPUT_IDLE_TTL_" + name.upper()) or 0.0
             lifes[name] = opt0("EDY_RDP_SELKIES_MAX_LIFETIME_" + name.upper()) or 0.0
         keep = str(env.get("EDY_RDP_SELKIES_ALLOW_KEEP_RUNNING", "1")).strip().lower() not in ("0", "off", "no", "false")
+        try:
+            max_apps = max(1, min(32, int(str(env.get("EDY_RDP_SELKIES_MAX_APPS", DEFAULT_MAX_APPS)).strip())))
+        except ValueError:
+            max_apps = DEFAULT_MAX_APPS
+        app_wm = AP.normalise_wm(str(env.get("EDY_RDP_SELKIES_APP_WM", "selkies")).strip()) or "selkies"
         return cls(key_ttl=max(30.0, f("EDY_RDP_SELKIES_AUTH_TTL", 600)),
                    idle_ttl=max(60.0, f("EDY_RDP_SELKIES_IDLE_TTL", 900)),
-                   input_ttls=inputs, max_lifes=lifes, allow_keep_running=keep,
+                   input_ttls=inputs, max_lifes=lifes, allow_keep_running=keep, max_apps=max_apps, app_wm=app_wm or "selkies",
+                   audio_ok=str(env.get("EDY_RDP_SELKIES_AUDIO", "on")).strip().lower() != "off",
                    max_disconnected=opt0("EDY_RDP_SELKIES_MAX_DISCONNECTED") or 0.0,
                    max_input_idle=opt0("EDY_RDP_SELKIES_MAX_INPUT_IDLE") or 0.0,
                    max_lifetime=opt0("EDY_RDP_SELKIES_MAX_LIFETIME") or 0.0,
@@ -307,9 +327,14 @@ def bridge_identity(pid):
         return (pid, None)
 
 
-def sock_path(cfg, uid):
-    """The Selkies socket of `uid`: inside that user's own runtime directory."""
-    return os.path.join(cfg.sock_dir, str(uid), SOCK_NAME)
+def sock_path(cfg, uid, app=None):
+    """The Selkies socket of `uid`: inside that user's own runtime directory. One socket per application instance."""
+    return os.path.join(cfg.sock_dir, str(uid), SOCK_NAME if not app else APP_SOCK_FMT % app)
+
+
+def secret_file(cfg, uid, app=None):
+    """The upstream password file of a desktop (<uid>.pw) or of one application instance (<uid>-app-<app>.pw)."""
+    return os.path.join(cfg.secret_dir, ("%d.pw" % uid) if not app else ("%d-app-%s.pw" % (uid, app)))
 
 
 def peercred(sock):
@@ -361,8 +386,8 @@ class Systemd:
         self._last = {}                 # uid -> identity of the last answering listener
         self._miss = {}                 # uid -> consecutive missed probes
 
-    def _run(self, *argv, timeout=60):
-        return subprocess.run(argv, capture_output=True, timeout=timeout, text=True)
+    def _run(self, *argv, timeout=60, input=None):
+        return subprocess.run(argv, capture_output=True, timeout=timeout, text=True, input=input)
 
     def installed_version(self):
         """Version string of the installed Selkies, or None when it is not installed."""
@@ -389,8 +414,8 @@ class Systemd:
         root to reach another user's manager (it needs no capability the broker lacks)."""
         return self._run("systemctl", "--user", "-M", "%s@.host" % self._name(uid), *args, timeout=timeout)
 
-    def _helper(self, phase, uid):
-        r = self._run(self.cfg.start_helper, phase, str(uid), timeout=30)
+    def _helper(self, phase, uid, *extra, input=None):
+        r = self._run(self.cfg.start_helper, phase, str(uid), *extra, timeout=30, **({} if input is None else {"input": input}))
         if r.returncode != 0:
             log.warning("start helper %s uid=%d failed rc=%d: %s", phase, uid, r.returncode, (r.stderr or "").strip()[:200])
         return r.returncode == 0
@@ -434,15 +459,33 @@ class Systemd:
             except OSError:
                 pass
 
+    def _apps_alive(self, uid):
+        """Application ids with a live one-application session of `uid` (from the sockets in its runtime directory)."""
+        d = os.path.join(self.cfg.sock_dir, str(uid))
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return []
+        out = []
+        for n in names:
+            m = re.match(r"^edy-rdp-selkies-app-([a-z0-9][a-z0-9-]{0,47})\.sock\Z", n)
+            if m and self._probe(uid, m.group(1)):
+                out.append(m.group(1))
+        return out
+
+    def _any_alive(self, uid):
+        """The desktop or any application session of `uid` is still answering (the user's manager must stay up for it)."""
+        return bool(self._probe(uid)) or bool(self._apps_alive(uid))
+
     def reconcile(self):
-        """At broker start: a marker whose desktop is gone (reboot, crash) is a linger nobody owns: undo it."""
+        """At broker start: a marker whose desktop AND applications are gone (reboot, crash) is a linger nobody owns: undo it."""
         try:
             names = os.listdir(self.cfg.state_dir)
         except OSError:
             return
         for n in names:
             m = re.match(r"^linger-([0-9]+)\Z", n)
-            if m and not self._probe(int(m.group(1))):
+            if m and not self._any_alive(int(m.group(1))):
                 self.release_manager(int(m.group(1)))
 
     def limits_requested(self):
@@ -450,10 +493,11 @@ class Systemd:
         return bool(self.cfg.cpu_quota) or self.cfg.memory_max != "infinity" or self.cfg.tasks_max != DEFAULT_TASKS_MAX
 
     # -- liveness -----------------------------------------------------------------
-    def _probe(self, uid):
-        """Identity "pid:starttime" of the process listening on the user's Selkies socket, or None. It must be
-        a socket (not a link) whose listener is the session uid (SO_PEERCRED, the same rule as every attach)."""
-        path = sock_path(self.cfg, uid)
+    def _probe(self, uid, app=None):
+        """Identity "pid:starttime" of the process listening on the user's Selkies socket (of the desktop, or of the one
+        application instance `app`), or None. It must be a socket (not a link) whose listener is the session uid (SO_PEERCRED,
+        the same rule as every attach)."""
+        path = sock_path(self.cfg, uid, app)
         try:
             if os.path.islink(path) or not stat.S_ISSOCK(os.lstat(path).st_mode):
                 return None
@@ -469,63 +513,77 @@ class Systemd:
             return None
         return "%d:%s" % bridge_identity(pid)
 
-    def state(self, uid):
+    def state(self, uid, app=None):
         """(active, identity). Cheap and session-free (the sweeper asks every 2 s, and `systemctl -M` would open a
         login session each time): the desktop is alive while its listener answers. One missed answer is not
-        the end of a session: three in a row are."""
-        ident = self._probe(uid)
+        the end of a session: three in a row are. `app`: the same for one application instance."""
+        k = uid if not app else (uid, app)
+        ident = self._probe(uid, app)
         if ident:
-            self._last[uid] = ident
-            self._miss[uid] = 0
+            self._last[k] = ident
+            self._miss[k] = 0
             return True, ident
-        self._miss[uid] = self._miss.get(uid, 0) + 1
-        if self._miss[uid] < 3 and uid in self._last:
-            return True, self._last[uid]
-        self._last.pop(uid, None)
+        self._miss[k] = self._miss.get(k, 0) + 1
+        if self._miss[k] < 3 and k in self._last:
+            return True, self._last[k]
+        self._last.pop(k, None)
         return False, ""
 
     # -- start / stop -------------------------------------------------------------
-    def start(self, uid):
-        """Prepare the password files, make sure the user's manager runs, apply the limits and start the user unit."""
+    def start(self, uid, app=None, spec=None):
+        """Prepare the password files, make sure the user's manager runs, apply the limits and start the user unit.
+        `app` (an application id) starts that one-application instance instead of the desktop; `spec` = {"profile": the
+        validated profile as JSON text, "audio": "on"|"off", "wm": "selkies"|"openbox"|"matchbox"}. The profile reaches the
+        helper on STDIN, never on a command line."""
+        unit = USER_UNIT if not app else APP_UNIT % app
         try:
             if self.cfg.limits_error:
                 return False
             if not self._ensure_manager(uid):
                 log.warning("the user manager of uid %d did not come up", uid)
-                self.stop(uid)                       # undo a linger we enabled
+                self.stop(uid, app)                  # undo a linger we enabled
                 return False
-            if not self._helper("prepare", uid):
-                self.stop(uid)
+            if app:
+                ok = self._helper("prepare-app", uid, app, spec["audio"], spec["wm"], input=spec["profile"])
+            else:
+                ok = self._helper("prepare", uid)
+            if not ok:
+                self.stop(uid, app)
                 return False
             lim = ["CPUQuota=" + self.cfg.cpu_quota, "MemoryMax=" + self.cfg.memory_max, "TasksMax=" + self.cfg.tasks_max]
-            r = self._user_ctl(uid, "set-property", "--runtime", USER_UNIT, *lim, timeout=30)
+            r = self._user_ctl(uid, "set-property", "--runtime", unit, *lim, timeout=30)
             if r.returncode != 0 and self.limits_requested():
                 log.warning("could not apply the configured limits: %s", (r.stderr or "").strip()[:200])
-                self.stop(uid)
+                self.stop(uid, app)
                 return False
-            self._user_ctl(uid, "reset-failed", USER_UNIT, timeout=15)
-            r = self._user_ctl(uid, "start", USER_UNIT, timeout=self.cfg.start_timeout + 15)
+            self._user_ctl(uid, "reset-failed", unit, timeout=15)
+            r = self._user_ctl(uid, "start", unit, timeout=self.cfg.start_timeout + 15)
             if r.returncode != 0:
-                log.warning("starting %s failed: %s", USER_UNIT, (r.stderr or "").strip()[:200])
-                self.stop(uid)
+                log.warning("starting %s failed: %s", unit, (r.stderr or "").strip()[:200])
+                self.stop(uid, app)
                 return False
-            self._miss[uid] = 0
+            self._miss[uid if not app else (uid, app)] = 0
             return True
         except (OSError, ValueError, subprocess.SubprocessError, KeyError) as e:
             log.warning("start failed: %s", e)
-            self.stop(uid)
+            self.stop(uid, app)
             return False
 
-    def stop(self, uid):
+    def stop(self, uid, app=None):
+        """Stop the desktop (or the one application instance `app`) and clean up its files. The user's manager is released
+        (linger undone) only when NOTHING else of that user is still running: a desktop and several applications share it."""
+        unit = USER_UNIT if not app else APP_UNIT % app
+        k = uid if not app else (uid, app)
         try:
-            self._user_ctl(uid, "stop", USER_UNIT, timeout=60)
+            self._user_ctl(uid, "stop", unit, timeout=60)
         except (OSError, ValueError, subprocess.SubprocessError, KeyError):
             pass
-        self._last.pop(uid, None)
-        self._miss.pop(uid, None)
+        self._last.pop(k, None)
+        self._miss.pop(k, None)
         try:
-            self._helper("cleanup", uid)
-            self.release_manager(uid)
+            self._helper("cleanup" if not app else "cleanup-app", uid, *([app] if app else []))
+            if not self._any_alive(uid):
+                self.release_manager(uid)
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -557,9 +615,9 @@ def validate_timers(t):
 class Session:
     """One running Selkies desktop (a unit invocation) of one owner and mode."""
     __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public", "mode", "run_uid",
-                 "last_input", "o_disc", "o_input", "o_life", "keep")
+                 "last_input", "o_disc", "o_input", "o_life", "keep", "app", "app_name", "app_icon")
 
-    def __init__(self, uid, gen, invocation, now, public, mode="login", run_uid=None):
+    def __init__(self, uid, gen, invocation, now, public, mode="login", run_uid=None, app=None, app_name="", app_icon=""):
         # uid = the OWNER (the real user who asked); run_uid = the account the desktop runs as
         # (the same uid in "login" mode, the companion's uid in "companion" mode).
         self.uid, self.gen, self.invocation = uid, gen, invocation
@@ -569,6 +627,7 @@ class Session:
         self.public = public
         self.o_disc = self.o_input = self.o_life = 0     # per-session overrides, seconds; 0 = the mode's default
         self.keep = False                                # Keep Running: idle and disconnected timers do not end it
+        self.app, self.app_name, self.app_icon = app, app_name, app_icon   # a one-application session: its id, name and icon (None = the desktop)
 
 
 class Stream:
@@ -643,6 +702,9 @@ class Broker:
         self._start_locks = collections.defaultdict(threading.Lock)
         self.sessions = {}      # gen -> Session
         self.by_uid = {}        # (owner uid, mode) -> gen: one desktop per user and mode
+        self.by_app = {}        # (owner uid, mode, app id) -> gen: one instance of each application per user and mode
+        self._app_pending = set()   # (uid, mode, app) starts in flight (they count against the per-user cap)
+        self._schemas = None
         self.handles = {}       # HMAC(handle) -> {"uid", "gen"}
         self.keys = {}          # HMAC(key)    -> {"uid", "hsh", "gen", "bridge", "exp"}
         self.streams = []       # reserved + live Stream objects
@@ -747,25 +809,134 @@ class Broker:
                 s = self.sessions.get(self.by_uid.get((uid, m)))
                 idle[m] = dict(self._idle_locked(s, now), allow_keep=self.limits_for(uid, m)["allow_keep"]) if s \
                     else self._idle_defaults(uid, m)
+            apps = [dict({"app": x.app, "name": x.app_name, "icon": x.app_icon, "mode": x.mode, "public": x.public},
+                         **self._idle_locked(x, now)) for x in self.sessions.values() if x.app and x.uid == uid]
         comp = self.companions.active_for(uid)
         return {"ok": True, "installed": ver is not None, "version": ver, "client": cver,
                 "pinned": PINNED_VERSION, "usable": reason is None, "reason": reason,
                 "ttl": int(self.cfg.key_ttl), "session": lives["login"], "sessions": lives,
+                "apps": apps, "max_apps": self.cfg.max_apps, "app_wm": self.cfg.app_wm, "app_wms": self.app_wms(),
                 "modes": {"login": dict({"available": True, "reason": None}, **idle["login"]),
                           "companion": dict({"available": comp is not None,
                                              "reason": None if comp else "no-companion"}, **idle["companion"])}}
 
     # -- session lifecycle ---------------------------------------------------
-    def start(self, uid, mode="login", timers=None):
+    # -- one-application sessions (docs/APPS.md) ---------------------------------------------------------------
+    def schemas(self):
+        if self._schemas is None:
+            self._schemas = AP.Schemas(self.cfg.app_schema_dir)
+        return self._schemas
+
+    def _profile_for(self, profile, catalog):
+        """(validated profile, None) or (None, reason word). The page's JSON is validated here against app-profile.json
+        (never trusted); an administrator's catalog entry is read from the root-owned catalog directory by id."""
+        try:
+            sch = self.schemas()
+        except (OSError, ValueError, KeyError):
+            log.warning("app-profile.json could not be loaded")
+            return None, "no-schema"
+        if catalog is not None:
+            if profile is not None or not isinstance(catalog, str) or not AP.APP_ID_RE.match(catalog):
+                return None, "bad-profile"
+            prof = AP.load_catalog(self.cfg.catalog_dir, sch, self.cfg.secret_uid).get(catalog)
+            return (prof, None) if prof else (None, "unknown-catalog-app")
+        prof, err = AP.validate_profile(profile, sch)
+        return (prof, None) if prof is not None else (None, "bad-profile")
+
+    def wm_available(self, wm):
+        b = APP_WM_BINARIES.get(wm)
+        return b is None or self.cfg.which(b) is not None       # "selkies" is built into Selkies itself
+
+    def app_wms(self):
+        return {w: {"available": self.wm_available(w), "binary": APP_WM_BINARIES.get(w)} for w in AP.WMS}
+
+    def _wm_for(self, prof):
+        wm = AP.normalise_wm(prof.get("wm", "")) or self.cfg.app_wm
+        return wm if self.wm_available(wm) else "selkies"        # a window manager that is not installed: Selkies' own
+
+    def _state(self, run_uid, app=None):
+        return self.sysd.state(run_uid, app=app) if app else self.sysd.state(run_uid)
+
+    def _stop_unit(self, run_uid, app=None):
+        if app:
+            self.sysd.stop(run_uid, app=app)
+        else:
+            self.sysd.stop(run_uid)
+
+    def start(self, uid, mode=None, timers=None, profile=None, catalog=None):
         """Start (idempotently) the caller's own Selkies unit and mint a session handle. mode "login" runs it as
-        the caller; "companion" runs it as the caller's mapped companion account (one desktop per user and mode)."""
+        the caller; "companion" runs it as the caller's mapped companion account (one desktop per user and mode).
+        With `profile` (the page's full application profile, validated here) or `catalog` (the id of an administrator's
+        catalog entry) it starts that ONE application alone instead (one instance per user, mode and application, at most
+        cfg.max_apps applications per user); the mode defaults to the profile's runs_in and must equal it."""
+        prof = None
+        if profile is not None or catalog is not None:
+            if not self.cfg.uid_ok(uid):
+                return self._fail(uid, "start", why="uid-policy")
+            prof, why = self._profile_for(profile, catalog)
+            if prof is None:
+                self.audit("start", uid, "invalid", reason=why)
+                return {"ok": False, "error": "invalid", "reason": why}
+            if prof["runs_in"] == "container":
+                self.audit("start", uid, "unavailable", reason="containers-unsupported", app=prof["id"])
+                return {"ok": False, "error": "unavailable", "reason": "containers-unsupported"}
+            if mode is None:
+                mode = prof["runs_in"]
+            elif mode != prof["runs_in"]:
+                return {"ok": False, "error": "invalid", "reason": "mode-mismatch"}
+        if mode is None:
+            mode = "login"
         if mode not in MODES:
             return self._fail(uid, "start", why="mode")
         req_timers = None
+        if timers is None and prof is not None:
+            timers = AP.profile_timers(prof)
         if timers is not None:
             req_timers = validate_timers(timers)
             if req_timers is None:
                 return {"ok": False, "error": "invalid", "reason": "bad-timers"}
+        if prof is None:
+            return self._start(uid, mode, req_timers, None)
+        key = (uid, mode, prof["id"])
+        with self._lock:
+            mine = {k for k in self.by_app if k[0] == uid} | {k for k in self._app_pending if k[0] == uid}
+            if key not in mine and len(mine) >= self.cfg.max_apps:
+                self.audit("start", uid, "unavailable", reason="too-many-apps", app=prof["id"])
+                return {"ok": False, "error": "unavailable", "reason": "too-many-apps", "max": self.cfg.max_apps}
+            self._app_pending.add(key)
+        try:
+            return self._start(uid, mode, req_timers, prof)
+        finally:
+            with self._lock:
+                self._app_pending.discard(key)
+
+    def resume(self, uid, mode, app):
+        """A fresh session handle for the caller's own RUNNING application session (the page lost its handle: a reload, another
+        window, the Active Sessions list). Never starts anything."""
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "resume", why="uid-policy")
+        if mode not in MODES or not isinstance(app, str) or not AP.APP_ID_RE.match(app):
+            return self._fail(uid, "resume", count=False, why="bad-request")
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+            sess = self.sessions.get(self.by_app.get((uid, mode, app)))
+            if sess is None:
+                self.audit("resume", uid, "unavailable", app=app)
+                return {"ok": False, "error": "unavailable", "reason": "not-running"}
+            handle = secrets.token_urlsafe(32)
+            self.handles[self.H(handle)] = {"uid": uid, "gen": sess.gen}
+            mine = [h for h, v in self.handles.items() if v["uid"] == uid]
+            for h in mine[:-self.cfg.max_handles_per_uid]:
+                self._drop_handle_locked(h)
+            sess.last_active = self.now()
+            view = self._idle_locked(sess, self.now())
+        self.audit("resume", uid, "ok", pub=sess.public, mode=mode)
+        return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode,
+                "timers": view, "clamped": [], "app": app}
+
+    def _start(self, uid, mode, req_timers, prof):
+        app_id = prof["id"] if prof else None
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "start", why="uid-policy")
         run_uid = uid
@@ -775,43 +946,55 @@ class Broker:
                 self.audit("start", uid, "unavailable", reason="no-companion", mode=mode)
                 return {"ok": False, "error": "unavailable", "reason": "no-companion"}
             run_uid = comp[0]
+        tkey = (uid, mode) if not app_id else (uid, mode, app_id)
         with self._lock:
             if self._locked(uid):
                 return dict(DENIED)
-            last = self._last_start.get((uid, mode))
+            last = self._last_start.get(tkey)
             if last is not None and self.now() - last < self.cfg.start_interval:
                 self.audit("start", uid, "unavailable", reason="throttled")
                 return {"ok": False, "error": "unavailable", "reason": "throttled"}
-            self._last_start[(uid, mode)] = self.now()
+            self._last_start[tkey] = self.now()
         pr = self.probe(uid)
         if not pr.get("usable"):
             self.audit("start", uid, "unavailable", reason=pr.get("reason"))
             return {"ok": False, "error": "unavailable", "reason": pr.get("reason")}
         with self._start_locks[run_uid]:
-            active, inv = self.sysd.state(run_uid)
+            active, inv = self._state(run_uid, app_id)
             if not active:
                 if mode == "companion":
                     self.companions.grant_broker_access(run_uid)   # so its Log off button can reach us
-                if not self.sysd.start(run_uid):
+                if app_id:
+                    sess_cfg = prof.get("session") or {}
+                    spec = {"profile": json.dumps(prof, separators=(",", ":")), "wm": self._wm_for(prof),
+                            "audio": "on" if sess_cfg.get("audio", True) and self.cfg.audio_ok else "off"}
+                    started = self.sysd.start(run_uid, app=app_id, spec=spec)
+                else:
+                    started = self.sysd.start(run_uid)
+                if not started:
                     self.audit("start", uid, "unavailable", reason="start-failed")
                     return {"ok": False, "error": "unavailable", "reason": "start-failed"}
-                ready = self._wait_ready(run_uid)               # the socket first: state() is "the listener answers"
-                active, inv = self.sysd.state(run_uid)
+                ready = self._wait_ready(run_uid, app_id) if app_id else self._wait_ready(run_uid)   # the socket first: state() is "the listener answers"
+                active, inv = self._state(run_uid, app_id)
                 if not ready or not active:
-                    self.sysd.stop(run_uid)
+                    self._stop_unit(run_uid, app_id)
                     self.audit("start", uid, "unavailable", reason="not-ready")
                     return {"ok": False, "error": "unavailable", "reason": "not-ready"}
             with self._lock:
-                gen_old = self.by_uid.get((uid, mode))
+                gen_old = self.by_uid.get((uid, mode)) if not app_id else self.by_app.get((uid, mode, app_id))
                 sess = self.sessions.get(gen_old) if gen_old else None
                 if sess and sess.invocation != inv:     # the unit restarted: nothing of the old one survives
                     self._end_locked(sess, "restarted")
                     sess = None
                 if sess is None:
                     gen = base64.urlsafe_b64encode(os.urandom(12)).decode()
-                    sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid)
+                    sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid,
+                                   app=app_id, app_name=prof["name"] if prof else "", app_icon=prof.get("icon", "") if prof else "")
                     self.sessions[gen] = sess
-                    self.by_uid[(uid, mode)] = gen
+                    if app_id:
+                        self.by_app[(uid, mode, app_id)] = gen
+                    else:
+                        self.by_uid[(uid, mode)] = gen
                 handle = secrets.token_urlsafe(32)
                 self.handles[self.H(handle)] = {"uid": uid, "gen": sess.gen}
                 mine = [h for h, v in self.handles.items() if v["uid"] == uid]
@@ -821,12 +1004,15 @@ class Broker:
                 clamped = self._apply_timers_locked(sess, req_timers) if req_timers is not None else []
                 self._persist_locked()
                 view = self._idle_locked(sess, self.now())
-            self.audit("start", uid, "ok", pub=sess.public, mode=mode)
-            return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode,
-                    "timers": view, "clamped": clamped}
+            self.audit("start", uid, "ok", pub=sess.public, mode=mode, **({"app": app_id} if app_id else {}))
+            out = {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode,
+                   "timers": view, "clamped": clamped}
+            if app_id:
+                out["app"] = app_id
+            return out
 
-    def _wait_ready(self, uid):
-        path = sock_path(self.cfg, uid)
+    def _wait_ready(self, uid, app=None):
+        path = sock_path(self.cfg, uid, app)
         end = time.time() + self.cfg.start_timeout
         while time.time() < end:
             try:
@@ -872,7 +1058,7 @@ class Broker:
             with self._lock:
                 if self.sessions.get(sess.gen) is sess:
                     self._end_locked(sess, "stopped")
-            self.sysd.stop(who)
+            self._stop_unit(who, sess.app)
         self.audit("stop", uid, "ok", pub=sess.public)
         return {"ok": True}
 
@@ -1006,8 +1192,9 @@ class Broker:
         path = self.cfg.sessions_file
         if not path:
             return
-        recs = [{"gen": x.gen, "uid": x.uid, "mode": x.mode, "run_uid": x.run_uid, "invocation": x.invocation,
-                 "started": x.started, "disconnected": x.o_disc, "input": x.o_input, "lifetime": x.o_life, "keep": bool(x.keep)}
+        recs = [dict({"gen": x.gen, "uid": x.uid, "mode": x.mode, "run_uid": x.run_uid, "invocation": x.invocation,
+                      "started": x.started, "disconnected": x.o_disc, "input": x.o_input, "lifetime": x.o_life, "keep": bool(x.keep)},
+                     **({"app": x.app, "app_name": x.app_name, "app_icon": x.app_icon} if x.app else {}))
                 for x in self.sessions.values()]
         tmp = path + ".tmp"
         try:
@@ -1042,10 +1229,19 @@ class Broker:
                 uid, run_uid, mode, gen, inv = r["uid"], r["run_uid"], r["mode"], r["gen"], r["invocation"]
                 t = validate_timers({k: r[k] for k in ("disconnected", "input", "lifetime", "keep")})
                 started = float(r["started"])
+                app = r.get("app")
                 if not (isinstance(uid, int) and isinstance(run_uid, int) and mode in MODES and isinstance(gen, str)
                         and re.match(r"^[A-Za-z0-9_-]{16}\Z", gen) and isinstance(inv, str) and t is not None
                         and self.cfg.uid_ok(uid)):
                     continue
+                app_name = app_icon = ""
+                if app is not None:                             # an application session: its id, name and icon must still satisfy the schema
+                    sch = self.schemas()
+                    app_name, app_icon = r.get("app_name", ""), r.get("app_icon", "")
+                    if not (isinstance(app, str) and AP.APP_ID_RE.match(app)
+                            and not AP.check(sch.profile["properties"]["name"], app_name, sch)
+                            and not AP.check(sch.profile["properties"]["icon"], app_icon, sch)):
+                        continue
                 if mode == "companion":
                     comp = self.companions.active_for(uid)
                     if comp is None or comp[0] != run_uid:
@@ -1053,16 +1249,19 @@ class Broker:
                 elif run_uid != uid:
                     continue
                 with self._start_locks[run_uid]:
-                    active, cur = self.sysd.state(run_uid)
+                    active, cur = self._state(run_uid, app)
                     if not active or cur != inv:
                         continue                                # the desktop is gone or was replaced: nothing to keep
                     with self._lock:
-                        if (uid, mode) in self.by_uid or gen in self.sessions:
+                        if ((uid, mode) in self.by_uid if app is None else (uid, mode, app) in self.by_app) or gen in self.sessions:
                             continue
-                        sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid)
+                        sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid, app=app, app_name=app_name, app_icon=app_icon)
                         sess.started = min(started, self.now())
                         self.sessions[gen] = sess
-                        self.by_uid[(uid, mode)] = gen
+                        if app is None:
+                            self.by_uid[(uid, mode)] = gen
+                        else:
+                            self.by_app[(uid, mode, app)] = gen
                         sess.o_disc, sess.o_input, sess.o_life, sess.keep = t["disconnected"], t["input"], t["lifetime"], t["keep"]
                         n += 1
             except (KeyError, TypeError, ValueError):
@@ -1084,6 +1283,8 @@ class Broker:
                                  "since": int(s.started),
                                  "streams": sum(1 for x in self.streams if x.gen == s.gen and x.active and not x.closed),
                                  "idle": int(now - s.last_active)})
+                    if s.app:
+                        rows[-1].update({"app": s.app, "app_name": s.app_name, "app_icon": s.app_icon})
                     rows[-1].update(rep_)
         return {"ok": True, "sessions": rows}
 
@@ -1097,6 +1298,8 @@ class Broker:
         self.sessions.pop(sess.gen, None)
         if self.by_uid.get((sess.uid, sess.mode)) == sess.gen:
             self.by_uid.pop((sess.uid, sess.mode), None)
+        if sess.app and self.by_app.get((sess.uid, sess.mode, sess.app)) == sess.gen:
+            self.by_app.pop((sess.uid, sess.mode, sess.app), None)
         for hh in [h for h, v in self.handles.items() if v["gen"] == sess.gen]:
             self._drop_handle_locked(hh)
         for kh in [k for k, v in self.keys.items() if v["gen"] == sess.gen]:
@@ -1167,9 +1370,12 @@ class Broker:
             cuid = comp[0]
             with self._start_locks[cuid]:
                 with self._lock:
-                    sess = self.sessions.get(self.by_uid.get((uid, "companion")))
-                    if sess:
-                        self._end_locked(sess, "disabled")
+                    ended = [x for x in self.sessions.values() if x.uid == uid and x.mode == "companion"]
+                    for x in ended:                      # the companion desktop and every application session it runs
+                        self._end_locked(x, "disabled")
+                for x in ended:
+                    if x.app:
+                        self.sysd.stop(cuid, app=x.app)
                 self.sysd.stop(cuid)
         r = self._companion_unit("disable", uid)
         self.audit("companion-disable", uid, "ok" if r.get("ok") else "refused", reason=r.get("error"))
@@ -1312,12 +1518,25 @@ class Broker:
             self.streams = [s for s in self.streams if not s.closed]
             sessions = list(self.sessions.values())
         for s in sessions:
-            active, inv = self.sysd.state(s.run_uid)
+            active, inv = self._state(s.run_uid, s.app)
             with self._lock:
                 if s.gen not in self.sessions:
                     continue
                 if not active or inv != s.invocation:
                     self._end_locked(s, "unit-gone")
+                    gone = True
+                else:
+                    gone = False
+            if gone:
+                if s.app and active is False:
+                    # the application exited (its launcher stopped the unit): remove this instance's password/profile files and,
+                    # if nothing else of the user runs, the linger we enabled. A desktop that went away is left as it always was.
+                    with self._start_locks[s.run_uid]:
+                        if (s.uid, s.mode, s.app) not in self.by_app:
+                            self._stop_unit(s.run_uid, s.app)
+                continue
+            with self._lock:
+                if s.gen not in self.sessions:
                     continue
                 attached = self._attached_locked(s)
                 if attached:
@@ -1334,7 +1553,7 @@ class Broker:
                     if why is None:
                         continue
                     self._end_locked(s, why)
-                self.sysd.stop(s.run_uid)
+                self._stop_unit(s.run_uid, s.app)
 
 
 # --------------------------------------------------------------------------- transport
@@ -1582,7 +1801,9 @@ class Server:
         if op == "companion-disable":
             return b.companion_disable(uid)
         if op == "start":
-            return b.start(uid, mode or "login", req.get("timers"))
+            return b.start(uid, mode, req.get("timers"), profile=req.get("app"), catalog=req.get("catalog"))
+        if op == "resume":
+            return b.resume(uid, mode or "login", req.get("app"))
         if op == "set-timers":
             return b.set_timers(uid, req.get("timers"), session=req.get("session") if "session" in req else None,
                                 public=req.get("public"), admin=in_group(uid, b.cfg.admin_group) or uid == 0)
@@ -1662,8 +1883,8 @@ class Server:
 
     def _upstream(self, sess, path, protocols):
         cfg = self.b.cfg
-        sock_path_ = sock_path(cfg, sess.run_uid)
-        pw = _read_secret(os.path.join(cfg.secret_dir, "%d.pw" % sess.run_uid), cfg.secret_uid)
+        sock_path_ = sock_path(cfg, sess.run_uid, sess.app)
+        pw = _read_secret(secret_file(cfg, sess.run_uid, sess.app), cfg.secret_uid)
         if os.path.islink(sock_path_) or not stat.S_ISSOCK(os.lstat(sock_path_).st_mode):
             raise ValueError("not a socket")
         up = socket.socket(socket.AF_UNIX)
@@ -1791,6 +2012,9 @@ def main(argv=None):
              cfg.input_ttl_for("login"), cfg.input_ttl_for("companion"), cfg.life_for("login"), cfg.life_for("companion"),
              cfg.max_disconnected, cfg.max_input_idle, cfg.max_lifetime, "allowed" if cfg.allow_keep_running else "NOT allowed",
              cfg.sessions_file)
+    log.info("applications: at most %d per user, window manager %s (openbox %s, matchbox %s), catalog %s",
+             cfg.max_apps, cfg.app_wm, "installed" if broker.wm_available("openbox") else "not installed",
+             "installed" if broker.wm_available("matchbox") else "not installed", cfg.catalog_dir)
     if cfg.limits_error:
         log.error("REFUSING to start desktops until this is fixed: %s", cfg.limits_error)
     else:

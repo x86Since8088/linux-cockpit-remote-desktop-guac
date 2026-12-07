@@ -79,6 +79,7 @@
             return Array.prototype.map.call(a, function (x) { return ("0" + x.toString(16)).slice(-2); }).join("");
         })();
         var mode = "login";          // "companion" runs the desktop as the user's separate account (setMode before begin)
+        var app = null;              // see setApp
         var superseded = false;      // the broker told us another page took the desktop: no attach until takeBack()
 
         // ---- the secrets: closure variables only --------------------------------
@@ -142,6 +143,7 @@
         function probe() { return rpc({ op: "probe" }, 15000); }
         // The caller's desktops with their timers (administrators: everyone's), and a change of one's timers.
         function list() { return rpc({ op: "list" }, 15000); }
+        function stopPublic(publicHandle) { return rpc({ op: "stop", public: publicHandle }, 60000); }
         function setTimersOf(publicHandle, timers) { return rpc({ op: "set-timers", public: publicHandle, timers: timers }, 15000); }
         var startTimers = null;      // sent with the next `start` (seconds + keep), then forgotten
         function setTimers(t) { startTimers = t || null; }
@@ -150,12 +152,18 @@
         function companionEnable() { return rpc({ op: "companion-enable" }, 120000); }
         function companionDisable() { return rpc({ op: "companion-disable" }, 60000); }
         function setMode(m) { mode = m === "companion" ? "companion" : "login"; }
+        // One application instead of the desktop (docs/APPS.md): {app: <profile>} starts it from the page's full profile (the broker
+        // validates it again), {catalog: <id>} from the administrator's catalog, {resume: <id>} re-attaches to one that is running.
+        // null = the desktop. Set before begin(); begin() then asks for that one and everything after it is the same.
+        function setApp(a) { app = a || null; }
 
         function begin() {
             superseded = false;
             setPhase("starting", "");
             var req = mode === "companion" ? { op: "start", mode: "companion" } : { op: "start" };
-            if (startTimers) { req.timers = startTimers; startTimers = null; }
+            if (app && app.resume) req = { op: "resume", mode: mode, app: app.resume };
+            else if (app) { req.mode = mode; if (app.app) req.app = app.app; else req.catalog = app.catalog; }
+            if (startTimers && !app) { req.timers = startTimers; startTimers = null; }
             return rpc(req, 90000).then(function (r) {
                 if (!r || !r.ok) {
                     var why = (r && r.reason) || (r && r.error) || "unavailable";
@@ -298,8 +306,8 @@
                 return true;
             }, function () { return false; });
         }
-        return { probe: probe, list: list, setTimersOf: setTimersOf, setTimers: setTimers, companionStatus: companionStatus, companionEnable: companionEnable,
-                 companionDisable: companionDisable, setMode: setMode, begin: begin, refresh: refresh, openStream: openStream,
+        return { probe: probe, list: list, stopPublic: stopPublic, setTimersOf: setTimersOf, setTimers: setTimers, companionStatus: companionStatus, companionEnable: companionEnable,
+                 companionDisable: companionDisable, setMode: setMode, setApp: setApp, begin: begin, refresh: refresh, openStream: openStream,
                  release: release, end: end, state: state, takeBack: takeBack, sessionGone: sessionGone };
     }
 
@@ -342,7 +350,27 @@
                 show(m + ":life", l, l ? fill(T.lifeToast, { label: label(m), minutes: minutes(info.life_left) }) : "", null, null);
                 if (d || i || l) warning = true;
             });
+            if (applyApps(r, keep)) warning = true;
             if (opts.onPoll) { try { opts.onPoll({ keep: keep }); } catch (e) { /* UI callback */ } }
+            return warning;
+        }
+        // One-application sessions (probe.apps: the same timer fields as a mode, plus app/name/mode): the same three warnings, the
+        // label is the application's name, Reconnect runs opts.reconnectApp(entry). Entries that disappeared close their toasts.
+        var seenApps = {};
+        function applyApps(r, keep) {
+            var now = {}, warning = false;
+            ((r && r.apps) || []).forEach(function (a) {
+                var k = "app:" + a.app + ":" + a.mode, lbl = a.name || a.app;
+                now[k] = true; keep[k] = !!a.keep;
+                var left = typeof a.idle_left === "number" ? a.idle_left : null, d = left !== null && a.warn,
+                    i = typeof a.input_left === "number" && a.input_warn, l = typeof a.life_left === "number" && a.life_warn;
+                show(k, d, d ? fill(T.toast, { label: lbl, minutes: minutes(left) }) : "", "Reconnect", function () { if (opts.reconnectApp) opts.reconnectApp(a); });
+                show(k + ":input", i, i ? fill(T.inputToast, { label: lbl, idle: Math.max(1, Math.floor((a.input_ttl - a.input_left) / 60)), minutes: minutes(a.input_left) }) : "", null, null);
+                show(k + ":life", l, l ? fill(T.lifeToast, { label: lbl, minutes: minutes(a.life_left) }) : "", null, null);
+                if (d || i || l) warning = true;
+            });
+            Object.keys(seenApps).forEach(function (k) { if (!now[k]) { show(k, false); show(k + ":input", false); show(k + ":life", false); } });
+            seenApps = now;
             return warning;
         }
         function poll() {
