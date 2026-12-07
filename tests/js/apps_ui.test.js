@@ -330,7 +330,7 @@ test('open_in: a pop-out application is opened synchronously with a per-app wind
   const h = harness();
   const p = global.GuacSelkiesUI.openApp({ app: { id: 'gimp' }, mode: 'login' }, GIMP, 'popout');
   assert.strictEqual(h.opens.length, 1, 'window.open ran inside the call (the click), not in a later tick');
-  assert.strictEqual(h.opens[0].name, 'edy-rdp-app-gimp');
+  assert.strictEqual(h.opens[0].name, 'edy-rdp-app-launch-gimp');
   assert.match(h.opens[0].url, /^https:\/\/host:9090\/cockpit\/guac\/index\.html#seat&target=isolated&stream=selkies&app=gimp&appmode=login&appname=GIMP&go=1$/);
   assert.ok(p && typeof p.then === 'function');
   assert.ok(h.store['edy-rdp-app-launch-gimp'], 'a launch leaves the request for the new window');
@@ -345,7 +345,7 @@ test('open_in: a second Launch/Connect focuses the open window; a re-attach leav
   assert.strictEqual(h.opens.length, 1, 'one window per application');
   assert.strictEqual(h.focused >= 2, true);
   await global.GuacSelkiesUI.openApp({ resume: 'calc', mode: 'login' }, { id: 'calc', name: 'Calc', mode: 'login' }, 'popout');
-  assert.deepStrictEqual(h.opens.map((o) => o.name), ['edy-rdp-app-gimp', 'edy-rdp-app-calc']);
+  assert.deepStrictEqual(h.opens.map((o) => o.name), ['edy-rdp-app-launch-gimp', 'edy-rdp-app-calc']);
 });
 test('open_in: a blocked pop-up says so, names the application, offers Open window as a fresh gesture, and leaves no stale request', async () => {
   const h = harness(); h.openResult = null;
@@ -400,7 +400,7 @@ test('apps page: Launch and "Running - Connect" call window.open synchronously f
             env: { showConnect: () => shown.push('showConnect'), applySession: () => shown.push('applySession') } });
   const p1 = A.launch(mk({}));                                                  // legacy profile: pop-out
   assert.strictEqual(h.opens.length, 1, 'window.open happened before the promise settled');
-  assert.strictEqual(h.opens[0].name, 'edy-rdp-app-gimp');
+  assert.strictEqual(h.opens[0].name, 'edy-rdp-app-launch-gimp');
   assert.deepStrictEqual(shown, [], 'a pop-out does not switch this page to the Connect tab');
   await p1;
   const p2 = A.launch(mk({ open_in: 'page' }));
@@ -408,10 +408,10 @@ test('apps page: Launch and "Running - Connect" call window.open synchronously f
   assert.strictEqual(h.opens.length, 1, 'no new window for a "page" application');
   assert.deepStrictEqual(shown, ['showConnect', 'applySession']);
   assert.strictEqual(calls[calls.length - 1][0], 'connectApp');
-  A._seed({ running: { gimp: { app: 'gimp', mode: 'login' } } });               // running: Connect re-attaches (resume), still a window
+  A._seed({ running: { gimp: { app: 'gimp', mode: 'login', public: 'abcdef0123456789' } } });               // running: Connect re-attaches (resume), still a window
   h.opens.length = 0; delete require.cache[require.resolve('../../selkies-ui.js')];
   A.launch(mk({}));
-  assert.deepStrictEqual(calls.filter((c) => c[0] === 'openApp').pop().slice(0, 3), ['openApp', 'popout', { resume: 'gimp', mode: 'login' }]);
+  assert.deepStrictEqual(calls.filter((c) => c[0] === 'openApp').pop().slice(0, 3), ['openApp', 'popout', { resume: 'gimp', mode: 'login', sid: 'abcdef0123456789' }]);
   assert.strictEqual(A.openInFor('gimp'), 'popout', 'Active Sessions and the idle toast ask the profile');
   A._seed({ items: [mk({ open_in: 'page' })] });
   assert.strictEqual(A.openInFor('gimp'), 'page');

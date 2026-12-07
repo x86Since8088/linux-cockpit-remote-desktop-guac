@@ -1491,7 +1491,8 @@
         var a = (location.hash.match(/[#&]app=([a-z0-9][a-z0-9-]{0,47})(?=&|$)/) || [])[1], m = (location.hash.match(/[#&]appmode=(login|companion)(?=&|$)/) || [])[1],
             n = (location.hash.match(/[#&]appname=([^&]{1,200})(?=&|$)/) || [])[1], nm = null;
         try { nm = n ? decodeURIComponent(n).slice(0, 64) : null; } catch (e) { nm = null; }
-        return a ? { app: a, mode: m || "login", name: nm } : null;
+        var sid = (location.hash.match(/[#&]sid=([0-9a-f]{16})(?=&|$)/) || [])[1];     // the session this window shows (its public id)
+        return a ? { app: a, mode: m || "login", name: nm, sid: sid || null } : null;
     })();
     // edy-rdp:schema apps-page -- the profile's session fields (the same ones the Session window has) applied to that window's fields when an application is launched.
     function applyAppSession(sess) {
@@ -1522,7 +1523,7 @@
         var ap = window.GuacSelkiesUI && window.GuacSelkiesUI.currentApp ? window.GuacSelkiesUI.currentApp() : null;
         if (ap && selkiesActive()) {          // pop out the application that is streaming now: it re-attaches to it
             suf = suf.split("&").filter(function (x) { return x.indexOf("target=") !== 0 && x.indexOf("streaming=") !== 0 && x.indexOf("stream=") !== 0; })
-                .concat(["target=isolated", "stream=selkies", "app=" + encodeURIComponent(ap.id), "appmode=" + ap.mode, "go=1"]).join("&").replace(/^&/, "");
+                .concat(["target=isolated", "stream=selkies", "app=" + encodeURIComponent(ap.id), "appmode=" + ap.mode].concat(ap.sid ? ["sid=" + encodeURIComponent(ap.sid)] : []).concat(["go=1"])).join("&").replace(/^&/, "");
         }
         var url = location.href.split("#")[0] + "#seat" + (suf ? "&" + suf : "");
         var feat = "popup=yes,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes,width=1600,height=1000";
@@ -3383,7 +3384,7 @@
                 cb.addEventListener("click", function () {
                     var oi = window.GuacAppsUI && window.GuacAppsUI.openInFor ? window.GuacAppsUI.openInFor(x.app) : "popout";
                     if (oi !== "popout") selectTab("tab-connect");     // a pop-out is opened (window.open) right here, in the click
-                    sel.openApp({ resume: x.app, mode: x.mode }, { id: x.app, name: x.appName || x.app, mode: x.mode }, oi).catch(function () { /* reported in the status line */ });
+                    sel.openApp({ resume: x.app, mode: x.mode, sid: x.public }, { id: x.app, name: x.appName || x.app, mode: x.mode, sid: x.public }, oi).catch(function () { /* reported in the status line */ });
                 });
                 sb.addEventListener("click", function () { sb.disabled = true; sel.stopSession(x.public).then(function () { renderSessions(); }, function () { sb.disabled = false; }); });
                 act.appendChild(cb); act.appendChild(sb);
@@ -4357,6 +4358,17 @@
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
             idleToast: showActionToast,
             popoutApp: function () { return POPOUT_APP; },
+            setSid: function (sid) {                            // the window now shows exactly this session: a refresh keeps it
+                if (!POPOUT_APP) return;
+                POPOUT_APP.sid = sid || null;
+                var keep = _hashSegments().filter(function (seg) { return _segKey(seg) !== "sid"; });
+                if (sid) keep.push("sid=" + encodeURIComponent(sid));
+                writeHash("#" + keep.join("&"));
+            },
+            appEnded: function (text, relaunch) {                // the session this window showed has ended: say so, offer a fresh start
+                setStatus(text, "err");
+                var t = showActionToast("app-ended", text, "Launch again", function () { t.close(); relaunch(); });
+            },
             applySession: applyAppSession,
             appOpenIn: function (id) { return window.GuacAppsUI && window.GuacAppsUI.openInFor ? window.GuacAppsUI.openInFor(id) : "popout"; },
             appBlocked: function (text, retry) {                // the pop-up blocker refused the window: say so, with a button that is a fresh gesture
