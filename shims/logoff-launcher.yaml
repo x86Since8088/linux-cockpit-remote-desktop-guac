@@ -1,0 +1,13 @@
+# edy-rdp:schema shim
+# Put the "Log off remote desktop" button on the Selkies panel. The panel's quick-launch buttons come from `launchers = id,id`
+# in ~/.config/selkies-desktop/config; the user's own launchers are kept (the id is appended, or added as a new line, or left
+# alone when already there). Desktop sessions only (an application session has no panel). The entry itself ships in the
+# Selkies-only data dir, never in /usr/share/applications.
+id: logoff-launcher
+title: Pin "Log off remote desktop" on the Selkies panel
+order: 70
+match:
+  runs_in: [login, companion]
+  session: [desktop]
+steps:
+  - panel_launcher: {id: edy-rdp-selkies-logoff}

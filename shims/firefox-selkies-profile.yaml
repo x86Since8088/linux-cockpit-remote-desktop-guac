@@ -1,0 +1,42 @@
+# edy-rdp:schema shim
+# Firefox INSIDE the Selkies session, with its own profile "selkies". Without it a launch from the Selkies desktop goes through
+# Firefox's remote protocol (the shared session bus / the snap's shared profile) and opens a window in the user's Firefox on the
+# PHYSICAL desktop. A separate profile has its own remote instance, so the window opens on the Selkies display; a second launch
+# reuses that instance (NOT --new-instance, which would fail with "Firefox is already running"). The snap's confinement cannot
+# read the Selkies X server's cookie, so a copy goes into the snap's own data dir. The same-id desktop entry shadows the snap's
+# inside Selkies only. design 10.5 lists this shim for This login; the code it replaces applied in both modes, so it still does.
+id: firefox-selkies-profile
+title: Firefox with its own Selkies profile
+order: 50
+match:
+  app: {exec: firefox}
+  runs_in: [login, companion]
+  session: [desktop, app]
+steps:
+  - wrapper:
+      exec: [/snap/bin/firefox, firefox]
+      ensure_profile:
+        name: selkies
+        ini: "{run_home}/.mozilla/firefox/profiles.ini"
+        ini_snap: "{run_home}/snap/firefox/common/.mozilla/firefox/profiles.ini"
+        create_args: ["-CreateProfile", "selkies"]
+      argv_prepend: ["-P", "selkies"]
+      xauth_snap: "{run_home}/snap/firefox/common/.edy-rdp-selkies-xauthority"
+      overrides: {bin: EDY_RDP_SELKIES_FF_BIN, home: EDY_RDP_SELKIES_FF_HOME, profile: EDY_RDP_SELKIES_FF_PROFILE}
+  - desktop_override:
+      id: firefox_firefox.desktop
+      entry:
+        Name: Firefox
+        GenericName: Web Browser
+        Comment: Fast and private browser (Selkies profile)
+        Keywords: "Internet;WWW;Browser;Web;Explorer;"
+        Terminal: "false"
+        Icon: /snap/firefox/current/default256.png
+        StartupWMClass: firefox_firefox
+        Categories: "GNOME;GTK;Network;WebBrowser;"
+        MimeType: "application/json;application/pdf;application/rdf+xml;application/rss+xml;application/x-xpinstall;application/xhtml+xml;application/xml;audio/flac;audio/ogg;audio/webm;image/avif;image/gif;image/jpeg;image/png;image/svg+xml;image/webp;text/html;text/xml;video/ogg;video/webm;x-scheme-handler/chrome;x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/mailto;"
+        StartupNotify: "true"
+      exec: {via_wrapper: "%u"}
+      actions:
+        new-window: {name: New Window, via_wrapper: "--new-window %u"}
+        new-private-window: {name: New Private Window, via_wrapper: "--private-window %u"}

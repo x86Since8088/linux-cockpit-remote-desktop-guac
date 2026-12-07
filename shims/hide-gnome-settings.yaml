@@ -1,0 +1,24 @@
+# edy-rdp:schema shim
+# GNOME Settings and Shell Extensions configure the PHYSICAL GNOME session, so inside the Selkies desktop they are hidden: a
+# same-id entry with NoDisplay=true shadows the system one (the override directory is prepended to XDG_DATA_DIRS for Selkies only).
+id: hide-gnome-settings
+title: Hide GNOME Settings and Extensions in the Selkies desktop
+order: 60
+match:
+  runs_in: [login, companion]
+  session: [desktop, app]
+steps:
+  - desktop_override:
+      id: org.gnome.Settings.desktop
+      entry:
+        Name: Settings (hidden in the Selkies desktop)
+        Comment: "Shadows the system entry of the same id inside the Selkies desktop only: it configures the physical GNOME session"
+        NoDisplay: "true"
+      exec: {command: /bin/true}
+  - desktop_override:
+      id: org.gnome.Shell.Extensions.desktop
+      entry:
+        Name: Extensions (hidden in the Selkies desktop)
+        Comment: "Shadows the system entry of the same id inside the Selkies desktop only: it configures the physical GNOME session"
+        NoDisplay: "true"
+      exec: {command: /bin/true}

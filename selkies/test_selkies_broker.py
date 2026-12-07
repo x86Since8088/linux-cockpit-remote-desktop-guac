@@ -19,6 +19,7 @@ import unittest
 
 import edy_rdp_selkies_broker as B
 import edy_rdp_companion as C
+import edy_rdp_shim_run as SR
 
 ME = os.getuid()
 OTHER = ME + 1             # "a second user": the core takes the peer as an argument
@@ -28,12 +29,15 @@ BR3 = (3333, "300")        # bob's bridge
 
 
 class _Pw:
-    def __init__(self, shell="/bin/bash"):
+    def __init__(self, shell="/bin/bash", uid=1000):
         self.pw_shell = shell
+        self.pw_uid = self.pw_gid = uid
+        self.pw_name = "user%d" % uid                    # the shim engine resolves the owner and the run-as account from these
+        self.pw_dir = "/home/user%d" % uid
 
 
 def fake_pw(uid):
-    return _Pw()
+    return _Pw(uid=uid)
 
 
 class FakeSysd:
@@ -1036,7 +1040,9 @@ class StartScriptUserSession(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(d, "wayland-0")))
         self.assertIn("GDK_BACKEND=x11", env); self.assertIn("QT_QPA_PLATFORM=xcb", env); self.assertIn("XDG_SESSION_TYPE=x11", env)
         self.assertIn("GDK_DEBUG=no-portals", env); self.assertIn("GTK_USE_PORTAL=0", env); self.assertIn("GIO_USE_PORTALS=0", env)
-        self.assertTrue([l for l in env if l.startswith("XDG_DATA_DIRS=")][0].startswith("XDG_DATA_DIRS=/usr/share/edy-rdp/selkies-desktop:"))
+        xdd = [l for l in env if l.startswith("XDG_DATA_DIRS=")][0].split("=", 1)[1].split(":")
+        self.assertIn("/usr/share/edy-rdp/selkies-desktop", xdd)        # the static dir (the logoff entry) stays on the path
+        self.assertTrue(all(x.startswith(d + "/") or x.startswith("/") for x in xdd))
         args = open(self.fakebin + ".args").read()
         self.assertIn("session --host --desktop", args)
         self.assertIn("--unix-socket=%s/edy-rdp-selkies.sock" % d, args)
@@ -1256,10 +1262,15 @@ class StartScriptX11AndPortals(unittest.TestCase):
             self.assertFalse([l for l in env if l.startswith(("GDK_DEBUG=", "GTK_USE_PORTAL=", "GIO_USE_PORTALS=", "ADW_DISABLE_PORTAL="))], env)
 
     def test_the_only_importer_is_behind_the_companion_test(self):
+        # the importer is the `activation_env` step of the shim companion-activation-env, which matches ONLY runs_in: companion
+        # (docs/SHIMS.md); the start script itself no longer holds any of it and only calls the shim CLI
+        import yaml
+        sh = yaml.safe_load(open(os.path.join(os.path.dirname(self.script), "..", "shims", "companion-activation-env.yaml")))
+        self.assertEqual(sh["match"], {"runs_in": ["companion"]})
+        self.assertEqual([list(x)[0] for x in sh["steps"]], ["activation_env"])
         code = "\n".join(l for l in open(self.script).read().splitlines() if not l.lstrip().startswith("#"))
-        a = code.index("x11_activate() {"); self.assertIn("is_companion || return 0", code[a:a + 300])
-        self.assertLess(code.index("is_companion || return 0", a), code.index("x11_apply_activation_env \"$1\"", a))
-        self.assertEqual(code.count("x11_apply_activation_env \""), 2)     # x11_activate (companion-only) and x11_reap (companion-only, after is_companion || return)
+        self.assertNotIn("x11_apply_activation_env", code); self.assertNotIn("is_companion", code)
+        self.assertEqual(code.count('"$(shim_cmd)" user'), 4)    # env (run), the display helper, the synchronous activate, reap (best effort)
 
     def _fake_systemctl(self, state=""):
         """systemctl recorder; `show -p ActiveState --value <unit>` answers `state` (a file the test can change)."""
@@ -1318,43 +1329,46 @@ class DesktopIsolationAndLogoff(unittest.TestCase):
         return s, "\n".join(l for l in s.splitlines() if not l.lstrip().startswith("#"))
 
     def test_run_forces_x11_and_never_leaves_a_wayland_n_name(self):
+        # the variables are the x11-env SHIM's now (shims/x11-env.yaml); the start script unsets, then applies the shim engine's records
+        import yaml
         s, code = self._code("edy-rdp-selkies-start.sh")
-        for v in ("GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb", "SDL_VIDEODRIVER=x11", "MOZ_ENABLE_WAYLAND=0",
-                  "ELECTRON_OZONE_PLATFORM_HINT=x11", "CLUTTER_BACKEND=x11", "XDG_SESSION_TYPE=x11"):
-            self.assertIn(v, code)
-        self.assertIn('export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}no-portals" GTK_USE_PORTAL=0 GIO_USE_PORTALS=0', code)   # appended, not replaced
+        sh = yaml.safe_load(open(os.path.join(self.here, "..", "shims", "x11-env.yaml")))
+        env = {}
+        for st in sh["steps"]:
+            if "env" in st:
+                env.update(st["env"].get("set") or {})
+        for k, v in (("GDK_BACKEND", "x11"), ("QT_QPA_PLATFORM", "xcb"), ("SDL_VIDEODRIVER", "x11"), ("MOZ_ENABLE_WAYLAND", "0"),
+                     ("ELECTRON_OZONE_PLATFORM_HINT", "x11"), ("CLUTTER_BACKEND", "x11"), ("XDG_SESSION_TYPE", "x11"), ("DISABLE_WAYLAND", "1")):
+            self.assertEqual(env.get(k), v, k)
+        body = "\n".join(l for l in open(os.path.join(self.here, "..", "shims", "x11-env.yaml")).read().splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotRegex(body, r"wayland-\d")
         run = code[code.index("  run|run-app)"):]                                   # the run phase itself never touches the user manager's environment
         self.assertNotRegex(run, r"set-environment|import-environment|dbus-update-activation-environment")
-        self.assertIn("export DISABLE_WAYLAND=1", code)          # snap desktop-launch skips its wayland-0 override
-        self.assertRegex(code, r'export WAYLAND_DISPLAY="\$nowl"')
-        self.assertIn('nowl="$rt/edy-rdp-selkies-no-wayland"', code)
-        self.assertNotRegex(code, r"WAYLAND_DISPLAY=\S*wayland-\d")
         self.assertNotIn("wayland-0", code)
-        # the export comes BEFORE the exec of selkies, and after the unset
-        self.assertLess(code.index("export GDK_BACKEND=x11"), code.index('exec "$BIN"'))
-        self.assertLess(code.index("unset DISPLAY"), code.index("export GDK_BACKEND=x11"))
+        # the records are applied after the unset and before the exec of selkies
+        self.assertLess(code.index("unset DISPLAY"), code.index('"$(shim_cmd)" user env'))
+        self.assertLess(code.index('"$(shim_cmd)" user env'), code.index('exec "$BIN"'))
 
     def test_run_prepends_the_selkies_only_data_dir(self):
         s, code = self._code("edy-rdp-selkies-start.sh")
         self.assertRegex(code, r'export XDG_DATA_DIRS="\$\{EDY_RDP_SELKIES_DATA_DIR:-/usr/share/edy-rdp/selkies-desktop\}:')
         self.assertLess(code.index("export XDG_DATA_DIRS"), code.index('exec "$BIN"'))
 
-    def _fn(self, name, start="# BEGIN pin_logoff_launcher", end="# END pin_logoff_launcher"):
-        s = open(os.path.join(self.here, name)).read()
-        return s[s.index(start):s.index(end)]
-
     def _pin(self, initial):
         d = tempfile.mkdtemp(); os.makedirs(os.path.join(d, "selkies-desktop"))
         f = os.path.join(d, "selkies-desktop", "config")
         if initial is not None:
             open(f, "w").write(initial)
-        script = self._fn("edy-rdp-selkies-start.sh") + "\npin_logoff_launcher; pin_logoff_launcher\n"
-        subprocess.run(["bash", "-c", script], env=dict(os.environ, XDG_CONFIG_HOME=d), check=True)
+        SR.pin_launcher("edy-rdp-selkies-logoff", d); SR.pin_launcher("edy-rdp-selkies-logoff", d)    # twice: idempotent
         return open(f).read(), sorted(os.listdir(os.path.join(d, "selkies-desktop")))
 
     def test_run_pins_the_logoff_launcher_before_the_panel_starts(self):
+        # the logoff-launcher SHIM's panel_launcher step runs in the shim engine's `env` stage, i.e. before selkies is exec'd
+        import yaml
+        sh = yaml.safe_load(open(os.path.join(self.here, "..", "shims", "logoff-launcher.yaml")))
+        self.assertEqual([list(x)[0] for x in sh["steps"]], ["panel_launcher"])
         s, code = self._code("edy-rdp-selkies-start.sh")
-        self.assertLess(code.index("pin_logoff_launcher || true"), code.index('exec "$BIN"'))
+        self.assertLess(code.index('"$(shim_cmd)" user env'), code.index('exec "$BIN"'))
         self.assertNotIn("SELKIES_DESKTOP_LAUNCHERS", code)      # selkies session does not pass it to the panel
 
     def test_pin_logoff_launcher_adds_merges_and_is_idempotent(self):
@@ -1371,6 +1385,7 @@ class DesktopIsolationAndLogoff(unittest.TestCase):
             self.assertEqual(self._pin(bad)[0], "launchers = edy-rdp-selkies-logoff\n", bad)
 
     def _ff(self, ini_text, extra=()):
+        # the former edy-rdp-selkies-firefox.sh is the firefox-selkies-profile shim's `wrapper` step: run through the same CLI
         d = tempfile.mkdtemp(); log = os.path.join(d, "log")
         ini = os.path.join(d, ".mozilla", "firefox", "profiles.ini")
         os.makedirs(os.path.dirname(ini))
@@ -1379,9 +1394,9 @@ class DesktopIsolationAndLogoff(unittest.TestCase):
         fake = os.path.join(d, "fakeff")
         open(fake, "w").write('#!/bin/sh\necho "$@" >> %s\n[ "$1" = -CreateProfile ] && printf "[Profile1]\\nName=$2\\n" >> %s\nexit 0\n' % (log, ini))
         os.chmod(fake, 0o755)
-        env = dict(os.environ, EDY_RDP_SELKIES_FF_BIN=fake, EDY_RDP_SELKIES_FF_HOME=d)
+        env = dict(os.environ, EDY_RDP_SELKIES_FF_BIN=fake, EDY_RDP_SELKIES_FF_HOME=d, XDG_RUNTIME_DIR=d)
         for _ in range(2):
-            subprocess.run([os.path.join(self.here, "edy-rdp-selkies-firefox.sh"), *extra], env=env, check=True)
+            subprocess.run([os.path.join(self.here, "edy-rdp-selkies-shim.py"), "wrap", "firefox-selkies-profile", *extra], env=env, check=True)
         return open(log).read().splitlines(), open(ini).read()
 
     def test_firefox_wrapper_creates_the_profile_once_and_always_passes_p_selkies(self):
@@ -1390,25 +1405,28 @@ class DesktopIsolationAndLogoff(unittest.TestCase):
         self.assertEqual(ini.count("Name=selkies"), 1)
         calls, _ = self._ff("[Profile0]\nName=default\n[Profile1]\nName=selkies\n")
         self.assertEqual(calls, ["-P selkies", "-P selkies"])                 # present: no -CreateProfile
-        code = self._code("edy-rdp-selkies-firefox.sh")[1]
-        self.assertIn('exec "$bin" -P "$PROFILE" "$@"', code)
+        code = open(os.path.join(self.here, "edy_rdp_shim_run.py")).read()
         self.assertNotIn("--new-instance", code)                              # a 2nd launch must reuse the instance
 
     def test_firefox_entry_shadows_the_snap_id_only_inside_selkies(self):
+        # the shadows are shims now: a desktop entry written into a per-session data dir that is prepended to XDG_DATA_DIRS
+        # (inside the Selkies session only), never an installed file in /usr/share/applications
+        import yaml
         root = os.path.dirname(self.here)
         inst = open(os.path.join(root, "install.sh")).read()
-        a = os.path.join(self.here, "selkies-desktop", "applications")
         for name in ("firefox_firefox.desktop", "org.gnome.Settings.desktop", "org.gnome.Shell.Extensions.desktop"):
-            line = [l for l in inst.splitlines() if "applications/" + name + ":/" in l]
-            self.assertTrue(line, name)
-            self.assertIn(":/usr/share/edy-rdp/selkies-desktop/applications/" + name, line[0])
-            self.assertNotIn(":/usr/share/applications", line[0]); self.assertNotIn("/var/lib/snapd", line[0])
-        d = open(os.path.join(a, "firefox_firefox.desktop")).read()
-        self.assertIn("Exec=@LIBEXEC@/edy-rdp-selkies-firefox %u", d)
-        self.assertNotIn("/snap/bin/firefox", d)
-        for n in ("org.gnome.Settings.desktop", "org.gnome.Shell.Extensions.desktop"):
-            self.assertIn("NoDisplay=true", open(os.path.join(a, n)).read())
-        self.assertIn("selkies/edy-rdp-selkies-firefox.sh:edy-rdp-selkies-firefox", inst)
+            self.assertFalse([l for l in inst.splitlines() if "applications/" + name + ":/" in l], name)    # no longer a static SYSFILE
+            self.assertIn("/usr/share/edy-rdp/selkies-desktop/applications/" + name, inst)                   # ...but removed as obsolete
+        ff = yaml.safe_load(open(os.path.join(root, "shims", "firefox-selkies-profile.yaml")))
+        self.assertEqual([list(x)[0] for x in ff["steps"]][:1], ["wrapper"])
+        d = [x for x in ff["steps"] if "desktop_override" in x]
+        self.assertTrue(d and d[0]["desktop_override"]["id"] == "firefox_firefox.desktop")
+        self.assertNotIn("/snap/bin/firefox", json.dumps(d))
+        hs = yaml.safe_load(open(os.path.join(root, "shims", "hide-gnome-settings.yaml")))
+        ids = sorted(x["desktop_override"]["id"] for x in hs["steps"] if "desktop_override" in x)
+        self.assertEqual(ids, ["org.gnome.Settings.desktop", "org.gnome.Shell.Extensions.desktop"])
+        self.assertIn("selkies/edy-rdp-selkies-shim.py:edy-rdp-selkies-shim", inst)
+        self.assertNotIn("selkies/edy-rdp-selkies-firefox.sh", inst)
 
     def test_logoff_entry_is_not_installed_into_the_system_applications_dir(self):
         root = os.path.dirname(self.here)
@@ -2445,6 +2463,42 @@ class Applications(unittest.TestCase):
         self.assertEqual(b.by_uid, {}, "an application is not the desktop")
         self.assertEqual(s.o_disc, 1800)                                                    # the profile's timers became the session's
         self.assertFalse([l for l in lines if "--new-instance" in l or "usr/bin/gimp" in l], "the command line never reaches the audit log")
+
+    def test_per_app_shim_toggles_are_validated_against_the_loaded_shims(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        for bad, why in ((self.prof(shims={"nope": True}), "bad-shim"), (self.prof(shims={"x11-env": False}), "bad-shim"),      # not loaded / no user_toggle
+                         (self.prof(shims={"steam-companion-profile": "yes"}), "bad-profile"), (self.prof(shims=["a"]), "bad-profile"),
+                         (self.prof(shims={"Bad_Id": True}), "bad-profile"),
+                         (self.prof(shims=dict(("s%d" % i, True) for i in range(17))), "bad-profile")):
+            r = b.start(ME, None, None, profile=bad)
+            self.assertEqual((r["ok"], r["error"], r["reason"]), (False, "invalid", why), bad.get("shims"))
+        self.assertEqual((sysd.specs, b.sessions), ({}, {}))
+        r = b.start(ME, None, None, profile=self.prof(shims={"steam-companion-profile": False, "steam-shared-library": True}))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(json.loads(sysd.specs[(ME, "gimp")]["profile"])["shims"], {"steam-companion-profile": False, "steam-shared-library": True})
+
+    def test_the_shims_op_lists_the_shims_that_match_a_profile_and_why_one_does_not_apply(self):
+        b, sysd, clock, lines, alive = self.mk()
+        r = b.shims_for(ME, "login", profile=self.prof())
+        self.assertTrue(r["ok"], r)
+        ids = [e["id"] for e in r["shims"]]
+        self.assertIn("x11-env", ids); self.assertNotIn("steam-companion-profile", ids, "a companion-only shim does not match a login profile")
+        for e in r["shims"]:
+            self.assertEqual(sorted(e), ["enabled", "id", "reason", "root", "source", "state", "title", "user_toggle"])
+        bad = b.shims_for(ME, "login", profile=self.prof(shims={"nope": True}))
+        self.assertEqual((bad["ok"], bad["reason"]), (False, "bad-shim"))
+        self.assertEqual(b.shims_for(ME, "container", profile=None), {"ok": True, "shims": []})
+
+    def test_the_shims_report_names_every_file_and_its_validation_result(self):
+        b, sysd, clock, lines, alive = self.mk()
+        r = b.shims_report(ME)
+        self.assertTrue(r["ok"] and r["engine"] and r["yaml"], r)
+        self.assertEqual(sorted(f["id"] for f in r["files"] if f["source"] == "shipped"),
+                         sorted(["x11-env", "no-portals-login", "snap-xauth", "companion-activation-env", "firefox-selkies-profile", "hide-gnome-settings",
+                                 "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library"]))
+        self.assertTrue(all(f["ok"] for f in r["files"]), [f for f in r["files"] if not f["ok"]])
+        self.assertEqual(b.shims_report(0)["ok"], False)         # uid 0 is outside the login range: the uniform refusal
 
     def test_the_page_cannot_smuggle_anything_past_the_schema(self):
         b, sysd, clock, lines, alive = self.mk()

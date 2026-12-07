@@ -296,6 +296,10 @@
         global.GuacSessionForm.setValues(pageSchema, global.document, global.GuacSessionForm.valuesFromProfile(pageSchema, prof));
         form.bind(syncEditor);
         $("ap-command").addEventListener("input", syncEditor);
+        var shimTimer = null;
+        function shimsSoon() { global.clearTimeout(shimTimer); shimTimer = global.setTimeout(refreshShims, 400); }
+        $("ap-command").addEventListener("input", shimsSoon); $("ap-runs-in").addEventListener("change", shimsSoon);
+        refreshShims();
         $("ap-name").addEventListener("input", function () { if (!editor.idTouched) { $("ap-id").value = uniqueId($("ap-name").value, itemsById()); } });
         $("ap-id").addEventListener("input", function (ev) { if (ev.isTrusted !== false) editor.idTouched = true; });
         var msg = el("p", { id: "apps-editor-status", "class": "hint", role: "status" }); d.appendChild(msg);
@@ -310,6 +314,19 @@
         btns.appendChild(cancel); d.appendChild(btns);
         syncEditor();
         if (d.showModal && !d.open) d.showModal();
+    }
+    // the shims list of the editor: ask the broker which shims match the profile as edited (the last valid one when the form is mid-edit)
+    function refreshShims() {
+        var s = sel(), T = pageSchema["x-texts"], f = pageSchema["x-fields"].shims, box = $(f.id);
+        if (!box || !editor) return;
+        var r = global.GuacSessionForm.profileFromValues(pageSchema, form.values()), prof = r.profile;
+        if (prof.session && !Object.keys(prof.session).length) delete prof.session;
+        if (!s || !s.shimsFor || validate(prof).length) { box.textContent = ""; box.appendChild(el("p", { "class": "hint" }, T.shimsNone)); return; }
+        s.shimsFor(prof).then(function (res) {
+            if (!$(f.id) || $(f.id) !== box) return;                                 // the editor was closed or reopened meanwhile
+            if (res && res.ok) global.GuacSessionForm.renderShimRows(global.document, f.id, res, { none: T.shimsNone, engine: T.shimsEngine }, { readonly: editor.readonly });
+            else { box.textContent = ""; box.appendChild(el("p", { "class": "hint err" }, fill(T.shimsFailed, { why: res && (res.reason || res.error) || "refused" }))); }
+        }, function (e) { if ($(f.id) === box) { box.textContent = ""; box.appendChild(el("p", { "class": "hint err" }, fill(T.shimsFailed, { why: e && e.message ? e.message : e }))); } });
     }
     function itemsById() { var t = {}; items.forEach(function (i) { t[i.profile.id] = true; }); return t; }
 

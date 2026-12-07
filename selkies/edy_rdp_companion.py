@@ -38,7 +38,7 @@ def companion_name_for(user_name):
     return n if len(n) <= 32 and COMPANION_NAME_RE.match(n) else None
 
 
-def read_mapping(path, owner_uid=0):
+def read_mapping(path, owner_uid=0, strict=True):
     """{uid: (companion_uid, name)} from a mapping file. The file is trusted only when it is a regular file
     owned by `owner_uid` (root) and not group/other writable; anything else reads as EMPTY. Malformed lines,
     duplicates and self-mappings are ignored."""
@@ -48,7 +48,7 @@ def read_mapping(path, owner_uid=0):
         return {}
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or st.st_uid != owner_uid:
+        if not stat.S_ISREG(st.st_mode) or (strict and st.st_mode & 0o022) or st.st_uid != owner_uid:
             log.warning("ignoring %s: wrong owner or mode", path)
             return {}
         text = os.read(fd, 1 << 20).decode("utf-8", "replace")

@@ -422,3 +422,68 @@ test('desktop paths are unchanged: no open_in wording on the desktop connect, an
   assert.ok(/curApp = null; ctl\.setApp\(null\);\s*var tgt = \$\("target"\)\.value;/.test(ui), 'connect() of the desktop is untouched');
   assert.ok(/\$\("popout"\)\.addEventListener\("click", openSeatWindow\)/.test(read('guac-rdp.js')));
 });
+
+// ---- shims (docs/SHIMS.md): the editor's list, the profile field, the self test and the Active Sessions line ----------------
+function tinyDom() {
+  const byId = {};
+  const node = (tag) => { const n = { tag, children: [], attrs: {}, listeners: {}, _text: '', checked: false, disabled: false,
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'id') byId[v] = this; },
+    appendChild(c) { this.children.push(c); return c; },
+    addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); },
+    fire(t) { (this.listeners[t] || []).forEach((f) => f({})); },
+    get textContent() { return this._text + this.children.map((c) => c.textContent || '').join(''); },
+    set textContent(v) { this._text = v; this.children = []; } };
+    return n; };
+  return { byId, createElement: node, createTextNode: (t) => ({ textContent: t }), getElementById: (i) => byId[i] || null };
+}
+test('shims: the apps page schema carries a "shims" field, the profile schema the {id: bool} property, and the two agree', () => {
+  const f = PAGE['x-fields'].shims;
+  assert.strictEqual(f.kind, 'shims'); assert.strictEqual(f.path, 'shims'); assert.ok(f.omitEmpty);
+  const p = PROFILE.properties.shims;
+  assert.strictEqual(p.type, 'object'); assert.strictEqual(p.additionalProperties.type, 'boolean'); assert.ok(p.maxProperties <= 16);
+  assert.ok(PAGE['x-sections'].some((s) => s.id === 'shims' && s.fields.includes('shims')));
+});
+test('shims: profile <-> form values keeps the per-app toggles and drops an empty choice', () => {
+  const prof = { id: 'steam', name: 'Steam', command: ['/snap/bin/steam'], runs_in: 'companion', shims: { 'steam-shared-library': true, 'steam-companion-profile': false } };
+  const t = fakeEditor();
+  const vals = form.valuesFromProfile(t.page, prof);
+  assert.deepStrictEqual(vals.shims, prof.shims);
+  vals.shims = {};
+  assert.strictEqual('shims' in form.profileFromValues(t.page, Object.assign({}, form.valuesFromProfile(t.page, prof), { shims: {} })).profile, false);
+  assert.deepStrictEqual(form.profileFromValues(t.page, form.valuesFromProfile(t.page, prof)).profile.shims, prof.shims);
+});
+test('shims: the list shows a switch only where the shim allows one, says why one is unavailable, and records a change', () => {
+  const dom = tinyDom();
+  const wrap = dom.createElement('div'); wrap.setAttribute('id', 'ap-shims'); wrap.__toggles = {};
+  const rows = { ok: true, engine: true, shims: [
+    { id: 'x11-env', title: 'Keep every application on the Selkies X11 display', state: 'on', reason: null, user_toggle: false, enabled: true },
+    { id: 'steam-companion-profile', title: 'Use your own Steam profile', state: 'unavailable', reason: 'your home folder is on btrfs, not ext4', user_toggle: true, enabled: true },
+    { id: 'steam-shared-library', title: 'Shared Steam library', state: 'off', reason: null, user_toggle: true, enabled: false } ] };
+  form.renderShimRows(dom, 'ap-shims', rows, {}, {});
+  const line = (id) => wrap.children.find((c) => c.attrs['data-shim'] === id);
+  const box = (id) => dom.byId['ap-shims-' + id];
+  assert.strictEqual(box('x11-env').disabled, true); assert.strictEqual(box('x11-env').checked, true);
+  assert.match(line('x11-env').textContent, /\(always\)/);
+  assert.strictEqual(box('steam-companion-profile').disabled, false);
+  assert.match(line('steam-companion-profile').textContent, /not available: your home folder is on btrfs/);
+  assert.strictEqual(box('steam-shared-library').checked, false);
+  box('steam-shared-library').checked = true; box('steam-shared-library').fire('change');
+  assert.deepStrictEqual(wrap.__toggles, { 'steam-shared-library': true });
+  assert.deepStrictEqual(form.profileFromValues(Object.assign({}, fakeEditor().page), { shims: wrap.__toggles }).profile.shims, { 'steam-shared-library': true });
+  form.renderShimRows(dom, 'ap-shims', rows, {}, { readonly: true });                  // an administrator entry: shown, not editable
+  assert.strictEqual(box('steam-shared-library').disabled, true);
+  assert.strictEqual(box('steam-shared-library').checked, true, 'the recorded choice is kept across a re-render');
+  form.renderShimRows(dom, 'ap-shims', { ok: true, engine: true, shims: [] }, { none: 'No shim matches.' }, {});
+  assert.strictEqual(wrap.textContent, 'No shim matches.');
+  form.renderShimRows(dom, 'ap-shims', { ok: true, engine: false, shims: [] }, { engine: 'No engine.' }, {});
+  assert.strictEqual(wrap.textContent, 'No engine.');
+});
+test('shims: Dependencies lists every loaded shim file, the Self Tests check it, Active Sessions shows them per session', () => {
+  const sel = read('selkies-ui.js'), main = read('guac-rdp.js'), cli = read('selkies-client.js');
+  assert.ok(sel.includes('function renderShimDeps') && sel.includes('Shim file '), 'Dependencies rows');
+  assert.ok(main.includes('name: "Shim files load and validate"') && main.includes('s.shimsReport()'), 'a self test');
+  assert.ok(main.includes('data-session-shims') && main.includes('"Shims: "'), 'Active Sessions line');
+  assert.ok(sel.includes('shims: Array.isArray(x.shims)'), 'the list row carries the session shims');
+  assert.ok(cli.includes('op: "shims"') && cli.includes('op: "shims-report"'), 'the client asks the broker');
+  assert.ok(sel.includes('shimsFor: shimsFor') && sel.includes('shimsReport: shimsReport'));
+});

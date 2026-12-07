@@ -7,7 +7,7 @@
 # Why a validator here and not the `jsonschema` package: the root broker must not depend on an optional
 # distro package, and it must never trust the page. This file interprets the keyword subset the profile
 # schema uses (type, enum, const, pattern, min/max Length/Items/Properties/imum, items, prefixItems, properties,
-# required, additionalProperties, propertyNames, $ref to another shipped schema by its $id). tests check it agrees
+# required, additionalProperties, propertyNames, oneOf, $ref to another shipped schema by its $id or a #/pointer). tests check it agrees
 # with `jsonschema` on a shared corpus (tests/app_profile_cases.json) and that the JS twin in sessionform.js
 # agrees too, so one schema edit changes the page, the broker and the launcher together.
 #
@@ -91,6 +91,10 @@ def check(schema, value, schemas, path="$", errors=None):
         errors.append("%s: not the allowed value" % path)
     if "enum" in schema and not any(value == e and type(value) is type(e) for e in schema["enum"]):
         errors.append("%s: not one of the allowed values" % path)
+    if "oneOf" in schema:                    # used by schema/shim.json: exactly one branch must accept the value
+        ok = sum(1 for branch in schema["oneOf"] if not check(branch, value, schemas, path, []))
+        if ok != 1:
+            errors.append("%s: %s" % (path, "matches none of the allowed forms" if ok == 0 else "matches more than one allowed form"))
     if isinstance(value, str):
         if "minLength" in schema and len(value) < schema["minLength"]:
             errors.append("%s: too short" % path)
@@ -181,13 +185,24 @@ def profile_timers(profile):
     return {"disconnected": mins("tdisc"), "input": mins("tinput"), "lifetime": mins("tlife"), "keep": bool(s.get("keep", False))}
 
 
-def single_instance_wrapper(argv, schemas):
-    """For a command that hands off to a running instance of itself (Firefox opens a window in the user's physical Firefox),
-    the Selkies-private wrapper name from the schema's x-single-instance table, else None. Matched on the command's base
-    name, so /snap/bin/firefox, /usr/bin/firefox and firefox are one app."""
-    table = schemas.profile.get("x-single-instance") or {}
-    name = os.path.basename(argv[0])
-    return table.get(name) if not name.startswith("$") else None
+def load_profile_file(path, schemas, app=None, owner_uid=0):
+    """The stored profile (root-owned, not group/other-writable, regular, size-capped, opened without following a link) validated
+    again; raises ValueError/OSError. `app`: the id it must carry. Used by the per-app launcher and the shim CLI."""
+    import stat as _stat
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or st.st_uid != owner_uid or st.st_size > MAX_PROFILE_BYTES:
+            raise ValueError("the profile file has the wrong owner, mode or size")
+        doc = json.loads(os.read(fd, MAX_PROFILE_BYTES + 1).decode("utf-8"))
+    finally:
+        os.close(fd)
+    prof, err = validate_profile(doc, schemas)
+    if prof is None:
+        raise ValueError("invalid profile: %s" % err)
+    if app is not None and prof["id"] != app:
+        raise ValueError("profile id does not match the instance")
+    return prof
 
 
 def load_catalog(directory, schemas, owner_uid=0):

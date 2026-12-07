@@ -19,8 +19,8 @@
         "validate_profile",
         "env_denied",
         "profile_timers",
-        "single_instance_wrapper",
-        "load_catalog"
+        "load_catalog",
+        "load_profile_file"
       ]
     },
     {
@@ -175,6 +175,18 @@
         "maxLength": 4096,
         "pattern": "^[^\\u0000]*$"
       }
+    },
+    "shims": {
+      "title": "Shims",
+      "type": "object",
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]{0,47}$"
+      },
+      "additionalProperties": {
+        "type": "boolean"
+      },
+      "description": "Per-application choice for the shims that allow one (schema/shim.json user_toggle): {shim-id: true|false}. A shim not named here uses its own default; an unknown or non-toggleable id is rejected by the broker. See docs/SHIMS.md."
     }
   },
   "x-env-deny": {
@@ -216,10 +228,6 @@
       "LD_",
       "XDG_SESSION_"
     ]
-  },
-  "x-single-instance": {
-    "$comment": "Commands that hand a launch to a running instance of themselves (so the window would open on the physical desktop), by base name, and the Selkies-private wrapper in /usr/libexec/edy-rdp that runs them with their own profile. Add an app here and ship its wrapper (docs/APPS.md).",
-    "firefox": "edy-rdp-selkies-firefox"
   },
   "x-wms": {
     "selkies": {

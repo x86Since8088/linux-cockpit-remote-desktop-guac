@@ -1,0 +1,22 @@
+# edy-rdp:schema shim
+# X11 access for confined (snap) apps. Selkies starts Xvfb with `-auth $XDG_RUNTIME_DIR/Xauthority` and gives every child
+# XAUTHORITY=that. The snap `desktop`/`x11` AppArmor rules only allow /run/user/<uid>/.Xauthority, .../mutter/Xauthority and
+# /run/user/<uid>/xauth_*, so a snap app is DENIED the cookie. A private copy (0600, the user's own, a name of our own) is made
+# as xauth_edy-rdp-selkies[-app-<id>], and `xhost +SI:localuser:<user>` is added on that private (-nolisten tcp) display: the
+# same trust as the cookie, but it needs no file, so apps the panel starts (which inherit the unreadable XAUTHORITY) connect
+# too. The application launcher points XAUTHORITY at the copy for its own children. Removed again when the session ends.
+id: snap-xauth
+title: Let snap applications reach the Selkies display
+order: 30
+match:
+  runs_in: [login, companion]
+steps:
+  - xauth: {copy_to: "{runtime_dir}/xauth_edy-rdp-selkies", xhost: true, export: false}
+    when: {session: desktop}
+  - xauth: {copy_to: "{runtime_dir}/xauth_edy-rdp-selkies-app-{app_id}", xhost: true, export: true}
+    when: {session: app}
+cleanup:
+  - remove: {path: "{runtime_dir}/xauth_edy-rdp-selkies"}
+    when: {session: desktop}
+  - remove: {path: "{runtime_dir}/xauth_edy-rdp-selkies-app-{app_id}"}
+    when: {session: app}

@@ -1,0 +1,27 @@
+# edy-rdp:schema shim
+# The "link": the Separate account's Steam uses the SAME profile, login, settings, controller configs and games as the owner's
+# Steam, through an IDMAPPED BIND MOUNT of the owner's Steam folder onto the companion's own path, files of the owner appearing
+# owned by the companion (and its writes landing on disk owned by the owner). The steam snap's AppArmor profile only allows
+# `owner @{HOME}/snap/steam/**`, so a symlink into another uid's files cannot work; this does, and nothing is copied.
+# One Steam per profile at a time (the lock). The mount is made by the one-shot root unit just before launch and removed when
+# the session ends. If the idmapped mount is unavailable, steam-companion-profile-sync takes over.
+id: steam-companion-profile
+title: Use your own Steam profile and library in the Separate account
+order: 200
+user_toggle: true
+match:
+  app: {snap: steam}
+  runs_in: [companion]
+requires:
+  - kernel_idmap_mount: ext4
+  - snap_plug_connected: "steam:home"
+lock:
+  process: {uid: either, exe_glob: "*/Steam/ubuntu12_32/steam"}
+  message: "Steam is running (in your own login or in the Separate account); close it there first. One Steam per profile at a time."
+steps:
+  - idmap_mount:
+      source: "{owner_home}/snap/steam/common/.local/share/Steam"
+      target: "{run_home}/snap/steam/common/.local/share/Steam"
+      map: owner->run_as
+cleanup:
+  - unmount: {path: "{run_home}/snap/steam/common/.local/share/Steam"}

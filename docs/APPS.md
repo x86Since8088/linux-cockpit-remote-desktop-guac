@@ -104,17 +104,23 @@ maximise-all rule and a Qt caveat. Xfwm4 is not offered.
 ## Applications that hand off to a running copy of themselves
 
 An application that finds a running instance and asks it to open a window (Firefox, over its remote protocol or the snap's shared profile)
-would open that window on your **physical** desktop, not in the stream. The profile's command is matched on its base name against
-`x-single-instance` in `schema/app-profile.json`; a match runs the Selkies-private wrapper from `/usr/libexec/edy-rdp` instead (same
-arguments after the program name):
+would open that window on your **physical** desktop, not in the stream. Since 1.18.0 this is a **shim** (`docs/SHIMS.md`), not a table in
+`schema/app-profile.json` (the former `x-single-instance` is gone):
 
-| Command (base name) | Wrapper | What it does |
+| Command (base name) | Shim | What it does |
 |---|---|---|
-| `firefox` (any path, the snap launcher too) | `edy-rdp-selkies-firefox` | runs Firefox with its own profile `selkies` (created once), so it has its own instance on the Selkies display and a second launch reuses that; the physical Firefox and its profile are untouched; for the snap it also hands the Selkies X cookie to the snap's data directory |
+| `firefox` (any path, the snap launcher too) | `shims/firefox-selkies-profile.yaml` | its `wrapper` step runs Firefox through `edy-rdp-selkies-shim wrap firefox-selkies-profile` with its own profile `selkies` (created once), so it has its own instance on the Selkies display and a second launch reuses that; the physical Firefox and its profile are untouched; for the snap it also hands the Selkies X cookie to the snap's data directory. The same shim shadows the `firefox_firefox.desktop` entry inside the Selkies desktop |
 
-To add one: write the wrapper under `selkies/`, add it to `LIBEXEC` in `install.sh`, and add one line to `x-single-instance`. Nothing else
-changes (`tests/apps_test.py` checks the selection). Applications not in the table run as given; if one still hands off to a running copy,
-it needs a wrapper (or the Separate account, which has its own session bus).
+To add one: write a shim with a `wrapper` step (or an `exec` list for the program to find) and a `match` on the command's base name or snap;
+nothing else changes. Applications without a shim run as given; if one still hands off to a running copy, it needs a shim (or the Separate
+account, which has its own session bus).
+
+## Shims per application
+
+The application editor has a **Shims** section (since 1.18.0): the shims that match this application and mode, each with a switch when the shim
+allows one (`user_toggle`), "(always)" when it does not, and the reason when it cannot apply here. The choice is the profile's
+`shims` object (`{"steam-shared-library": true}`), validated by `schema/app-profile.json` and again by the broker, which rejects an id that
+is not a loaded shim with a user toggle (`bad-shim`).
 
 ## Add a field with one schema edit
 

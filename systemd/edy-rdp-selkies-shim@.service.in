@@ -1,0 +1,31 @@
+[Unit]
+Description=edy-rdp Selkies shims: root steps for session %i (idmapped mounts, shared folders), undone on stop
+
+[Service]
+# ONE-SHOT with RemainAfterExit, started by the root Selkies broker for ONE session and stopped when that session ends (docs/SHIMS.md).
+# The instance %i is a tag the broker built (u<uid> for a desktop, u<uid>-a-<app> for an application); the plan it names is a root-owned file
+# the broker wrote under /run/edy-rdp-selkies-secret. This helper re-validates the plan against the loaded shims and runs ONLY steps of the
+# root class (a user-class verb is refused here, a root-class verb is refused in the user's launcher). It never runs a shell and no verb takes
+# one. Success or the reason for a failure is written to /run/edy-rdp-selkies-secret/<tag>.shims.result; the broker reads that, never this log.
+# No explicit User=root, same as the broker and the companion one-shots.
+Type=oneshot
+RemainAfterExit=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=EDY_RDP_PYTHON=/usr/bin/python3
+EnvironmentFile=@ENV_FILE@
+EnvironmentFile=-@INSTALL_PATH@/venv.env
+ExecStart=/usr/bin/env ${EDY_RDP_PYTHON} @LIBEXEC@/edy-rdp-selkies-shim root apply %i
+ExecStop=/usr/bin/env ${EDY_RDP_PYTHON} @LIBEXEC@/edy-rdp-selkies-shim root cleanup %i
+TimeoutStartSec=120
+TimeoutStopSec=60
+# SYS_ADMIN: open_tree/move_mount/mount_setattr (the idmapped bind mount) and umount2. SETUID/SETGID: root writes the uid_map/gid_map of the
+# user namespace the idmapped mount is built from. CHOWN/FOWNER/FSETID/DAC_*: the shared Steam library folder (owner, 2770, default ACL) and
+# reading the owner's home to resolve the mount source. SYS_PTRACE: opening /proc/<pid>/{uid_map,gid_map,ns/user} of the helper child.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
+# NO mount-namespacing directive here (ProtectSystem, ProtectHome, PrivateTmp, ProtectKernelTunables, PrivateMounts, ...): any of them gives
+# this unit its OWN mount namespace and every mount it makes would vanish with the process instead of appearing in the host's.
+# RestrictSUIDSGID=no on purpose: chmod(2770) with the setgid bit on the shared library folder must work.
+RestrictSUIDSGID=no
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
