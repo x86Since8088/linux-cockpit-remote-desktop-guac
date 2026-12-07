@@ -31,7 +31,7 @@ function rig(opts) {
         ttl: opts.ttl || 600, denyRenew: false, denyIssue: false, startFail: null,
         handle(req) {
             log.push(JSON.parse(JSON.stringify(req)));
-            if (req.op === "start") {
+            if (req.op === "start" || req.op === "resume") {
                 if (this.startFail) return { ok: false, error: "unavailable", reason: this.startFail };
                 handle = "H" + (++seq); return { ok: true, session: handle, ttl: this.ttl };
             }
@@ -102,7 +102,7 @@ test("begin: start then issue; state never carries the key or the handle", async
     assert.strictEqual(st.phase, "ready"); assert.strictEqual(st.haveKey, true);
     const dump = JSON.stringify(c.state()) + JSON.stringify(Object.keys(c)) + String(c.begin);
     assert.ok(!/K\d|H\d/.test(JSON.stringify(c.state())));
-    assert.deepStrictEqual(Object.keys(c).sort(), ["begin", "companionDisable", "companionEnable", "companionStatus", "end", "list", "openStream", "probe", "refresh", "release", "sessionGone", "setMode", "setTimers", "setTimersOf", "state", "takeBack"]);
+    assert.deepStrictEqual(Object.keys(c).sort(), ["begin", "companionDisable", "companionEnable", "companionStatus", "end", "list", "openStream", "probe", "refresh", "release", "sessionGone", "setApp", "setMode", "setTimers", "setTimersOf", "state", "stopPublic", "takeBack"]);
     assert.deepStrictEqual(r.log.map((x) => x.op), ["start", "issue"]);
     void dump;
 });
@@ -386,4 +386,25 @@ test("sessionGone: false while the broker knows the desktop, true once it refuse
     r.broker.denyIssue = true;                                       // the broker stopped the desktop (Log off)
     assert.strictEqual(await c.sessionGone(), true);
     assert.strictEqual(r.log.filter((x) => x.op === "start").length, 1);   // it asked, it did not restart
+});
+
+test("applications: the start request carries the profile, the catalog id or a resume; the desktop's request is unchanged", async () => {
+    const profile = { id: "gimp", name: "GIMP", command: ["/usr/bin/gimp"], runs_in: "login" };
+    let r = rig(), c = mk(r); c.setMode("login"); c.setApp({ app: profile }); await c.begin();
+    assert.deepStrictEqual(r.log[0], { op: "start", mode: "login", app: profile });
+    r = rig(); c = mk(r); c.setMode("companion"); c.setApp({ catalog: "gimp" }); await c.begin();
+    assert.deepStrictEqual(r.log[0], { op: "start", mode: "companion", catalog: "gimp" });
+    r = rig(); c = mk(r); c.setMode("login"); c.setApp({ resume: "gimp" }); await c.begin();
+    assert.deepStrictEqual(r.log[0], { op: "resume", mode: "login", app: "gimp" });
+    r = rig(); c = mk(r); c.setApp({ app: profile }); c.setApp(null); await c.begin();
+    assert.deepStrictEqual(r.log[0], { op: "start" });
+    r = rig(); c = mk(r); c.setMode("companion"); await c.begin();
+    assert.deepStrictEqual(r.log[0], { op: "start", mode: "companion" });
+    r = rig(); c = mk(r); c.setTimers({ keep: true }); c.setApp({ resume: "gimp" }); await c.begin();
+    assert.strictEqual("timers" in r.log[0], false, "a resume never changes the timers");
+});
+test("applications: Stop by public handle is its own request", async () => {
+    const r = rig(), c = mk(r);
+    await c.stopPublic("PUB1");
+    assert.deepStrictEqual(r.log[0], { op: "stop", public: "PUB1" });
 });

@@ -1485,6 +1485,22 @@
     // physical monitors. Closing the window only DISCONNECTS this view; it never
     // terminates the physical desktop.
     var SEAT_MODE = /(?:^|[#&?])seat\b/.test(location.hash);
+    // A pop-out opened for an application (#seat&...&app=<id>&appmode=<login|companion>): it re-attaches to that RUNNING application
+    // (selkies-ui.js connect -> env.popoutApp) instead of the desktop. Ids are validated here; the broker validates again.
+    var POPOUT_APP = (function () {
+        var a = (location.hash.match(/[#&]app=([a-z0-9][a-z0-9-]{0,47})(?=&|$)/) || [])[1], m = (location.hash.match(/[#&]appmode=(login|companion)(?=&|$)/) || [])[1];
+        return a ? { app: a, mode: m || "login" } : null;
+    })();
+    // edy-rdp:schema apps-page -- the profile's session fields (the same ones the Session window has) applied to that window's fields when an application is launched.
+    function applyAppSession(sess) {
+        sess = sess || {};
+        [["resolution", "resolution", "value"], ["scale", "scale", "value"], ["opt-clipboard", "clipboard", "checked"], ["opt-audio", "audio", "checked"]].forEach(function (f) {
+            var e = $(f[0]);
+            if (!e || sess[f[1]] === undefined) return;
+            if (f[2] === "checked") e.checked = !!sess[f[1]]; else e.value = sess[f[1]];
+            e.dispatchEvent(new Event("change"));
+        });
+    }
     function openSeatWindow() {
         var suf = controlHashSuffix();   // inherit the current toggle/selector choices
         // carry the chosen source (target=) into the pop-out; remote/vnc need host fields, so those open the
@@ -1492,6 +1508,11 @@
         var cur = $("target").value;
         var cs = seatSourceFromHash(cur, $("streaming") ? $("streaming").value : null, true);
         suf = suf.split("&").filter(function (x) { return x.indexOf("target=") !== 0; }).concat(["target=" + encodeURIComponent(seatSourceParts(cs).target)]).join("&");
+        var ap = window.GuacSelkiesUI && window.GuacSelkiesUI.currentApp ? window.GuacSelkiesUI.currentApp() : null;
+        if (ap && selkiesActive()) {          // pop out the application that is streaming now: it re-attaches to it
+            suf = suf.split("&").filter(function (x) { return x.indexOf("target=") !== 0 && x.indexOf("streaming=") !== 0 && x.indexOf("stream=") !== 0; })
+                .concat(["target=isolated", "stream=selkies", "app=" + encodeURIComponent(ap.id), "appmode=" + ap.mode, "go=1"]).join("&").replace(/^&/, "");
+        }
         var url = location.href.split("#")[0] + "#seat" + (suf ? "&" + suf : "");
         var feat = "popup=yes,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes,width=1600,height=1000";
         var w = window.open(url, "edy-seat-" + Date.now(), feat);
@@ -3313,11 +3334,24 @@
         rows.forEach(function (x) {
             var tr = document.createElement("tr"), sel = window.GuacSelkiesUI;
             tr.setAttribute("data-selkies-idle", x.mode);
-            [["Selkies"], ["Isolated (Selkies, " + x.label + ")"], [x.text + (x.keep ? " (Keep running)" : "")],
+            if (x.app) tr.setAttribute("data-selkies-app", x.app);
+            [["Selkies"], [(x.app ? (x.appName || x.app) + " (application, " : "Isolated (Selkies, ") + x.label + ")", null, x.app], [x.text + (x.keep ? " (Keep running)" : "")],
              [x.connected ? "yes" : "no", x.connected ? "live-yes" : "live-no"], [String(x.uid)], [fmtAge(x.since)]].forEach(function (c) {
-                var e = document.createElement("td"); e.textContent = c[0]; if (c[1]) e.className = c[1]; tr.appendChild(e);
+                var e = document.createElement("td"); e.textContent = c[0]; if (c[1]) e.className = c[1];
+                if (c[2] && window.GuacAppsUI && window.GuacAppsUI.iconNode) e.insertBefore(window.GuacAppsUI.iconNode(x.appName || x.app, x.appIcon), e.firstChild);
+                tr.appendChild(e);
             });
             var act = document.createElement("td"), eb = document.createElement("button");
+            if (x.app) {                                      // an application: attach to it again, or stop it
+                var cb = document.createElement("button"), sb = document.createElement("button");
+                cb.type = sb.type = "button"; cb.className = "sec"; sb.className = "sec danger"; cb.textContent = "Connect"; sb.textContent = "Stop";
+                cb.addEventListener("click", function () {
+                    selectTab("tab-connect");
+                    sel.connectApp({ resume: x.app, mode: x.mode }, { id: x.app, name: x.appName || x.app, mode: x.mode }).catch(function () { /* reported in the status line */ });
+                });
+                sb.addEventListener("click", function () { sb.disabled = true; sel.stopSession(x.public).then(function () { renderSessions(); }, function () { sb.disabled = false; }); });
+                act.appendChild(cb); act.appendChild(sb);
+            }
             eb.type = "button"; eb.className = "sec"; eb.textContent = x.labels.edit;
             act.appendChild(eb); tr.appendChild(act); out.push(tr);
             var ed = document.createElement("tr"); ed.hidden = true; ed.className = "selkies-timers-edit";
@@ -3982,7 +4016,7 @@
     // Tab names as they appear in the URL hash (?tab=connect etc.) -- the main
     // page only; pop-outs never show tabs at all (html.monitor .tabs is
     // display:none), so this never runs there.
-    var TAB_NAMES = ["connect", "sessions", "deskui", "deps", "update", "selftests", "architecture"];
+    var TAB_NAMES = ["connect", "apps", "sessions", "deskui", "deps", "update", "selftests", "architecture"];
     function selectTab(id) {
         var name = id.replace(/^tab-/, "");
         TAB_NAMES.forEach(function (n) {
@@ -3992,6 +4026,7 @@
             t.classList.toggle("active", on); pan.hidden = !on;
         });
         if (id === "tab-sessions") renderSessions();
+        if (id === "tab-apps" && window.GuacAppsUI) window.GuacAppsUI.show();
         if (id === "tab-deskui") renderDeskUi();
         if (id === "tab-deps") renderDeps();
         if (id === "tab-update") renderUpdate();
@@ -4117,6 +4152,7 @@
     var sessionForm = null;   // the Session form engine (sessionform.js + schema/session-types.json), created before the page starts
     function startPage() {
         $("tab-connect").addEventListener("click", function () { selectTab("tab-connect"); });
+        $("tab-apps").addEventListener("click", function () { selectTab("tab-apps"); });
         $("tab-sessions").addEventListener("click", function () { selectTab("tab-sessions"); });
         $("tab-deskui").addEventListener("click", function () { selectTab("tab-deskui"); });
         $("tab-deps").addEventListener("click", function () { selectTab("tab-deps"); });
@@ -4256,7 +4292,12 @@
             $: $, setStatus: setStatus, form: sessionForm,
             capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
-            idleToast: showActionToast
+            idleToast: showActionToast,
+            popoutApp: function () { return POPOUT_APP; }
+        });
+        if (window.GuacAppsUI) window.GuacAppsUI.init({
+            showConnect: function () { selectTab("tab-connect"); },
+            applySession: applyAppSession
         });
         installCaptureListeners();
         refreshUi();

@@ -26,17 +26,31 @@
 #            (snap apps and `systemd-run --user --scope` shells live in their own scopes), then unload
 #            the private audio sink.
 #   cleanup  (root, from the broker) remove the password and settings files.
+#
+# One-application sessions (docs/APPS.md, since 1.17.0) have the same four phases with an "-app" suffix and one more argument,
+# the application id: prepare-app|run-app|cleanup-app|reap-app <uid> <app>. They run as the templated user unit
+# edy-rdp-selkies-app@<app>.service, with their own socket, password, settings, private audio sink and instance file:
+#   prepare-app <uid> <app> <audio on|off> <wm>   the validated profile JSON arrives on STDIN (never argv) and is stored root-owned, mode 0600,
+#                                                 with an ACL entry for that one uid, beside the password: <uid>-app-<app>.{pw,env,json}
+#   run-app     <uid> <app>                       `selkies session` with the launcher edy-rdp-selkies-app-exec as the session command
 set -euo pipefail
 
-phase="${1:?usage: edy-rdp-selkies-start prepare|run|cleanup|reap <uid>}"
+phase="${1:?usage: edy-rdp-selkies-start prepare|run|cleanup|reap <uid>  |  prepare-app|run-app|cleanup-app|reap-app <uid> <app>}"
 uid="${2:?uid}"
 [[ "$uid" =~ ^[0-9]+$ ]] || { echo "bad uid" >&2; exit 2; }
+app=""
+case "$phase" in
+  *-app)
+    app="${3:?app id}"
+    [[ "$app" =~ ^[a-z0-9][a-z0-9-]{0,47}$ ]] || { echo "bad app id" >&2; exit 2; } ;;
+esac
 SECRET_DIR="${EDY_RDP_SELKIES_SECRET_DIR:-/run/edy-rdp-selkies-secret}"   # the override exists for the unit tests
 RUNTIME_ROOT="${EDY_RDP_SELKIES_RUNTIME_ROOT:-/run/user}"                 # likewise
-pwfile="$SECRET_DIR/$uid.pw"
-envfile="$SECRET_DIR/$uid.env"
-SOCK_NAME=edy-rdp-selkies.sock
-AUDIO_SINK="edy_rdp_selkies_$uid"
+tag="$uid"; SOCK_NAME=edy-rdp-selkies.sock; AUDIO_SINK="edy_rdp_selkies_$uid"
+if [[ -n "$app" ]]; then tag="$uid-app-$app"; SOCK_NAME="edy-rdp-selkies-app-$app.sock"; AUDIO_SINK="edy_rdp_selkies_${uid}_app_$app"; fi
+pwfile="$SECRET_DIR/$tag.pw"
+envfile="$SECRET_DIR/$tag.env"
+appfile="$SECRET_DIR/$tag.json"
 RELAY_USER=edy-relay
 
 # uid_policy UID - exit 2 with "denied" unless UID is a real login account.
@@ -107,10 +121,13 @@ pin_logoff_launcher() {
 # END pin_logoff_launcher
 
 case "$phase" in
-  prepare)
+  prepare|prepare-app)
     uid_policy "$uid" || exit 2
     audio="${EDY_RDP_SELKIES_AUDIO:-on}"                       # strict, before anything is written
+    wm=selkies
+    if [[ -n "$app" ]]; then audio="${4:-$audio}"; wm="${5:-selkies}"; fi
     [[ "$audio" == on || "$audio" == off ]] || { echo "bad EDY_RDP_SELKIES_AUDIO (on|off)" >&2; exit 2; }
+    [[ "$wm" == selkies || "$wm" == openbox || "$wm" == matchbox ]] || { echo "bad window manager" >&2; exit 2; }
     umask 077
     command -v setfacl >/dev/null 2>&1 || { echo "setfacl (package acl) is required" >&2; exit 3; }
     install -d -m 0755 -o root -g root -- "$SECRET_DIR"
@@ -121,6 +138,16 @@ case "$phase" in
         rm -f -- "$tmp"; echo "could not set the per-uid ACL on the password file" >&2; exit 3
     fi
     mv -f -- "$tmp" "$pwfile"
+    if [[ -n "$app" ]]; then
+        # the profile, validated by the broker, arrives on stdin: never on a command line. Root-owned, 0600, readable by this ONE uid.
+        tmp="$(mktemp -p "$SECRET_DIR" ".app.XXXXXX")"
+        head -c 65536 > "$tmp"
+        chown root:root -- "$tmp"; chmod 0600 -- "$tmp"
+        if [[ ! -s "$tmp" ]] || ! setfacl -m "u:$uid:r--" -- "$tmp" || ! getfacl -cpn -- "$tmp" | grep -qx "user:$uid:r--"; then
+            rm -f -- "$tmp" "$pwfile"; echo "could not store the application profile" >&2; exit 3
+        fi
+        mv -f -- "$tmp" "$appfile"
+    fi
     # The user unit cannot read .env: hand it the three non-secret settings it needs. Values are
     # validated here (no quote, backslash or newline can reach an EnvironmentFile line).
     bin="${EDY_RDP_SELKIES_BIN:-/opt/selkies/bin/selkies}"
@@ -129,13 +156,14 @@ case "$phase" in
     [[ "$sess" =~ ^[A-Za-z0-9_./\ -]+$ ]] || { echo "bad EDY_RDP_SELKIES_SESSION" >&2; exit 2; }
     tmp="$(mktemp -p "$SECRET_DIR" ".env.XXXXXX")"
     printf 'EDY_RDP_SELKIES_BIN="%s"\nEDY_RDP_SELKIES_SESSION="%s"\nEDY_RDP_SELKIES_AUDIO="%s"\n' "$bin" "$sess" "$audio" > "$tmp"
+    [[ -z "$app" ]] || printf 'EDY_RDP_SELKIES_APP_WM="%s"\n' "$wm" >> "$tmp"
     chown root:root -- "$tmp"; chmod 0644 -- "$tmp"
     mv -f -- "$tmp" "$envfile"
     ;;
-  cleanup)
-    rm -f -- "$pwfile" "$envfile"
+  cleanup|cleanup-app)
+    rm -f -- "$pwfile" "$envfile" "$appfile"
     ;;
-  reap)
+  reap|reap-app)
     # Runs as the user in ExecStopPost, after the unit's cgroup was killed. Everything the desktop
     # started carries EDY_RDP_SELKIES_INVOCATION=<this unit run's id> in its environment; the
     # ones that escaped the cgroup (snap scopes, systemd-run --scope shells) are found by it.
@@ -159,7 +187,7 @@ case "$phase" in
     sleep 2
     kill_matching KILL
     ;;
-  run)
+  run|run-app)
     uid_policy "$uid" || exit 2
     [[ "$(id -u)" == "$uid" ]] || { echo "must run as uid $uid" >&2; exit 2; }
     BIN="${EDY_RDP_SELKIES_BIN:-/opt/selkies/bin/selkies}"
@@ -169,6 +197,7 @@ case "$phase" in
     [[ "$AUDIO" == on || "$AUDIO" == off ]] || { echo "bad EDY_RDP_SELKIES_AUDIO (on|off)" >&2; exit 2; }
     [[ -x "$BIN" ]] || { echo "selkies not installed ($BIN)" >&2; exit 3; }
     [[ -r "$pwfile" ]] || { echo "password file missing" >&2; exit 3; }
+    [[ -z "$app" || -r "$appfile" ]] || { echo "application profile missing" >&2; exit 3; }
     # THE USER'S OWN LOGIN SESSION: the real runtime directory and the real session bus, so snap
     # tracking, systemd user scopes, portals and D-Bus activation work. Anything else is refused.
     rt="${XDG_RUNTIME_DIR:?}"
@@ -200,7 +229,24 @@ case "$phase" in
     export XDG_DATA_DIRS="${EDY_RDP_SELKIES_DATA_DIR:-/usr/share/edy-rdp/selkies-desktop}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
     sock="$rt/$SOCK_NAME"
     rm -f -- "$sock"                                            # a stale socket of a crashed run
-    if [[ "$SESSION" == desktop ]]; then sess=(--desktop); else sess=(--session "$SESSION"); fi
+    if [[ -n "$app" ]]; then
+        # One application alone. The session command is the launcher (a plain path and the id: Selkies splits the string like a shell).
+        # '--desktop=false|locked' keeps the panel off even when the user's saved choice in ~/.config/selkies-wm/session says "desktop"
+        # (that file belongs to the desktop session and is never written here); '--wm-maximize=true|locked' keeps the window
+        # filling the stream. --app-restart=false is NOT enough to stop Selkies restarting an exited command: the launcher stops
+        # this unit itself when the application exits. Another window manager (openbox, matchbox) is started by the launcher, so
+        # Selkies' own is not asked for; one that is not installed falls back to Selkies' own.
+        WM="${EDY_RDP_SELKIES_APP_WM:-selkies}"
+        case "$WM" in
+          openbox) command -v openbox >/dev/null 2>&1 || WM=selkies ;;
+          matchbox) command -v matchbox-window-manager >/dev/null 2>&1 || WM=selkies ;;
+          selkies) ;;
+          *) WM=selkies ;;
+        esac
+        export EDY_RDP_SELKIES_APP_WM="$WM" EDY_RDP_SELKIES_APP_FILE="$appfile"
+        sess=(--session "${EDY_RDP_SELKIES_APP_EXEC:-${0%/*}/edy-rdp-selkies-app-exec} $app" '--desktop=false|locked' --session-switch=false --app-restart=false)
+        if [[ "$WM" == selkies ]]; then sess+=(--wm '--wm-maximize=true|locked'); fi
+    elif [[ "$SESSION" == desktop ]]; then sess=(--desktop); else sess=(--session "$SESSION"); fi
     # Audio: a private null sink in the user's Pulse server; ONLY its monitor is ever captured. On any
     # failure audio stays off. The default sink / default monitor / a physical device are never used.
     audio_args=(--audio-enabled=false)
@@ -220,7 +266,7 @@ case "$phase" in
             fi
         fi
     fi
-    pin_logoff_launcher || true
+    [[ -n "$app" ]] || pin_logoff_launcher || true
     exec "$BIN" session --host "${sess[@]}" \
       --mode=websockets --enable-dual-mode=false \
       --use-cpu=true --encoder=h264enc \

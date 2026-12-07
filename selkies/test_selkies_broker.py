@@ -43,24 +43,31 @@ class FakeSysd:
         self.stopped = []
         self.start_ok = True
         self.n = 0
+        self.specs = {}
 
     def installed_version(self):
         return self.version
 
-    def state(self, uid):
-        return self.active.get(uid, False), self.inv.get(uid, "")
+    # an application instance is keyed (uid, app); the desktop by the bare uid (the shape every older test uses)
+    def state(self, uid, app=None):
+        k = uid if app is None else (uid, app)
+        return self.active.get(k, False), self.inv.get(k, "")
 
-    def start(self, uid):
+    def start(self, uid, app=None, spec=None):
         if not self.start_ok:
             return False
+        k = uid if app is None else (uid, app)
         self.n += 1
-        self.active[uid] = True
-        self.inv[uid] = "inv-%d" % self.n
+        self.active[k] = True
+        self.inv[k] = "inv-%d" % self.n
+        if app is not None:
+            self.specs[k] = spec
         return True
 
-    def stop(self, uid):
-        self.active[uid] = False
-        self.stopped.append(uid)
+    def stop(self, uid, app=None):
+        k = uid if app is None else (uid, app)
+        self.active[k] = False
+        self.stopped.append(uid if app is None else k)
 
 
 class Clock:
@@ -85,7 +92,7 @@ def make(web_version="2.3.0", **cfg):
     alive = set()
     b = B.Broker(c, sysd=sysd, now=clock, secret=b"s" * 32, alive=lambda br: tuple(br) in alive,
                  audit_fn=lines.append)
-    b._wait_ready = lambda uid: True
+    b._wait_ready = lambda uid, app=None: True
     return b, sysd, clock, lines, alive
 
 
@@ -512,7 +519,7 @@ class Transport(unittest.TestCase):
         self.lines = []
         self.alive = set()
         self.b = B.Broker(c, sysd=self.sysd, alive=lambda br: True, audit_fn=self.lines.append)
-        self.b._wait_ready = lambda uid: True
+        self.b._wait_ready = lambda uid, app=None: True
         self.b.probe = lambda uid: {"usable": True, "reason": None, "ttl": 600}
         self.path = os.path.join(self.tmp, "broker.sock")
         lsn = socket.socket(socket.AF_UNIX); lsn.bind(self.path); lsn.listen(8)
@@ -810,12 +817,15 @@ class FakeRun:
     """Records every program the broker would run and answers from a table (rc, stdout, stderr)."""
     def __init__(self):
         self.calls = []
+        self.inputs = []            # what was sent on stdin (the application profile: never in the argv)
         self.rc = {}                # first matching substring of the joined argv -> returncode
         self.manager_active = True
 
-    def __call__(self, *argv, timeout=60):
+    def __call__(self, *argv, timeout=60, input=None):
         line = " ".join(argv)
         self.calls.append(line)
+        if input is not None:
+            self.inputs.append(input)
         rc = 0
         if "is-active --quiet user@" in line:
             rc = 0 if self.manager_active else 3
@@ -1029,6 +1039,97 @@ class StartScriptUserSession(unittest.TestCase):
             self.assertIsNotNone(mine.returncode); self.assertIsNone(other.poll())
         finally:
             other.kill(); mine.kill(); other.wait(); mine.wait()
+
+
+class StartScriptApp(unittest.TestCase):
+    """The one-application phases of edy-rdp-selkies-start (run-app, cleanup-app, bad ids) with a fake selkies binary."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = os.path.join(here, "edy-rdp-selkies-start.sh")
+
+    def setUp(self):
+        self.secret = tempfile.mkdtemp()
+        self.rt = tempfile.mkdtemp()
+        self.d = os.path.join(self.rt, str(ME))
+        os.makedirs(self.d)
+        for n in ("%d-app-gimp.pw" % ME, "%d-app-gimp.json" % ME):
+            open(os.path.join(self.secret, n), "w").write("x")
+        self.fakebin = os.path.join(self.rt, "fake-selkies")
+        open(self.fakebin, "w").write("#!/bin/sh\nenv > \"$0.environ\"\nfor a in \"$@\"; do echo \"$a\"; done > \"$0.args\"\n")
+        os.chmod(self.fakebin, 0o755)
+        self.bus = socket.socket(socket.AF_UNIX); self.bus.bind(os.path.join(self.d, "bus"))
+        self.addCleanup(self.bus.close)
+
+    def run_phase(self, phase, *args, **env):
+        e = dict(os.environ, EDY_RDP_SELKIES_RUNTIME_ROOT=self.rt, EDY_RDP_SELKIES_SECRET_DIR=self.secret, XDG_RUNTIME_DIR=self.d,
+                 EDY_RDP_SELKIES_BIN=self.fakebin, **env)
+        return subprocess.run(["bash", self.script, phase, str(ME)] + list(args), capture_output=True, text=True, env=e, timeout=30)
+
+    def args(self):
+        return open(self.fakebin + ".args").read().splitlines()
+
+    def test_bad_application_ids_are_refused_before_anything_happens(self):
+        for bad in ("../x", "A", "-x", "a b", "a" * 49, ""):
+            r = self.run_phase("run-app", bad)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertFalse(os.path.exists(self.fakebin + ".args"))
+
+    def test_run_app_starts_selkies_with_the_launcher_as_the_session_and_no_panel(self):
+        r = self.run_phase("run-app", "gimp", EDY_RDP_SELKIES_APP_EXEC="/x/edy-rdp-selkies-app-exec")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        a = self.args()
+        self.assertEqual(a[a.index("--session") + 1], "/x/edy-rdp-selkies-app-exec gimp")
+        self.assertIn("--desktop=false|locked", a)            # the saved desktop choice cannot bring the panel back
+        self.assertIn("--session-switch=false", a); self.assertIn("--app-restart=false", a)
+        self.assertIn("--wm", a); self.assertIn("--wm-maximize=true|locked", a)
+        self.assertIn("--unix-socket=%s/edy-rdp-selkies-app-gimp.sock" % self.d, a)
+        self.assertNotIn("--desktop", a)
+        env = open(self.fakebin + ".environ").read().splitlines()
+        self.assertIn("EDY_RDP_SELKIES_APP_FILE=%s/%d-app-gimp.json" % (self.secret, ME), env)
+        self.assertIn("EDY_RDP_SELKIES_APP_WM=selkies", env)
+        self.assertFalse([l for l in env if l.startswith("DISPLAY=")])
+        for need in ("GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb", "XDG_SESSION_TYPE=x11"):
+            self.assertIn(need, env)                           # the same X11-only environment as the desktop
+        self.assertFalse([l for l in env if "gimp" in l and "/usr/bin/gimp" in l], "the command is not in the environment")
+        self.assertFalse(os.path.exists(os.path.join(self.d, "edy-rdp-selkies.sock")), "the desktop's socket name is not used")
+
+    def test_another_window_manager_is_started_by_the_launcher_not_by_selkies(self):
+        fake = os.path.join(self.rt, "bin"); os.makedirs(fake)
+        for n in ("openbox", "matchbox-window-manager"):
+            open(os.path.join(fake, n), "w").write("#!/bin/sh\n"); os.chmod(os.path.join(fake, n), 0o755)
+        r = self.run_phase("run-app", "gimp", EDY_RDP_SELKIES_APP_WM="openbox", PATH=fake + ":" + os.environ["PATH"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        a = self.args()
+        self.assertNotIn("--wm", a)
+        self.assertEqual([l for l in open(self.fakebin + ".environ").read().splitlines() if l.startswith("EDY_RDP_SELKIES_APP_WM=")], ["EDY_RDP_SELKIES_APP_WM=openbox"])
+        os.remove(self.fakebin + ".args")
+        r = self.run_phase("run-app", "gimp", EDY_RDP_SELKIES_APP_WM="openbox")            # not on PATH: Selkies' own window manager
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--wm", self.args())
+        self.assertIn("EDY_RDP_SELKIES_APP_WM=selkies", open(self.fakebin + ".environ").read().splitlines())
+        os.remove(self.fakebin + ".args")
+        self.run_phase("run-app", "gimp", EDY_RDP_SELKIES_APP_WM="i3")                      # unknown value: Selkies' own
+        self.assertIn("--wm", self.args())
+
+    def test_run_app_needs_its_profile_file(self):
+        os.remove(os.path.join(self.secret, "%d-app-gimp.json" % ME))
+        r = self.run_phase("run-app", "gimp")
+        self.assertEqual(r.returncode, 3); self.assertIn("application profile missing", r.stderr)
+
+    def test_cleanup_app_removes_only_that_instances_files(self):
+        for n in ("%d-app-gimp.env" % ME, "%d.pw" % ME, "%d-app-other.json" % ME):
+            open(os.path.join(self.secret, n), "w").write("x")
+        r = self.run_phase("cleanup-app", "gimp")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(os.listdir(self.secret)), sorted(["%d.pw" % ME, "%d-app-other.json" % ME]))
+
+    def test_the_user_unit_is_templated_and_matches_the_installer(self):
+        unit = open(os.path.join(os.path.dirname(self.here), "systemd", "edy-rdp-selkies-app.user.service")).read()
+        self.assertIn("run-app %U %i", unit); self.assertIn("reap-app %U %i", unit); self.assertIn("-/run/edy-rdp-selkies-secret/%U-app-%i.env", unit)
+        self.assertIn("Restart=no", unit)
+        inst = open(os.path.join(os.path.dirname(self.here), "install.sh")).read()
+        self.assertIn("systemd/edy-rdp-selkies-app.user.service:/usr/lib/systemd/user/edy-rdp-selkies-app@.service", inst)
+        self.assertIn("selkies/edy-rdp-selkies-app-exec.py:edy-rdp-selkies-app-exec", inst)
+        self.assertIn("selkies/edy_rdp_apps.py:edy_rdp_apps.py", inst)
 
 
 class DesktopIsolationAndLogoff(unittest.TestCase):
@@ -2128,6 +2229,234 @@ class SessionTimers(unittest.TestCase):
         self.assertEqual(b3.restore(), 0)
         open(path, "w").write("{not json"); self.assertEqual(b3.restore(), 0)
         os.unlink(path); self.assertEqual(b3.restore(), 0)
+
+
+class Applications(unittest.TestCase):
+    """One-application sessions (docs/APPS.md): keyed (uid, mode, app), the cap, the profile validated server-side and never
+    on a command line, the administrator catalog, containers refused, resume, restore, exit ends the session, Stop."""
+    PROF = {"id": "gimp", "name": "GIMP", "icon": "gimp", "command": ["/usr/bin/gimp", "--new-instance"], "runs_in": "login",
+            "env": {"LANG": "C"}, "session": {"audio": False, "tdisc": "30", "keep": False}}
+
+    def mk(self, **kw):
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.cat = tempfile.mkdtemp()
+        kw.setdefault("app_schema_dir", os.path.join(os.path.dirname(here), "schema"))
+        kw.setdefault("catalog_dir", self.cat)
+        kw.setdefault("secret_uid", os.getuid())
+        kw.setdefault("idle_ttls", {"login": 900.0, "companion": 900.0})
+        kw.setdefault("which", lambda name: "/usr/bin/" + name if name == "openbox" else None)
+        return make(**kw)
+
+    def prof(self, **over):
+        return dict(json.loads(json.dumps(self.PROF)), **over)
+
+    def test_start_validates_the_page_profile_and_hands_it_over_as_data(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        r = b.start(ME, None, None, profile=self.prof())
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["app"], "gimp")
+        spec = sysd.specs[(ME, "gimp")]
+        self.assertEqual(json.loads(spec["profile"])["command"], ["/usr/bin/gimp", "--new-instance"])
+        self.assertEqual((spec["audio"], spec["wm"]), ("off", "selkies"))                  # the profile said no audio; Selkies' own WM by default
+        s = list(b.sessions.values())[0]
+        self.assertEqual((s.app, s.app_name, s.app_icon, s.mode), ("gimp", "GIMP", "gimp", "login"))
+        self.assertEqual(b.by_app, {(ME, "login", "gimp"): s.gen})
+        self.assertEqual(b.by_uid, {}, "an application is not the desktop")
+        self.assertEqual(s.o_disc, 1800)                                                    # the profile's timers became the session's
+        self.assertFalse([l for l in lines if "--new-instance" in l or "usr/bin/gimp" in l], "the command line never reaches the audit log")
+
+    def test_the_page_cannot_smuggle_anything_past_the_schema(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        for bad, why in ((self.prof(env={"LD_PRELOAD": "/x.so"}), "bad-profile"), (self.prof(command=["-x"]), "bad-profile"),
+                         (self.prof(id="../x"), "bad-profile"), (self.prof(extra=1), "bad-profile"), ("gimp", "bad-profile")):
+            r = b.start(ME, None, None, profile=bad)
+            self.assertEqual((r["ok"], r["error"], r["reason"]), (False, "invalid", why), bad)
+        self.assertEqual(sysd.specs, {})
+        self.assertEqual(b.sessions, {})
+
+    def test_containers_are_refused_for_now(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        r = b.start(ME, None, None, profile=self.prof(runs_in="container"))
+        self.assertEqual((r["ok"], r["reason"]), (False, "containers-unsupported"))
+        self.assertEqual(sysd.specs, {})
+
+    def test_mode_must_equal_runs_in(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        r = b.start(ME, "companion", None, profile=self.prof())
+        self.assertEqual((r["ok"], r["reason"]), (False, "mode-mismatch"))
+
+    def test_cap_counts_applications_per_user_and_leaves_the_desktop_alone(self):
+        b, sysd, clock, lines, alive = self.mk(max_apps=2)
+        alive.add(BR1)
+        self.assertTrue(b.start(ME, "login")["ok"])                                         # the desktop does not count
+        self.assertTrue(b.start(ME, None, None, profile=self.prof(id="a1"))["ok"])
+        self.assertTrue(b.start(ME, None, None, profile=self.prof(id="a2"))["ok"])
+        r = b.start(ME, None, None, profile=self.prof(id="a3"))
+        self.assertEqual((r["ok"], r["reason"], r["max"]), (False, "too-many-apps", 2))
+        self.assertTrue(b.start(ME, None, None, profile=self.prof(id="a2"))["ok"], "attaching to a running one is not a new one")
+        self.assertTrue(b.start(ME + 1, None, None, profile=self.prof(id="a3"))["ok"], "the cap is per user")
+        self.assertEqual(len([s for s in b.sessions.values() if s.app]), 3)
+        self.assertEqual(len(b.sessions), 4)
+        self.assertEqual(b.probe(ME)["max_apps"], 2)
+
+    def test_default_cap_is_four_and_comes_from_the_environment(self):
+        self.assertEqual(B.Config.from_env({}).max_apps, 4)
+        self.assertEqual(B.Config.from_env({"EDY_RDP_SELKIES_MAX_APPS": "7"}).max_apps, 7)
+        self.assertEqual(B.Config.from_env({"EDY_RDP_SELKIES_MAX_APPS": "x"}).max_apps, 4)
+        self.assertEqual(B.Config.from_env({"EDY_RDP_SELKIES_MAX_APPS": "0"}).max_apps, 1)
+
+    def test_concurrent_apps_and_desktop_are_separate_sessions(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        d = b.start(ME, "login"); a = b.start(ME, None, None, profile=self.prof())
+        self.assertNotEqual(d["public"], a["public"])
+        self.assertEqual(set(sysd.active), {(ME, "gimp"), ME})
+        rows = b.list(ME, False)["sessions"]
+        by_pub = {r["public"]: r for r in rows}
+        self.assertNotIn("app", by_pub[d["public"]])
+        self.assertEqual((by_pub[a["public"]]["app"], by_pub[a["public"]]["app_name"], by_pub[a["public"]]["app_icon"]), ("gimp", "GIMP", "gimp"))
+        pr = b.probe(ME)
+        self.assertEqual([x["app"] for x in pr["apps"]], ["gimp"])
+        self.assertEqual(pr["apps"][0]["name"], "GIMP")
+        self.assertTrue(pr["session"], "the desktop's own state is unchanged")
+
+    def test_other_users_do_not_see_or_resume_my_application(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        b.start(ME, None, None, profile=self.prof())
+        self.assertEqual(b.list(ME + 1, False)["sessions"], [])
+        self.assertEqual(b.probe(ME + 1)["apps"], [])
+        r = b.resume(ME + 1, "login", "gimp")
+        self.assertEqual((r["ok"], r["reason"]), (False, "not-running"))
+
+    def test_resume_gives_a_new_handle_only_for_a_running_application(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        first = b.start(ME, None, None, profile=self.prof())
+        r = b.resume(ME, "login", "gimp")
+        self.assertTrue(r["ok"]); self.assertEqual((r["public"], r["app"]), (first["public"], "gimp"))
+        self.assertNotEqual(r["session"], first["session"])
+        self.assertTrue(b.issue(ME, BR1, r["session"])["ok"])
+        self.assertEqual(b.resume(ME, "login", "nothing")["reason"], "not-running")
+        self.assertFalse(b.resume(ME, "login", "../x")["ok"])
+        self.assertFalse(b.resume(ME, "nope", "gimp")["ok"])
+        self.assertEqual(len(sysd.specs), 1, "resume never starts anything")
+
+    def test_admin_catalog_entry_is_started_by_id_from_a_root_owned_file(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        with open(os.path.join(self.cat, "gimp.json"), "w") as fh:
+            json.dump(self.prof(env={"LANG": "de_DE.UTF-8"}), fh)
+        os.chmod(os.path.join(self.cat, "gimp.json"), 0o644)
+        r = b.start(ME, None, None, catalog="gimp")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(json.loads(sysd.specs[(ME, "gimp")]["profile"])["env"], {"LANG": "de_DE.UTF-8"})
+        self.assertEqual(b.start(ME, None, None, catalog="missing")["reason"], "unknown-catalog-app")
+        self.assertEqual(b.start(ME, None, None, catalog="../x")["reason"], "bad-profile")
+        self.assertEqual(b.start(ME, None, None, catalog="gimp", profile=self.prof())["reason"], "bad-profile")   # both: refused
+        os.chmod(os.path.join(self.cat, "gimp.json"), 0o666)
+        self.assertEqual(b.start(ME + 1, None, None, catalog="gimp")["reason"], "unknown-catalog-app")           # writable: ignored
+
+    def test_catalog_file_not_owned_by_the_trusted_uid_is_ignored(self):
+        b, sysd, clock, lines, alive = self.mk(secret_uid=os.getuid() + 1)
+        alive.add(BR1)
+        with open(os.path.join(self.cat, "gimp.json"), "w") as fh:
+            json.dump(self.prof(), fh)
+        os.chmod(os.path.join(self.cat, "gimp.json"), 0o644)
+        self.assertEqual(b.start(ME, None, None, catalog="gimp")["reason"], "unknown-catalog-app")
+
+    def test_window_manager_choice_falls_back_to_selkies_when_not_installed(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        b.start(ME, None, None, profile=self.prof(id="o", wm="openbox"))
+        b.start(ME, None, None, profile=self.prof(id="m", wm="matchbox"))
+        self.assertEqual(sysd.specs[(ME, "o")]["wm"], "openbox")
+        self.assertEqual(sysd.specs[(ME, "m")]["wm"], "selkies")                           # matchbox is not installed here
+        pr = b.probe(ME)
+        self.assertEqual({k: v["available"] for k, v in pr["app_wms"].items()}, {"selkies": True, "openbox": True, "matchbox": False})
+
+    def test_host_wm_setting_is_the_default_for_a_profile_without_one(self):
+        b, sysd, clock, lines, alive = self.mk(app_wm="openbox")
+        alive.add(BR1)
+        b.start(ME, None, None, profile=self.prof())
+        self.assertEqual(sysd.specs[(ME, "gimp")]["wm"], "openbox")
+        self.assertEqual(B.Config.from_env({"EDY_RDP_SELKIES_APP_WM": "selkies-desktop"}).app_wm, "selkies")
+        self.assertEqual(B.Config.from_env({"EDY_RDP_SELKIES_APP_WM": "matchbox"}).app_wm, "matchbox")
+        self.assertEqual(B.Config.from_env({"EDY_RDP_SELKIES_APP_WM": "i3"}).app_wm, "selkies")
+
+    def test_the_application_exiting_ends_the_session_and_cleans_up(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        b.start(ME, None, None, profile=self.prof())
+        self.assertEqual(len(b.sessions), 1)
+        sysd.active[(ME, "gimp")] = False                                                  # the launcher stopped the unit
+        sysd.stopped.clear()
+        b.sweep()
+        self.assertEqual(b.sessions, {}); self.assertEqual(b.by_app, {})
+        self.assertIn((ME, "gimp"), sysd.stopped, "its files are cleaned up through the same stop path")
+        self.assertEqual(b.resume(ME, "login", "gimp")["reason"], "not-running")
+
+    def test_stop_by_public_handle_stops_only_that_application(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        d = b.start(ME, "login"); a = b.start(ME, None, None, profile=self.prof())
+        self.assertFalse(b.stop(ME + 1, public=a["public"])["ok"], "another user cannot stop it")
+        self.assertTrue(sysd.active[(ME, "gimp")])
+        self.assertTrue(b.stop(ME, public=a["public"])["ok"])
+        self.assertFalse(sysd.active[(ME, "gimp")]); self.assertTrue(sysd.active[ME])
+        self.assertEqual(len(b.sessions), 1)
+
+    def test_timers_of_an_application_session_are_the_sessions_own(self):
+        b, sysd, clock, lines, alive = self.mk(max_lifetime=7200.0)
+        alive.add(BR1)
+        a = b.start(ME, None, None, profile=self.prof(session={"tlife": "300"}))
+        self.assertEqual(a["timers"]["life_ttl"], 7200)                                    # clamped to the host cap
+        self.assertEqual(a["clamped"], ["lifetime"])
+        self.assertTrue(b.set_timers(ME, {"keep": True}, session=a["session"])["ok"])
+        s = list(b.sessions.values())[0]
+        self.assertTrue(s.keep)
+        clock.t += 3000; b.sweep()                                                         # past the 30 min disconnected timer, inside the lifetime
+        self.assertTrue(b.sessions, "Keep Running holds an application session too")
+
+    def test_application_sessions_survive_a_broker_restart(self):
+        d = tempfile.mkdtemp(); path = os.path.join(d, "sessions.json")
+        b, sysd, clock, _, alive = self.mk(sessions_file=path)
+        alive.add(BR1)
+        b.start(ME, None, None, profile=self.prof())
+        b.set_timers(ME, {"keep": True}, session=b.start(ME, None, None, profile=self.prof())["session"])
+        blob = open(path).read()
+        self.assertIn('"app": "gimp"', blob); self.assertNotIn("usr/bin/gimp", blob, "the command is not in the sessions file")
+        c = B.Config(**dict(b.cfg.__dict__))
+        b2 = B.Broker(c, sysd=sysd, now=clock, secret=b"t" * 32, alive=lambda br: tuple(br) in alive, audit_fn=lambda l: None)
+        b2._wait_ready = lambda uid, app=None: True
+        self.assertEqual(b2.restore(), 1)
+        s2 = list(b2.sessions.values())[0]
+        self.assertEqual((s2.app, s2.app_name, s2.app_icon, s2.keep), ("gimp", "GIMP", "gimp", True))
+        self.assertEqual(b2.by_app, {(ME, "login", "gimp"): s2.gen})
+        self.assertTrue(b2.resume(ME, "login", "gimp")["ok"])
+        # an entry whose app name was edited into something the schema refuses is not restored
+        doc = json.loads(blob)
+        for rec in (doc["sessions"] if "sessions" in doc else doc.values()):
+            if isinstance(rec, dict) and "app" in rec:
+                rec["app_name"] = "x\u0007y"
+        open(path, "w").write(json.dumps(doc)); os.chmod(path, 0o600)
+        b3 = B.Broker(c, sysd=sysd, now=clock, secret=b"u" * 32, alive=lambda br: tuple(br) in alive, audit_fn=lambda l: None)
+        b3._wait_ready = lambda uid, app=None: True
+        self.assertEqual(b3.restore(), 0)
+
+    def test_the_wire_dispatch_carries_start_and_resume(self):
+        b, sysd, clock, lines, alive = self.mk()
+        alive.add(BR1)
+        srv = B.Server(b, None)
+        r = srv._dispatch("start", ME, BR1, {"mode": "login", "app": self.prof()})
+        self.assertTrue(r["ok"] and r["app"] == "gimp", r)
+        r = srv._dispatch("resume", ME, BR1, {"mode": "login", "app": "gimp"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(srv._dispatch("start", ME, BR1, {"mode": "nope", "app": self.prof()}), B.DENIED)
 
 
 class CompanionHelperAndUnits(unittest.TestCase):

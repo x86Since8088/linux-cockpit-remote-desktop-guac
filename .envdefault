@@ -225,6 +225,12 @@ EDY_RDP_SELKIES_SESSION=desktop
 # used. If the sink cannot be created the desktop starts silent. Caveat: an app already running on the user's local
 # GNOME desktop (single-instance, e.g. Steam) plays on the host's speakers, not into the stream.
 EDY_RDP_SELKIES_AUDIO=on
+# Applications page (docs/APPS.md): how many one-application sessions a user may run at once (1-32; the normal desktops
+# do not count), and the window manager an application gets when its profile names none: selkies (Selkies' own, built in;
+# also written selkies-desktop), or the optional host packages openbox or matchbox. A window manager that is not installed
+# falls back to Selkies' own.
+#EDY_RDP_SELKIES_MAX_APPS=4
+#EDY_RDP_SELKIES_APP_WM=selkies
 # The Selkies executable (the package installs it here).
 EDY_RDP_SELKIES_BIN=/opt/selkies/bin/selkies
 

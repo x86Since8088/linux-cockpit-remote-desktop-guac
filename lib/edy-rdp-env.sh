@@ -205,6 +205,11 @@ env_check_values() {
             [[ "$v" =~ ^[A-Za-z0-9_./-]+$ ]] || { printf '%s: must be "desktop" or one program name\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_AUDIO)
             [[ "$v" == on || "$v" == off ]] || { printf '%s: must be on or off\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_MAX_APPS)
+            [[ "$v" =~ ^[0-9]{1,2}$ ]] && (( 10#$v >= 1 && 10#$v <= 32 )) \
+                || { printf '%s: must be 1-32 (applications per user)\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_APP_WM)
+            case "$v" in selkies|selkies-desktop|openbox|matchbox) ;; *) printf '%s: must be selkies, openbox or matchbox\n' "$k"; rc=1 ;; esac ;;
           EDY_RDP_SELKIES_BIN)
             [[ "$v" == /* ]] || { printf '%s: must be an absolute path\n' "$k"; rc=1; } ;;
           EDY_RDP_UPDATE_REPO)

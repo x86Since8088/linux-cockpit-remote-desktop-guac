@@ -12,11 +12,13 @@
   <script type="text/javascript" src="sessionform.js"></script>
   <script type="text/javascript" src="selkies-client.js"></script>
   <script type="text/javascript" src="selkies-ui.js"></script>
+  <script type="text/javascript" src="apps-ui.js"></script>
   <script type="text/javascript" src="guac-rdp.js"></script>
 </head>
 <body>
   <div class="tabs">
     <button class="tab active" id="tab-connect" data-panel="panel-connect">Connect</button>
+    <button class="tab" id="tab-apps" data-panel="panel-apps">Applications</button>
     <button class="tab" id="tab-sessions" data-panel="panel-sessions">Active Sessions</button>
     <button class="tab" id="tab-deskui" data-panel="panel-deskui">Desktop UI</button>
     <button class="tab" id="tab-deps" data-panel="panel-deps">Dependencies</button>
@@ -165,6 +167,13 @@
               title="Stop your Selkies desktop and everything running in it (Disconnect leaves it running)">End session</button>
     </div>
     <div id="display"></div>
+  </section>
+
+  <section id="panel-apps" class="panel" hidden>
+    <!-- edy-rdp:schema apps-page -- the catalog and the editor are generated from schema/apps-page.json by apps-ui.js -->
+    <p class="hint">Applications you can open on their own in a Selkies stream, without a desktop around them. Defined by the Applications page schema (docs/APPS.md).</p>
+    <div id="apps-root"></div>
+    <div id="apps-status" class="status" role="status" aria-live="polite"></div>
   </section>
 
   <section id="panel-sessions" class="panel" hidden>
@@ -577,7 +586,7 @@
               <rect x="32" y="688" width="170" height="40" rx="8"/>
               <text x="117" y="713" text-anchor="middle">Log off</text>
             </g>
-            <text x="218" y="713" class="sub">The broker starts and stops the unit. Selkies reads the sink above for sound.</text>
+            <text x="218" y="713" class="sub">The broker starts and stops the unit (edy-rdp-selkies-app@&lt;id&gt; for one application). Selkies reads the sink above for sound.</text>
           </g>
         </svg>
         </div>
@@ -668,6 +677,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.16.0.20261206</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.17.0.20261206</span></footer>
 </body>
 </html>
