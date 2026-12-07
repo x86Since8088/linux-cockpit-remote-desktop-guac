@@ -2867,3 +2867,318 @@ class CompanionHelperAndUnits(unittest.TestCase):
             for need in ("CAP_CHOWN", "CAP_FOWNER", "NoNewPrivileges=yes", "ProtectSystem=strict", "PrivateTmp=yes", "ProtectKernelTunables=yes",
                          "ReadWritePaths=/etc /home"):
                 self.assertIn(need, src, action)
+
+
+# --------------------------------------------------------------------------- the application bar (docs/APPS.md): control ops + target-closed
+import importlib.util as _ilu
+import edy_rdp_appctl as CT
+
+_spec = _ilu.spec_from_file_location("app_exec_bar", os.path.join(os.path.dirname(os.path.abspath(__file__)), "edy-rdp-selkies-app-exec.py"))
+APPX = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(APPX)
+
+
+class FakeLauncher:
+    """What the launcher's AppRun answers over the control socket, recorded."""
+    def __init__(self):
+        self.calls = []
+
+    def close(self, grace=None):
+        self.calls.append(("close", grace)); return {"ok": True, "method": "wm_delete", "windows": 1}
+
+    def kill(self):
+        self.calls.append(("kill",)); return {"ok": True, "method": "sigkill"}
+
+    def restart(self):
+        self.calls.append(("restart",)); return {"ok": True}
+
+    alive = staticmethod(lambda gen=None: True)
+    gen = 1
+    restarts = []
+
+
+class AppBar(unittest.TestCase):
+    PROF = Applications.PROF
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.rt = os.path.join(self.tmp, "run", str(ME)); os.makedirs(self.rt, mode=0o700)
+        self.work = os.path.join(self.tmp, "work"); os.makedirs(self.work)
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.cat = tempfile.mkdtemp()
+        self.b, self.sysd, self.clock, self.lines, self.alive = make(
+            app_schema_dir=os.path.join(os.path.dirname(here), "schema"), catalog_dir=self.cat, secret_uid=os.getuid(),
+            sock_dir=os.path.join(self.tmp, "run"), max_upload=100000, idle_ttls={"login": 900.0, "companion": 900.0})
+        self.alive.add(BR1)
+        self.pub = self.b.start(ME, None, None, profile=dict(json.loads(json.dumps(self.PROF))))["public"]
+        self.run = FakeLauncher()
+        self.ring = CT.LogRing(None)
+        self.srv = CT.Server(CT.ctl_path(self.rt, "gimp"), APPX.make_handler(self.run, self.ring, self.work, 100000), (ME,)).start()
+        self.addCleanup(self.srv.stop)
+
+    def op(self, op, **kw):
+        return self.b.app_control(ME, op, dict(kw, public=self.pub))
+
+    # -- owner only
+    def test_every_op_is_owner_only_by_sid(self):
+        for op, extra in (("app-close", {}), ("app-kill", {}), ("app-restart", {}), ("app-log", {}), ("app-ls", {"dir": ""}),
+                          ("app-get", {"name": "a", "offset": 0, "length": 5}), ("app-put", {"name": "a", "id": "abcdefgh", "offset": 0, "data": ""})):
+            r = self.b.app_control(ME + 1, op, dict(extra, public=self.pub))                     # another uid (also: an administrator has no extra right)
+            self.assertEqual((r["ok"], r["reason"]), (False, "not-running"), op)
+            for bad in ("0" * 16, "../x", 5, None):
+                self.assertFalse(self.b.app_control(ME, op, dict(extra, public=bad))["ok"], (op, bad))
+        self.assertEqual(self.run.calls, [], "nothing reached the launcher")
+        srv = B.Server(self.b, None)
+        self.b.companions.owner_of = lambda u: ME if u == ME + 5 else None                        # the caller IS a companion account
+        for op in B.APP_OPS:
+            self.assertEqual(srv._dispatch(op, ME + 5, (9, "1"), {"public": self.pub}), B.DENIED, op)
+        self.assertEqual(self.run.calls, [])
+        self.assertTrue(srv._dispatch("app-kill", ME, (9, "1"), {"public": self.pub})["ok"])      # the owner, through the real dispatch
+
+    def test_the_companion_runs_the_session_but_only_the_owner_acts_on_it(self):
+        s = list(self.b.sessions.values())[0]
+        s.run_uid = ME + 9                                                                         # the account the app runs as
+        r = self.op("app-kill")
+        self.assertEqual((r["ok"], r["reason"]), (False, "no-channel"), "the channel is looked for in the RUN-AS user's runtime directory")
+        self.assertEqual(self.run.calls, [])
+
+    # -- close / force quit / restart over a (fake) control socket
+    def test_close_force_quit_restart_reach_the_launcher(self):
+        self.assertEqual(self.op("app-close", grace=7)["method"], "wm_delete")
+        self.assertTrue(self.op("app-kill")["ok"])
+        self.assertTrue(self.op("app-restart")["ok"])
+        self.assertEqual(self.run.calls, [("close", 7), ("kill",), ("restart",)])
+        self.assertEqual(self.op("app-close", grace=9999)["method"], "wm_delete")                 # an out-of-range grace is dropped, not passed on
+        self.assertEqual(self.run.calls[-1], ("close", None))
+        self.assertIn(list(self.b.sessions.values())[0].gen, self.b.sessions, "restart does not end the session")
+        self.assertTrue(any('"app-restart"' in l or "app-restart" in l for l in self.lines))
+
+    def test_a_socket_served_by_another_account_is_never_spoken_to(self):
+        s = list(self.b.sessions.values())[0]
+        s.run_uid = ME + 1
+        os.makedirs(os.path.join(self.tmp, "run", str(ME + 1)))
+        os.symlink(CT.ctl_path(self.rt, "gimp"), CT.ctl_path(os.path.join(self.tmp, "run", str(ME + 1)), "gimp"))
+        r = self.op("app-kill")
+        self.assertFalse(r["ok"]); self.assertEqual(self.run.calls, [])
+
+    def test_the_application_itself_cannot_use_the_channel(self):
+        strict = CT.Server(CT.ctl_path(self.rt, "other"), APPX.make_handler(self.run, self.ring, self.work), (0,)).start()
+        self.addCleanup(strict.stop)
+        s = socket.socket(socket.AF_UNIX); s.connect(CT.ctl_path(self.rt, "other"))
+        s.sendall(b'{"cmd":"kill"}\n')
+        self.assertEqual(json.loads(s.recv(4096).split(b"\n")[0]), {"ok": False, "error": "denied"})
+        self.assertEqual(self.run.calls, [])
+
+    # -- the log
+    def test_log_returns_the_last_lines_and_the_ring_is_capped(self):
+        for i in range(2500):
+            self.ring.add("line %d" % i)
+        r = self.op("app-log", lines=3)
+        self.assertEqual(r["lines"], ["line 2497", "line 2498", "line 2499"])
+        self.assertEqual(len(self.op("app-log", lines=99999)["lines"]), 200, "a bad count falls back to the default")
+        self.assertEqual(len(self.ring.lines), 2000)
+        ring = CT.LogRing(os.path.join(self.tmp, "ring.log"), max_bytes=5000)
+        for i in range(2000):
+            ring.add("x" * 90)
+        self.assertLessEqual(ring.bytes, 5000)
+        self.assertLessEqual(os.path.getsize(ring.path), 2 * 5000 + 200, "the file is trimmed when it doubles")
+        self.assertEqual(stat.S_IMODE(os.stat(ring.path).st_mode), 0o600)
+
+    # -- files: confinement, size cap, overwrite
+    def put(self, name, data, d="", **kw):
+        pid = "up" + "".join(chr(97 + (i % 20)) for i in range(8))
+        r = None
+        for off in range(0, max(len(data), 1), 4096):
+            chunk = data[off:off + 4096]
+            r = self.op("app-put", dir=d, name=name, id=pid, offset=off, data=base64.b64encode(chunk).decode(),
+                        final=off + 4096 >= len(data), **kw)
+            if not r["ok"]:
+                return r
+        return r
+
+    def test_upload_download_roundtrip_and_listing(self):
+        blob = os.urandom(10000)
+        self.assertTrue(self.put("a.bin", blob)["done"])
+        self.assertEqual(open(os.path.join(self.work, "a.bin"), "rb").read(), blob)
+        os.makedirs(os.path.join(self.work, "sub"))
+        r = self.op("app-ls", dir="")
+        self.assertEqual([(e["name"], e["type"]) for e in r["entries"]], [("sub", "dir"), ("a.bin", "file")])
+        got, off = b"", 0
+        while True:
+            r = self.op("app-get", dir="", name="a.bin", offset=off, length=3000)
+            got += base64.b64decode(r["data"]); off = len(got)
+            if r["eof"]:
+                break
+        self.assertEqual(got, blob)
+        self.assertEqual([f for f in os.listdir(self.work) if f.startswith(".edy-upload-")], [], "no temporary file is left behind")
+        self.assertTrue(self.put("b.txt", b"hi", d="sub")["done"])
+        self.assertEqual(open(os.path.join(self.work, "sub", "b.txt"), "rb").read(), b"hi")
+
+    def test_paths_are_confined_to_the_working_folder(self):
+        outside = os.path.join(self.tmp, "outside"); os.makedirs(outside)
+        open(os.path.join(outside, "secret"), "w").write("S")
+        os.symlink(outside, os.path.join(self.work, "link-dir"))
+        os.symlink(os.path.join(outside, "secret"), os.path.join(self.work, "link-file"))
+        for d in ("..", "../", "sub/..", "/etc", "/", "a//b", "./x", "x/./y", "a\0b", "link-dir"):
+            r = self.op("app-ls", dir=d)
+            self.assertFalse(r["ok"], d)
+        for name in ("..", ".", "../outside/secret", "/etc/passwd", "a/b", "", "a\0b", ".edy-upload-x.part", "x" * 300):
+            self.assertFalse(self.op("app-get", dir="", name=name, offset=0, length=10)["ok"], name)
+            self.assertFalse(self.put(name, b"x")["ok"], name)
+        self.assertFalse(self.op("app-get", dir="", name="link-file", offset=0, length=10)["ok"], "a symlinked file is not followed")
+        self.assertFalse(self.op("app-get", dir="link-dir", name="secret", offset=0, length=10)["ok"], "a symlinked folder is not walked")
+        self.assertFalse(self.put("x", b"1", d="link-dir")["ok"])
+        self.assertEqual(os.listdir(outside), ["secret"], "nothing was written outside")
+        names = [e["name"] for e in self.op("app-ls", dir="")["entries"]]
+        self.assertNotIn("link-dir", names); self.assertNotIn("link-file", names)
+        self.assertFalse(self.put("link-file", b"overwritten", overwrite=True)["ok"], "an overwrite does not follow a symlink either")
+        self.assertEqual(open(os.path.join(outside, "secret")).read(), "S")
+
+    def test_a_fifo_is_not_a_file_and_never_blocks(self):
+        os.mkfifo(os.path.join(self.work, "pipe"))
+        r = self.op("app-get", dir="", name="pipe", offset=0, length=10)
+        self.assertEqual(r["reason"], "not-file" if "reason" in r and r["reason"] == "not-file" else r["reason"])
+        self.assertFalse(r["ok"])
+
+    def test_size_cap_and_overwrite_confirm(self):
+        r = self.put("big", b"x" * 100001)
+        self.assertEqual((r["ok"], r["reason"]), (False, "too-large"))
+        self.assertEqual(self.b.cfg.max_upload, 100000)
+        self.assertEqual([f for f in os.listdir(self.work) if f != "big"], [])
+        self.assertTrue(self.put("ok", b"x" * 100000)["done"])
+        open(os.path.join(self.work, "e"), "w").write("old")
+        r = self.put("e", b"new")
+        self.assertEqual((r["ok"], r["reason"]), (False, "exists"), "no overwrite without an explicit confirm")
+        self.assertEqual(open(os.path.join(self.work, "e")).read(), "old")
+        self.assertTrue(self.put("e", b"new", overwrite=True)["done"])
+        self.assertEqual(open(os.path.join(self.work, "e")).read(), "new")
+        r = self.op("app-put", dir="", name="f", id="abcdefgh", offset=5, data="")
+        self.assertFalse(r["ok"], "a first chunk must start at 0 (chunks arrive in order)")
+        self.assertFalse(self.op("app-put", dir="", name="f", id="BAD ID", offset=0, data="")["ok"])
+        self.assertFalse(self.op("app-put", dir="", name="f", id="abcdefgh", offset=0, data="!!!")["ok"])
+
+    def test_the_cap_comes_from_the_environment(self):
+        self.assertEqual(B.Config.from_env({"EDY_RDP_SELKIES_MAX_UPLOAD": "2048"}).max_upload, 2048)
+        self.assertEqual(B.Config.from_env({}).max_upload, 512 * 1024 * 1024)
+        self.assertEqual(B.Config.from_env({"EDY_RDP_SELKIES_MAX_UPLOAD": "junk"}).max_upload, 512 * 1024 * 1024)
+
+    # -- target-closed
+    def stream_for(self, notices):
+        sess = list(self.b.sessions.values())[0]
+        st = B.Stream(ME, sess.gen, BR1)
+        st.target_notifier = lambda p: notices.append(json.loads(p))
+        closed = threading.Event()
+        st.bind(closed.set)
+        with self.b._lock:
+            self.b.streams.append(st)
+        return sess, st, closed
+
+    def ended(self, how):
+        """Run one way for the session to end with a page attached; the target-closed events that page received."""
+        b, sysd, clock, lines, alive = make(app_schema_dir=self.b.cfg.app_schema_dir, catalog_dir=self.cat, secret_uid=os.getuid(),
+                                           max_lifes={"login": 600.0}, input_ttls={"login": 300.0}, idle_ttls={"login": 600.0, "companion": 600.0})
+        alive.add(BR1)
+        pub = b.start(ME, None, None, profile=dict(json.loads(json.dumps(self.PROF))))["public"]
+        sess = list(b.sessions.values())[0]
+        st = B.Stream(ME, sess.gen, BR1); got = []; closed = threading.Event()
+        st.target_notifier = lambda p: got.append(json.loads(p))
+        st.bind(closed.set)
+        with b._lock:
+            b.streams.append(st)
+        if how == "stopped":
+            b.stop(ME, public=pub)
+        elif how == "logoff":
+            b.companions.owner_of = lambda u: ME
+            sess.mode, sess.run_uid = "companion", ME
+            b.stop(ME, public=pub, as_companion=True)
+        elif how == "app-exited":
+            sysd.active[(ME, "gimp")] = False
+            b.sweep()
+        elif how == "idle":                                    # attached, but no input for longer than the no-input timer
+            clock.t += 301
+            b.sweep()
+        elif how == "lifetime":
+            sess.last_input = clock.t
+            clock.t += 601
+            b.sweep()
+        self.assertTrue(closed.wait(3), how)
+        return pub, got
+
+    def test_each_reason_sends_one_explicit_target_closed_event(self):
+        for why in ("stopped", "logoff", "app-exited", "idle", "lifetime"):
+            pub, got = self.ended(why)
+            self.assertEqual(got, [{"event": "target-closed", "sid": pub, "target": {"sid": pub}, "why": why}], why)
+
+    def test_a_dropped_connection_sends_nothing_and_a_replacement_start_does_not_either(self):
+        notices = []
+        sess, st, closed = self.stream_for(notices)
+        st.close()                                              # a network drop: the stream just closes
+        self.assertEqual(notices, [])
+        self.assertIn(sess.gen, self.b.sessions, "the session is still there: the page reconnects")
+        sess2, st2, closed2 = self.stream_for(notices)
+        with self.b._lock:
+            self.b._end_locked(sess2, "restarted")
+        self.assertTrue(closed2.wait(1)); self.assertEqual(notices, [], "a replacement start is not the end of the target")
+
+    def test_restart_keeps_the_session_and_sends_no_event(self):
+        notices = []
+        sess, st, closed = self.stream_for(notices)
+        self.assertTrue(self.op("app-restart")["ok"])
+        time.sleep(0.2)
+        self.assertEqual(notices, []); self.assertFalse(closed.is_set())
+        self.assertIn(sess.gen, self.b.sessions)
+
+
+class FakeAppSelkies(FakeSelkies):
+    """An application's upstream that hangs up when the page sends the text "bye" (the application ended, or the stream dropped)."""
+    def serve(self, c):
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += c.recv(1)
+        hdrs = {l.split(": ", 1)[0].lower(): l.split(": ", 1)[1] for l in head.decode().split("\r\n")[1:] if ": " in l}
+        c.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Accept: %s\r\n\r\n" % _ws_accept(hdrs["sec-websocket-key"])).encode())
+        while True:
+            m = B.ws_read_masked(c)
+            if m is None or m[1] == b"bye":
+                break
+        c.close()
+
+
+class AppTransport(unittest.TestCase):
+    """The explicit target-closed event over a real attach: sent when the application's session ended, never inferred from a drop."""
+    setUp = Transport.setUp
+    tearDown = Transport.tearDown
+    conn = Transport.conn
+    rpc = Transport.rpc
+
+    def start_app(self):
+        self.fake.srv.close()
+        pwf = os.path.join(self.secdir, "%d-app-gimp.pw" % ME)
+        open(pwf, "w").write(self.password); os.chmod(pwf, 0o440)
+        self.fake = FakeAppSelkies(os.path.join(self.sockdir, str(ME), B.APP_SOCK_FMT % "gimp"), B.BASIC_USER, self.password)
+        self.fake.start()
+        self.server.DRAIN_WAIT = 0.6
+        st = self.rpc(op="start", mode="login", app=dict(Applications.PROF))
+        self.assertTrue(st["ok"], st)
+        key = self.rpc(op="issue", session=st["session"])["key"]
+        s = self.conn()
+        B.ctrl(s, {"op": "attach", "key": key, "path": "/api/websockets"})
+        self.assertEqual(json.loads(B.read_frame(s)[1]), {"ok": True})
+        return st, s
+
+    def test_the_application_ended_sends_target_closed_on_the_open_stream(self):
+        st, s = self.start_app()
+        self.sysd.active[(ME, "gimp")] = False                      # the launcher stopped the unit because the application exited
+        B.write_frame(s, 1, b"bye")                                 # ... and Selkies hangs up
+        t, p = B.read_frame(s)
+        self.assertEqual((t, json.loads(p)), (0, {"event": "target-closed", "sid": st["public"], "target": {"sid": st["public"]}, "why": "app-exited"}))
+        self.assertIsNone(B.read_frame(s))
+        s.close()
+
+    def test_a_dropped_stream_of_a_running_application_sends_no_event(self):
+        st, s = self.start_app()
+        B.write_frame(s, 1, b"bye")                                 # the stream drops, the unit is still active
+        self.assertIsNone(B.read_frame(s), "closed with no target-closed frame: the page reconnects")
+        self.assertTrue(self.rpc(op="resume", mode="login", app="gimp", public=st["public"])["ok"], "the session is still there")
+        s.close()

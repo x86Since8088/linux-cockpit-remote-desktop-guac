@@ -452,6 +452,14 @@
                      info: { id: p.id, name: p.name, mode: p.runs_in }, session: p.session || {} };
         }, function () { return null; });
     }
+    // "Edit app settings" of an application window: open the editor for that application, here (the opener page forwards the request).
+    function editApp(id) {
+        return (initP || Promise.resolve()).then(function () { return pageSchema ? loadProfiles() : null; }).then(function () {
+            var it = itemById(id);
+            if (it) openEditor(it);
+            return !!it;
+        }, function () { return false; });
+    }
     function init(e) {
         env = e;
         if (!global.cockpit || !$("apps-root")) return Promise.resolve();
@@ -468,7 +476,7 @@
         }, function (err) { status("The Applications page definition could not be loaded: " + (err && err.message ? err.message : err), "err"); });
     }
 
-    var api = { init: init, show: show, launch: launch, launchRequest: launchRequest, openInFor: openInFor, renderCatalog: renderCatalog, openEditor: openEditor, saveEditor: saveEditor,
+    var api = { init: init, editApp: editApp, show: show, launch: launch, launchRequest: launchRequest, openInFor: openInFor, renderCatalog: renderCatalog, openEditor: openEditor, saveEditor: saveEditor,
                 listInstalled: listInstalled, loadProfiles: loadProfiles, parseDesktopEntry: parseDesktopEntry, splitExec: splitExec, profileFromEntry: profileFromEntry,
                 isSnap: isSnap, iconNode: iconNode, slug: slug, uniqueId: uniqueId, iconCandidates: iconCandidates, parseBlocks: parseBlocks, SCAN: SCAN };
     // test seam (tests/js/apps_ui.test.js): the module's private state without a Cockpit page

@@ -35,7 +35,7 @@ set -Eeuo pipefail
 # there is no second list to disagree with this one.
 PROJECT=cockpit-guac-rdp
 PAGE_NAME=guac-rdp
-PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css sessionform.js selkies-client.js selkies-ui.js apps-ui.js)
+PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css sessionform.js appbar.js hamburger.js selkies-client.js selkies-ui.js apps-ui.js)
 # An asset directory linked WHOLE - the JC-6 escape hatch, and the only one.
 # It must contain servable assets and nothing else; the top level stays per-file
 # and the payload root is never linked.
@@ -89,6 +89,7 @@ LIBS=(lib/edy-rdp-env.sh:edy-rdp-env.sh
       lib/edy-rdp-requires.sh:edy-rdp-requires.sh
       selkies/edy_rdp_companion.py:edy_rdp_companion.py
       selkies/edy_rdp_apps.py:edy_rdp_apps.py
+      selkies/edy_rdp_appctl.py:edy_rdp_appctl.py
       selkies/edy_rdp_shims.py:edy_rdp_shims.py
       selkies/edy_rdp_shim_run.py:edy_rdp_shim_run.py
       selkies/edy_rdp_vdf.py:edy_rdp_vdf.py

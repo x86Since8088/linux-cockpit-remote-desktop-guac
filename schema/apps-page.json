@@ -47,7 +47,10 @@
       "functions": [
         "connectApp",
         "stopSession",
-        "listRows"
+        "listRows",
+        "mountAppBar",
+        "unmountAppBar",
+        "onTargetClosed"
       ]
     },
     {
@@ -56,6 +59,16 @@
         "selectTab",
         "renderSessions",
         "selkiesRows"
+      ]
+    },
+    {
+      "file": "appbar.js",
+      "functions": [
+        "create",
+        "createActions",
+        "createTransfer",
+        "countdownText",
+        "evalItem"
       ]
     }
   ],
@@ -66,7 +79,15 @@
     "command.snap": "the command is a snap application (bool); snap apps run in This login or Separate account only",
     "editing": "an existing profile is open: its id is fixed (bool)",
     "readonly": "the profile belongs to the administrator catalog: nothing can be changed (bool)",
-    "selkies.usable": "Selkies is usable on this host (bool)"
+    "selkies.usable": "Selkies is usable on this host (bool)",
+    "session.known": "the broker reported this window's session (its timers and Keep Running state) (bool)",
+    "session.keep": "Keep Running is on for this session (bool)",
+    "keep.allowed": "the host allows Keep Running (bool)",
+    "audio.on": "the application's Sound setting is on (bool)",
+    "view.muted": "this window plays no sound (client-side mute) (bool)",
+    "view.fit": "the stream follows the window size (the Resolution field is Window size) (bool)",
+    "view.fullscreen": "the window is fullscreen (bool)",
+    "busy": "an app control is running (bool)"
   },
   "properties": {
     "id": {
@@ -808,5 +829,413 @@
     "shimsLoading": "Looking up the shims…",
     "shimsEngine": "The shim engine is not available on this host.",
     "shimsFailed": "The shim list could not be read: {why}"
+  },
+  "x-appbar": {
+    "id": "app-bar",
+    "label": "Application controls",
+    "description": "The bar of an APPLICATION pop-out (design 9.11), shown in the pop-out's floating menu and nowhere else. appbar.js renders it from this data; the actions are named here and implemented in selkies-ui.js (the broker's app-* operations act on the caller's own session by sid). Items follow the same rules as fields: `rules` patch enabled/reason/visible from the facts above; a disabled item always says why.",
+    "groups": [
+      {
+        "id": "identity",
+        "label": "Application",
+        "items": [
+          {
+            "id": "ab-icon",
+            "kind": "icon"
+          },
+          {
+            "id": "ab-name",
+            "kind": "text",
+            "text": "{app.name}",
+            "title": "The application in this window"
+          },
+          {
+            "id": "ab-account",
+            "kind": "text",
+            "text": "{app.account}",
+            "title": "The account the application runs in"
+          },
+          {
+            "id": "ab-keepbadge",
+            "kind": "badge",
+            "text": "Keep running",
+            "title": "Keep Running: the disconnected and no-input timers will not end this application",
+            "show": {
+              "session.keep": true
+            }
+          }
+        ]
+      },
+      {
+        "id": "session",
+        "label": "Session",
+        "items": [
+          {
+            "id": "ab-countdown",
+            "kind": "countdown",
+            "title": "Time until the host cleans this session up",
+            "texts": {
+              "keep": "Kept running",
+              "input": "Idle cleanup in {time}",
+              "idle": "Disconnected cleanup in {time}",
+              "life": "Ends in {time}",
+              "lifeAlso": " · limit {time}",
+              "unknown": "Session timers…"
+            }
+          },
+          {
+            "id": "ab-keep",
+            "kind": "toggle",
+            "label": "Keep Running",
+            "action": "keep",
+            "checked": "session.keep",
+            "title": "Idle and disconnected timers do not end this application; the maximum lifetime still does",
+            "rules": [
+              {
+                "if": {
+                  "session.known": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Waiting for the session to answer."
+                }
+              },
+              {
+                "if": {
+                  "keep.allowed": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "The administrator does not allow Keep Running on this host."
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-timers",
+            "kind": "button",
+            "label": "Edit timers…",
+            "action": "timers",
+            "title": "Change this session's timers",
+            "rules": [
+              {
+                "if": {
+                  "session.known": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Waiting for the session to answer."
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-timers-form",
+            "kind": "form",
+            "open": "timers",
+            "save": "Save",
+            "cancel": "Cancel",
+            "fields": [
+              {
+                "key": "disconnected",
+                "label": "Disconnected timer (minutes)",
+                "placeholder": "default"
+              },
+              {
+                "key": "input",
+                "label": "No-input timer (minutes)",
+                "placeholder": "default"
+              },
+              {
+                "key": "lifetime",
+                "label": "Maximum lifetime (minutes)",
+                "placeholder": "default"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "app",
+        "label": "App",
+        "items": [
+          {
+            "id": "ab-close",
+            "kind": "button",
+            "label": "Close app",
+            "action": "close",
+            "title": "Ask the application to close (it can ask to save); it is stopped if it does not close in time",
+            "rules": [
+              {
+                "if": {
+                  "session.known": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Waiting for the session to answer."
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-force",
+            "kind": "button",
+            "label": "Force quit",
+            "action": "force",
+            "danger": true,
+            "title": "Kill the application at once; unsaved work is lost",
+            "confirm": "Force quit {app.name}? It is killed at once and unsaved work is lost.",
+            "rules": [
+              {
+                "if": {
+                  "session.known": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Waiting for the session to answer."
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-restart",
+            "kind": "button",
+            "label": "Restart app",
+            "action": "restart",
+            "title": "Run the application again in this same session; this window stays connected",
+            "confirm": "Restart {app.name}? The application is stopped and run again in this session; unsaved work is lost.",
+            "rules": [
+              {
+                "if": {
+                  "session.known": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Waiting for the session to answer."
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-newcopy",
+            "kind": "button",
+            "label": "New copy",
+            "action": "newcopy",
+            "title": "Start another copy of this application",
+            "rules": [
+              {
+                "if": {},
+                "then": {
+                  "enabled": false,
+                  "reason": "Multiple copies arrive in phase A1.5b"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "windows",
+        "label": "Windows",
+        "items": [
+          {
+            "id": "ab-windows",
+            "kind": "button",
+            "label": "Windows…",
+            "action": "windows",
+            "title": "The application's open windows",
+            "rules": [
+              {
+                "if": {},
+                "then": {
+                  "enabled": false,
+                  "reason": "Window list arrives in phase A1.5c"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "files",
+        "label": "Clipboard and files",
+        "note": "The clipboard buttons of this window are in the menu above.",
+        "items": [
+          {
+            "id": "ab-upload",
+            "kind": "button",
+            "label": "Upload…",
+            "action": "upload",
+            "title": "Send a file into the application's working folder",
+            "rules": [
+              {
+                "if": {
+                  "session.known": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Waiting for the session to answer."
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-download",
+            "kind": "button",
+            "label": "Download…",
+            "action": "download",
+            "title": "Fetch a file from the application's working folder",
+            "rules": [
+              {
+                "if": {
+                  "session.known": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Waiting for the session to answer."
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-files",
+            "kind": "filepicker",
+            "open": "download",
+            "title": "The application's working folder",
+            "texts": {
+              "empty": "This folder is empty.",
+              "up": "↑ Up",
+              "download": "Download",
+              "loading": "Reading the folder…",
+              "failed": "The folder could not be read: {why}",
+              "close": "Close",
+              "uploaded": "Uploaded {name}.",
+              "downloaded": "Downloaded {name}.",
+              "exists": "{name} already exists in the working folder. Replace it?",
+              "progress": "{name}: {percent}%",
+              "tooLarge": "{name} is larger than the upload limit ({max}).",
+              "failedFile": "{name} could not be transferred: {why}"
+            }
+          }
+        ]
+      },
+      {
+        "id": "view",
+        "label": "View",
+        "items": [
+          {
+            "id": "ab-fullscreen",
+            "kind": "button",
+            "label": "Fullscreen",
+            "action": "fullscreen",
+            "title": "Show the window fullscreen; this bar hides until the pointer reaches the top edge"
+          },
+          {
+            "id": "ab-capture",
+            "kind": "button",
+            "label": "Capture mouse",
+            "action": "capture",
+            "title": "Capture the mouse (Pointer Lock) for an application that needs it"
+          },
+          {
+            "id": "ab-mute",
+            "kind": "toggle",
+            "label": "Mute",
+            "action": "mute",
+            "checked": "view.muted",
+            "title": "Stop playing this application's sound in this browser window (the stream keeps running)",
+            "rules": [
+              {
+                "if": {
+                  "audio.on": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Sound is off for this application (its Sound setting)"
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-fit",
+            "kind": "toggle",
+            "label": "Fit to window",
+            "action": "fit",
+            "checked": "view.fit",
+            "title": "On: the stream follows the window size. Off: a fixed resolution. Applies the next time you connect."
+          }
+        ]
+      },
+      {
+        "id": "settings",
+        "label": "Settings and logs",
+        "items": [
+          {
+            "id": "ab-settings",
+            "kind": "button",
+            "label": "Edit app settings",
+            "action": "settings",
+            "title": "Open this application's settings in the Applications tab (or here if that page is closed)"
+          },
+          {
+            "id": "ab-log",
+            "kind": "button",
+            "label": "Recent log",
+            "action": "log",
+            "title": "The last lines the application printed",
+            "rules": [
+              {
+                "if": {
+                  "session.known": false
+                },
+                "then": {
+                  "enabled": false,
+                  "reason": "Waiting for the session to answer."
+                }
+              }
+            ]
+          },
+          {
+            "id": "ab-logview",
+            "kind": "logview",
+            "open": "log",
+            "lines": 200,
+            "texts": {
+              "empty": "The application has printed nothing yet.",
+              "close": "Close",
+              "refresh": "Refresh",
+              "failed": "The log could not be read: {why}"
+            }
+          }
+        ]
+      }
+    ],
+    "texts": {
+      "account": {
+        "login": "This login",
+        "companion": "Separate account ({name})"
+      },
+      "closed": "Asked {name} to close.",
+      "killed": "{name} was killed.",
+      "restarting": "Restarting {name}…",
+      "restarted": "{name} is restarting in this session.",
+      "failed": "{what} failed: {why}",
+      "keepOn": "Keep Running is on.",
+      "keepOff": "Keep Running is off.",
+      "timersSaved": "Timers saved.",
+      "muted": "Sound muted in this window.",
+      "unmuted": "Sound on in this window.",
+      "fitOn": "Fit to window: on (applies when you connect again).",
+      "fitOff": "Fixed resolution (applies when you connect again).",
+      "noOpener": "The Applications page is not open: its settings opened here.",
+      "targetClosed": "{name} closed ({why})."
+    },
+    "whyText": {
+      "app-exited": "app exited",
+      "stopped": "stopped",
+      "idle": "idle cleanup",
+      "lifetime": "maximum lifetime reached",
+      "logoff": "logged off"
+    }
   }
 }

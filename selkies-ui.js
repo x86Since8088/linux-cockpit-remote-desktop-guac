@@ -406,6 +406,7 @@
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
         env.setStatus(reconnectLeft !== null && watcher ? watcher.reconnectedText(reconnectLeft) : W().connected);
         reconnectLeft = null;
+        if (muted) toCap("mute", { on: true });                                // a reloaded frame starts unmuted
     }
     // The broker said a newer attach for this user's session took over (explicit control frame, surfaced by the
     // controller as a close with reason "superseded"). Tear the frame down so the Selkies client cannot reconnect
@@ -438,6 +439,7 @@
                function (e) { env.setStatus("Could not take it back: " + why(e && e.message), "err"); finish(false); });
     }
     function onStreamClose(info) {
+        if (info && info.target && isActive && !intentional) { onTargetClosed(info.target); return; }      // the broker's explicit event, never a dropped connection
         if (info && info.reason === "superseded" && isActive && !intentional) { showSuperseded(); return; }
         if (!isActive || intentional || superseded) return;
         if (reconnectTimer) return;
@@ -483,6 +485,184 @@
                        function (e) { setBar("Could not reconnect: " + why(e && e.message)); onStreamClose(info); });
             });
         }, delay);
+    }
+
+    // ---- the target of this window ended (explicit `target-closed` event from the broker; docs/APPS.md) -------------------------------
+    // The event is {event, sid, target: {sid, win?}, why}. A session end (the application exited or was force-quit, a timer, Stop from
+    // another page, a logoff) closes an application pop-out: the opener (same origin only) is told first, then window.close(); a
+    // browser that refuses (the URL was opened by hand) gets the ended view with "Launch again". A dropped connection never gets here: it
+    // reconnects. Restart does not end the session, so it never gets here either. A per-window pop-out (phase A1.5c) closes the same way
+    // when its X window is destroyed: the event then carries target.win.
+    function whyText(code) {
+        var T = barSchema && barSchema.whyText;
+        return (T && T[code]) || code;
+    }
+    function notifyOpener(target, app) {
+        var op = global.opener;
+        if (!op || op.closed || !global.location || !global.location.origin) return false;
+        try {
+            op.postMessage({ edyRdp: "app-target-closed", sid: target.sid, win: target.win || null, why: target.why, app: app ? app.id : null, name: app ? app.name : "" },
+                           global.location.origin);                            // the opener's own origin only
+            return true;
+        } catch (e) { return false; }
+    }
+    function onTargetClosed(target) {
+        var app = curApp, po = env.popoutApp ? env.popoutApp() : null, name = app ? app.name : (po ? po.name || po.app : "");
+        var info = { id: app ? app.id : po && po.app, name: name, mode: app ? app.mode : po && po.mode };
+        lastTarget = { target: target, name: name };
+        notifyOpener(target, app || (po && { id: po.app, name: name }));
+        unmountAppBar();
+        finish(false);
+        if (!po) {                                                             // not a pop-out: the page shows what happened
+            var text = fill(barTexts().targetClosed || "{name} closed ({why}).", { name: name || "The session", why: whyText(target.why) });
+            setBar(text); env.setStatus(text + (app ? " Start it again from the Applications tab." : ""));
+            return;
+        }
+        var doClose = env.closeWindow || function () { global.close(); };
+        var isClosed = env.windowClosed || function () { return !!global.closed; };
+        try { doClose(); } catch (e) { /* refused below */ }
+        var wait = env.closeCheckMs != null ? env.closeCheckMs : 400;
+        global.setTimeout(function () { if (!isClosed()) appEnded(po, info); }, wait);          // the browser refused: say so, offer Launch again
+    }
+    var lastTarget = null;
+    function fill(tpl, vars) { return String(tpl == null ? "" : tpl).replace(/\{([A-Za-z0-9_.]+)\}/g, function (m, k) { return vars && vars[k] != null ? String(vars[k]) : ""; }); }
+    // The opener side: a pop-out told us (same origin only) that its application ended, or asks for this application's settings.
+    function onWindowMessage(ev) {
+        if (!global.location || ev.origin !== global.location.origin) return;                 // same origin only, nothing else is read
+        var d = ev.data;
+        if (!d || typeof d !== "object") return;
+        if (d.edyRdp === "app-target-closed" && typeof d.sid === "string" && typeof d.why === "string") {
+            var name = typeof d.name === "string" ? d.name.slice(0, 64) : "", text = fill(barTexts().targetClosed || "{name} closed ({why}).", { name: name || "The application", why: whyText(d.why) });
+            env.setStatus(text);
+            if (env.appToast) env.appToast(text);
+            if (ctl) ctl.probe().then(function (r) { if (r && r.ok) probeInfo = r; if (global.GuacAppsUI && global.GuacAppsUI.renderCatalog) global.GuacAppsUI.renderCatalog(); }, function () { /* the next poll */ });
+            if (watcher) watcher.poll();
+        } else if (d.edyRdp === "edit-app" && typeof d.app === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(d.app)) {
+            if (env.showApps) env.showApps();
+            if (global.GuacAppsUI && global.GuacAppsUI.editApp) global.GuacAppsUI.editApp(d.app);
+        }
+    }
+
+    // ---- the application bar (appbar.js, schema/apps-page.json x-appbar): shown only in an APPLICATION pop-out -----------------------
+    var barSchema = null, bar = null, barPollTimer = null, barTickTimer = null, sessRow = null, muted = false, barSeq = 0;
+    function barTexts() { return (barSchema && barSchema.texts) || {}; }
+    function loadBarSchema() {
+        if (barSchema) return Promise.resolve(barSchema);
+        if (!env.appBarSchema && !(global.GuacSessionForm && global.GuacSessionForm.loadAll && typeof global.fetch === "function")) return Promise.reject(new Error("no schema loader"));
+        var p = env.appBarSchema ? Promise.resolve(env.appBarSchema()) : global.GuacSessionForm.loadAll(["schema/apps-page.json"]).then(function (r) { return r["edy-rdp:schema:apps-page"]["x-appbar"]; });
+        return p.then(function (sc) { barSchema = sc; return sc; });
+    }
+    function fitOn() { var r = $("resolution"); return !r || r.value === "window"; }
+    function barFacts() {
+        var a = curApp || {}, T = barTexts(), acct = T.account || {}, mi = probeInfo && probeInfo.modes && probeInfo.modes[a.mode || "login"];
+        var audio = $("opt-audio");
+        return { "app.name": a.name || "", "app.id": a.id || "", "app.icon": (sessRow && sessRow.app_icon) || "",
+                 "app.account": a.mode === "companion" ? fill(acct.companion || "{name}", { name: companionName() }) : (acct.login || ""),
+                 "session.known": !!sessRow, "session.keep": !!(sessRow && sessRow.keep), "keep.allowed": !mi || mi.allow_keep !== false,
+                 "audio.on": !audio || !!audio.checked, "view.muted": muted, "view.fit": fitOn(),
+                 "view.fullscreen": !!(global.document && (global.document.fullscreenElement || global.document.webkitFullscreenElement)) };
+    }
+    function barSay(text, err) { if (bar) bar.say(text, err); if (err && env.setStatus) env.setStatus(text, "err"); }
+    function pollSession() {
+        var sid = curApp && curApp.sid;
+        if (!ctl || !sid || !bar) return Promise.resolve();
+        return ctl.list().then(function (r) {
+            if (!bar || !r || !r.ok) return;
+            sessRow = (r.sessions || []).filter(function (x) { return x.public === sid; })[0] || null;
+            bar.setFacts(barFacts());
+            bar.setCountdown(sessRow);
+        }, function () { /* the next poll */ });
+    }
+    function barEnv(transfer) {
+        return {
+            op: function (name, extra) { return ctl.appOp(name, extra); },
+            say: barSay, texts: barTexts(), app: curApp, session: function () { return sessRow; },
+            setTimers: function (t) { return ctl.setTimersOf(curApp.sid, t); },
+            timersFromMinutes: timersFromMinutes,
+            refresh: pollSession,
+            view: {
+                fullscreen: goFullscreen, capture: forceCapture,
+                muted: function () { return muted; },
+                setMuted: function (on) { muted = !!on; toCap("mute", { on: muted }); },
+                fit: fitOn,
+                setFit: function (on) {                                         // the session's own Resolution field; it applies when you connect again
+                    var r = $("resolution"); if (!r) return;
+                    var fixed = (r.getAttribute && r.getAttribute("data-fixed")) || "1920x1080";
+                    if (!on && r.value !== "window") return;
+                    if (!on) { r.value = fixed; } else { if (r.value !== "window" && r.setAttribute) r.setAttribute("data-fixed", r.value); r.value = "window"; }
+                    if (global.Event && r.dispatchEvent) r.dispatchEvent(new global.Event("change"));
+                }
+            },
+            settings: function () {
+                var po = env.popoutApp ? env.popoutApp() : null, id = curApp && curApp.id, op = global.opener;
+                if (op && !op.closed && global.location) {
+                    try { op.postMessage({ edyRdp: "edit-app", app: id }, global.location.origin); if (op.focus) op.focus(); return; } catch (e) { /* fall through: edit here */ }
+                }
+                barSay(barTexts().noOpener || "");
+                if (po && global.GuacAppsUI && global.GuacAppsUI.editApp) global.GuacAppsUI.editApp(id);
+            },
+            upload: function () { chooseAndUpload(transfer); }
+        };
+    }
+    function chooseAndUpload(transfer) {
+        var doc = global.document, inp = doc.createElement("input"), P = barSchema.groups.reduce(function (a, g) { return a.concat(g.items); }, []).filter(function (i) { return i.kind === "filepicker"; })[0];
+        var T = (P && P.texts) || {};
+        inp.type = "file"; inp.multiple = true; inp.style.display = "none";
+        inp.addEventListener("change", function () {
+            var files = Array.prototype.slice.call(inp.files || []), chain = Promise.resolve();
+            files.forEach(function (f) {
+                chain = chain.then(function () {
+                    var go = function (overwrite) {
+                        return transfer.upload(f, { dir: "", overwrite: overwrite, onProgress: function (pc) { barSay(fill(T.progress, { name: f.name, percent: pc })); } }).then(function () {
+                            barSay(fill(T.uploaded, { name: f.name }));
+                        }, function (e) {
+                            if (e && e.code === "exists" && !overwrite) {
+                                var ok = env.confirm ? env.confirm(fill(T.exists, { name: f.name })) : global.confirm(fill(T.exists, { name: f.name }));
+                                return ok ? go(true) : barSay("");
+                            }
+                            barSay(e && e.code === "too-large" ? (e.message || fill(T.tooLarge, { name: f.name })) : fill(T.failedFile, { name: f.name, why: e && e.message ? e.message : e }), true);
+                        });
+                    };
+                    return go(false);
+                });
+            });
+            chain.then(function () { if (inp.parentNode) inp.parentNode.removeChild(inp); if (bar) bar.openPanel && bar.panel("download").forEach(function (p) { if (!p.hidden && p._load) p._load(); }); });
+        });
+        doc.body.appendChild(inp);
+        inp.click();
+    }
+    function saveBlob(name, blob) {
+        var doc = global.document, a = doc.createElement("a"), url = global.URL.createObjectURL(blob);
+        a.href = url; a.download = name; a.style.display = "none"; doc.body.appendChild(a); a.click();
+        global.setTimeout(function () { try { global.URL.revokeObjectURL(url); } catch (e) { /* gone */ } if (a.parentNode) a.parentNode.removeChild(a); }, 2000);
+    }
+    // Mount the bar for the application this window shows. Only in an application pop-out that has a host element for it.
+    function mountAppBar() {
+        var po = env && env.popoutApp ? env.popoutApp() : null, host = env && env.appBarHost ? env.appBarHost() : null, seq = ++barSeq;
+        if (bar || !po || !host || !curApp || !ctl || !global.GuacAppBar) return Promise.resolve(null);
+        return loadBarSchema().then(function (sc) {
+            if (seq !== barSeq || bar || !curApp || !isActive) return null;
+            var transfer = global.GuacAppBar.createTransfer(function (name, extra) { return ctl.appOp(name, extra, 60000); });
+            var e = barEnv(transfer);
+            bar = global.GuacAppBar.create({
+                schema: sc, doc: global.document, host: host, S: global.GuacSessionForm, actions: global.GuacAppBar.createActions(e), transfer: transfer, save: saveBlob,
+                confirm: function (t) { return env.confirm ? env.confirm(t) : global.confirm(t); },
+                iconNode: function (ic) { return global.GuacAppsUI && global.GuacAppsUI.iconNode ? global.GuacAppsUI.iconNode(ic) : null; },
+                readLog: function (n) { return ctl.appOp("app-log", { lines: n }).then(function (r) { if (!r || !r.ok) throw new Error((r && (r.message || r.reason)) || "failed"); return r.lines || []; }); }
+            });
+            bar.setFacts(barFacts());
+            pollSession();
+            barPollTimer = global.setInterval(pollSession, 10000);
+            barTickTimer = global.setInterval(function () { if (bar) bar.tick(); }, 1000);
+            return bar;
+        }, function (err) { env.setStatus("The application bar could not be loaded: " + (err && err.message ? err.message : err), "err"); return null; });
+    }
+    function unmountAppBar() {
+        barSeq++;
+        if (barPollTimer) { global.clearInterval(barPollTimer); barPollTimer = null; }
+        if (barTickTimer) { global.clearInterval(barTickTimer); barTickTimer = null; }
+        if (bar) { bar.destroy(); bar = null; }
+        sessRow = null;
     }
 
     function connect() {
@@ -535,6 +715,7 @@
         if (wrap && wrap.parentNode) wrap.parentNode.removeChild(wrap);   // removing the fullscreen element also leaves fullscreen
         else if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
         frame = null; capNonce = null; wrap = null;
+        unmountAppBar();
         if (release !== false) ctl.release();
         curApp = null; ctl.setApp(null);
         var bar = $("selkies-bar"); if (bar) bar.hidden = true;
@@ -654,6 +835,7 @@
             if (!tickTimer) tickTimer = global.setInterval(tick, 1000);
             tick();
             if (watcher) watcher.poll();
+            mountAppBar();
         }, function (e) {
             var code = e && e.message, name = curApp ? curApp.name : "", po = env.popoutApp ? env.popoutApp() : null;
             if (code === "not-running" && req.resume && po) appEnded(po, info);   // the pop-out's session is gone: say so, no new start
@@ -721,6 +903,8 @@
             if (st.phase !== lastPhase) { lastPhase = st.phase; tick(); }
         } });
         watchHandoff();
+        loadBarSchema().then(null, function () { /* the bar texts are fetched again when a bar is mounted */ });
+        if (global.addEventListener) global.addEventListener("message", onWindowMessage);
         var f = $("selkies-fullscreen"), en = $("selkies-end");
         if (f) f.addEventListener("click", goFullscreen);
         var cp = $("selkies-capture");
@@ -759,7 +943,7 @@
     global.GuacSelkiesUI = { whenProbed: function () { return probed; }, connectPopoutApp: connectPopoutApp, init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
-                             _wording: wording, connectApp: connectApp, openApp: openApp, appOpenIn: appOpenIn, appPopoutName: appPopoutName, _takeHandoff: takeHandoff, stopSession: stopSession, currentApp: function () { return curApp; },
+                             _wording: wording, _onStreamClose: onStreamClose, _seed: function (o) { if (o.curApp !== undefined) curApp = o.curApp; if (o.active !== undefined) { isActive = !!o.active; intentional = !o.active; } }, _onTargetClosed: onTargetClosed, _onWindowMessage: onWindowMessage, whenBarSchema: loadBarSchema, mountAppBar: mountAppBar, unmountAppBar: unmountAppBar, appBar: function () { return bar; }, connectApp: connectApp, openApp: openApp, appOpenIn: appOpenIn, appPopoutName: appPopoutName, _takeHandoff: takeHandoff, stopSession: stopSession, currentApp: function () { return curApp; },
                              runningApps: function () { return probeInfo && probeInfo.apps ? probeInfo.apps : []; },
                              hostFacts: function () {
                                  var w = (probeInfo && probeInfo.app_wms) || {};

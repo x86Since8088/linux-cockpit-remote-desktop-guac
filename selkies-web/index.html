@@ -171,7 +171,23 @@
         };
     }
 
-    var api = { cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
+    // Client-side mute (the application bar's Mute button): the audio keeps streaming, this page just stops playing it. Every
+    // AudioContext the client makes is suspended while muted (and kept suspended if the client tries to resume it), <audio>/<video>
+    // elements are muted, and unmuting resumes them. Nothing about the session or the host changes.
+    function createMuter() {
+        var muted = false, ctxs = [];
+        return {
+            track: function (ctx) { ctxs.push(ctx); if (muted) { try { ctx.suspend(); } catch (e) { /* closed */ } } return ctx; },
+            set: function (on) {
+                muted = !!on;
+                ctxs.forEach(function (c) { try { if (muted) c.suspend(); else c.resume(); } catch (e) { /* closed */ } });
+                return muted;
+            },
+            muted: function () { return muted; }
+        };
+    }
+
+    var api = { createMuter: createMuter, cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
                 rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
@@ -212,6 +228,23 @@
             };
         }
     } catch (e) { /* no AudioWorklet here: nothing to patch */ }
+
+    var muter = createMuter();
+    try {
+        var NativeAC = window.AudioContext || window.webkitAudioContext;
+        if (NativeAC) {
+            var MutableAC = class extends NativeAC {
+                constructor(a, b) { super(a, b); muter.track(this); }
+                resume() { return muter.muted() ? Promise.resolve() : super.resume(); }
+            };
+            window.AudioContext = MutableAC;
+            if (window.webkitAudioContext) window.webkitAudioContext = MutableAC;
+        }
+    } catch (e) { /* no AudioContext: nothing to mute */ }
+    function setMuted(on) {
+        muter.set(on);
+        try { Array.prototype.forEach.call(document.querySelectorAll("audio,video"), function (el) { el.muted = !!on; }); } catch (e) { /* none */ }
+    }
 
     // ---- 2. the port, and the WebSocket replacement ------------------------------------------------
     var port = null, nextId = 1, sockets = {};
@@ -406,6 +439,7 @@
         var d = ev.data;
         if (!d || typeof d !== "object" || d.selkiesCapture !== nonce) return;
         if (d.cmd === "capture") capture(false);
+        else if (d.cmd === "mute") setMuted(d.on === true);
         else if (d.cmd === "release") releaseMouse();
         else if (d.cmd === "fullscreen") {
             capFullscreen = !!d.on;

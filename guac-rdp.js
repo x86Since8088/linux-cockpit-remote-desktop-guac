@@ -1453,6 +1453,20 @@
         return b;
     }
 
+    // The pop-out's control bar is a floating, movable hamburger (hamburger.js): #seatbar is its panel. Applies to every pop-out; the
+    // position is remembered per kind (a desktop or an application). Closing the panel gives the keyboard back to the stream.
+    var seatMenu = null;
+    function focusStream() {
+        var f = document.getElementById("selkies-frame");
+        try { if (f && f.focus) { f.focus(); return; } } catch (e) { /* no frame */ }
+        var d = $("display"); if (d && d.focus) { try { d.focus(); } catch (e) { /* not focusable */ } }
+    }
+    function makeSeatMenu(bar) {
+        if (!window.GuacHamburger) return null;
+        seatMenu = window.GuacHamburger.create({ win: window, doc: document, storage: window.localStorage, kind: POPOUT_APP ? "app" : "desktop", panel: bar, returnFocus: focusStream });
+        return seatMenu;
+    }
+
     function enterMonitorMode() {
         document.documentElement.classList.add("monitor");
         var m = location.hash.match(/monitor=(\d+)/);
@@ -1464,6 +1478,7 @@
         // so this pop-out can switch scenario and reconnect on its own.
         var bar = document.createElement("div"); bar.id = "seatbar";
         document.body.appendChild(bar);
+        makeSeatMenu(bar);
         var card = buildSessionCard();
         addSessionButton(bar, card);
         addFullscreenButton(bar);
@@ -1645,6 +1660,8 @@
         // Physical monitor picker live in the "Session..." modal.
         var bar = document.createElement("div"); bar.id = "seatbar";
         document.body.appendChild(bar);
+        makeSeatMenu(bar);
+        if (POPOUT_APP) { var abh = document.createElement("div"); abh.id = "appbar-host"; abh.className = "appbar-host"; bar.appendChild(abh); }   // appbar.js fills it
         var monWrap = document.createElement("div"); monWrap.className = "f"; monWrap.id = "seatmonwrap";
         var lbl = document.createElement("label"); lbl.htmlFor = "seatmon"; lbl.textContent = "Physical monitor";
         var sel = document.createElement("select"); sel.id = "seatmon"; seatMonSel = sel;
@@ -4382,6 +4399,9 @@
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
             idleToast: showActionToast,
             popoutApp: function () { return POPOUT_APP; },
+            appBarHost: function () { return POPOUT_APP ? $("appbar-host") : null; },          // the application bar lives in the pop-out's menu panel, nowhere else
+            showApps: function () { selectTab("tab-apps"); },
+            appToast: function (text) { showToast(text); },
             setSid: function (sid) {                            // the window now shows exactly this session: a refresh keeps it
                 if (!POPOUT_APP) return;
                 POPOUT_APP.sid = sid || null;
