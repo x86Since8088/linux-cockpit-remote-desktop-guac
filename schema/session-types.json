@@ -187,6 +187,15 @@
       "x-min": 1,
       "x-max": 10080,
       "x-error": "Enter whole minutes from 1 to 10080, or leave it empty to use the default."
+    },
+    "open_in": {
+      "title": "Open in",
+      "enum": [
+        "page",
+        "popout"
+      ],
+      "default": "page",
+      "description": "Where the Selkies session is shown: in this page, or in a window of its own. Applications default to a pop-out (schema/app-profile.json)."
     }
   },
   "required": [
@@ -222,7 +231,8 @@
     "keep",
     "tdisc",
     "tinput",
-    "tlife"
+    "tlife",
+    "open_in"
   ],
   "x-fields": {
     "target": {
@@ -479,6 +489,32 @@
       "base": {
         "visible": true
       }
+    },
+    "open_in": {
+      "id": "opt-openin",
+      "kind": "select",
+      "wrap": "openinwrap",
+      "optionLabels": {
+        "page": "This page",
+        "popout": "Pop-out window"
+      },
+      "base": {
+        "visible": false,
+        "requires": {
+          "visible": "selkies.installed"
+        },
+        "rules": [
+          {
+            "if": {
+              "target": "isolated",
+              "streaming": "selkies"
+            },
+            "then": {
+              "visible": true
+            }
+          }
+        ]
+      }
     }
   },
   "x-hint": {
@@ -488,6 +524,9 @@
     "noteId": "idlenote",
     "note": "Idle cleanup: {duration} after disconnect",
     "toast": "Your {label} desktop will be removed in {minutes} min. Reconnect to keep it.",
+    "appToast": "{label} will be removed in {minutes} min. Reconnect to keep it.",
+    "appInputToast": "No input for {idle} min; {label} will be removed in {minutes} min. Move the mouse to keep it.",
+    "appLifeToast": "{label} reaches its maximum lifetime in {minutes} min and will be removed.",
     "lost": " Everything in it is lost.",
     "reconnected": "Reconnected; the desktop had {minutes} min left.",
     "countdown": "removed in {minutes} min",

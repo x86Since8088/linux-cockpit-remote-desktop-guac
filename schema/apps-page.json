@@ -14,7 +14,7 @@
         "openEditor",
         "saveEditor",
         "launch",
-        "connectRunning",
+        "openInFor",
         "parseDesktopEntry",
         "profileFromEntry",
         "listInstalled",
@@ -102,6 +102,9 @@
     "clipboard": {
       "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/clipboard"
     },
+    "open_in": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/open_in"
+    },
     "keep": {
       "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/keep"
     },
@@ -130,6 +133,7 @@
     "scale",
     "audio",
     "clipboard",
+    "open_in",
     "keep",
     "tdisc",
     "tinput",
@@ -165,6 +169,7 @@
         "scale",
         "audio",
         "clipboard",
+        "open_in",
         "keep",
         "tdisc",
         "tinput",
@@ -506,6 +511,29 @@
       "path": "session.clipboard",
       "label": "Clipboard",
       "assist": "A check box.",
+      "manageEnabled": true,
+      "base": {
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ],
+        "visible": true
+      }
+    },
+    "open_in": {
+      "$ref": "edy-rdp:schema:session-types#/x-fields/open_in",
+      "id": "ap-openin",
+      "wrap": "ap-openin-wrap",
+      "noteId": "ap-openin-note",
+      "path": "session.open_in",
+      "label": "Open in",
+      "assist": "A drop-down (the Session window's). Applications open in a pop-out window unless you choose This page.",
       "manageEnabled": true,
       "base": {
         "rules": [

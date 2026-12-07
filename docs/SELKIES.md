@@ -261,6 +261,32 @@ account: Selkies still picks its X11 backend with that `WAYLAND_DISPLAY` set, an
 Selkies Xvfb (`xwininfo -root -tree`). Limit: a single-instance app (GApplication / D-Bus activated) that is ALREADY running on the
 physical desktop still opens there, because the session bus is shared on purpose (snap tracking, systemd scopes).
 
+**No desktop portals (1.17.1).** For This login, `run` and `run-app` also export `GDK_DEBUG=no-portals` (appended to an existing `GDK_DEBUG` with a comma),
+`GTK_USE_PORTAL=0` and `GIO_USE_PORTALS=0`. The user manager has no `DISPLAY`, so D-Bus activation of `xdg-desktop-portal-gtk`
+fails ("cannot open display:") and a GTK app then waits for the portal calls ("Cannot get portal org.freedesktop.host.portal.Registry /
+Inhibit version: Timeout was reached"); gnome-calculator needed over 25 s for its first window. GTK4's `gdk_display_should_use_portal()`
+returns false for `no-portals` before it probes or registers with a portal. We deliberately do NOT import `DISPLAY` into the user manager
+(`systemctl --user set-environment`, `dbus-update-activation-environment`): that would point the portals and every other activated service of the
+user's real session at the Selkies display.
+
+**Portals per mode, snap X access, companion activation environment (1.17.1).**
+- *This login*: no portals (above); the user manager is never given `DISPLAY`.
+- *Companion*: the account's user manager exists only for Selkies, so there the portals KEEP working (the snap file chooser goes through
+  them) and the `no-portals` variables are not set. Once Xvfb is up, `edy-rdp-selkies-start` imports `DISPLAY`, `XAUTHORITY`,
+  `XDG_SESSION_TYPE=x11`, `GDK_BACKEND=x11` and `QT_QPA_PLATFORM=xcb` with `systemctl --user import-environment` and
+  `dbus-update-activation-environment --systemd`, so xdg-desktop-portal(-gtk) and the D-Bus-activated gnome-terminal server start at once
+  instead of timing out after 120 s. `reap` removes them again (or hands them to the next running Selkies session of that account).
+  The activation environment holds ONE display: the desktop's if it runs, else the newest application's; a portal dialog of another
+  application may open on the other display (known limitation of one user manager shared by several sessions).
+- *Snap apps and the X cookie*: Selkies' Xvfb is started with `-auth $XDG_RUNTIME_DIR/Xauthority` (not configurable) and every child
+  inherits that `XAUTHORITY`. The snap AppArmor profiles do not allow that name (kernel log: `DENIED ... name="/run/user/1010/Xauthority"`
+  for libreoffice, audacity, cumulonimbus). They allow `owner /run/user/[0-9]*/xauth_* r,` (snapd's x11/desktop interface; read it in
+  `/var/lib/snapd/apparmor/profiles/snap.<snap>.<app>`). So every session (desktop and application, This login and companion) makes a 0600
+  copy `/run/user/<uid>/xauth_edy-rdp-selkies[-app-<id>]`, the application launcher points `XAUTHORITY` at it for its children, and
+  `xhost +SI:localuser:<user>` is added on that private display so apps the desktop panel starts need no cookie at all (`xhost` comes
+  from x11-xserver-utils; best effort). Both are removed with the session. Verified against a scratch Selkies: a client without a cookie
+  is refused before the grant and accepted after it.
+
 **Snap apps (1.13.8).** `selkies session` does not pass our `WAYLAND_DISPLAY` sentinel through to `selkies-desktop` (GDK_BACKEND and
 XDG_SESSION_TYPE do survive), so the sentinel alone protected nothing. The snapcraft gnome `desktop-launch` (LibreOffice snap) then defaulted to
 `wayland-0`, found the physical session's socket and exported `GDK_BACKEND=wayland`, `QT_QPA_PLATFORM=wayland-egl`, `WAYLAND_DISPLAY=wayland-0`,

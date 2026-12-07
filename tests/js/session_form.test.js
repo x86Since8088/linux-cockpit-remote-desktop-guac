@@ -304,3 +304,15 @@ test('snapshot: the Session window evaluates exactly as before the engine was ge
   const diff = Object.keys(want).filter((k) => snap[k] !== want[k]);
   assert.deepStrictEqual(diff, [], 'cases that changed: ' + diff.slice(0, 5).join(', '));
 });
+
+test('open_in (1.17.1): a Session window field for the Selkies desktop only, default "This page"', () => {
+  assert.deepStrictEqual(SCHEMA.properties.open_in.enum, ['page', 'popout']);
+  assert.strictEqual(SCHEMA.properties.open_in.default, 'page');
+  assert.deepStrictEqual(SCHEMA['x-fields'].open_in.optionLabels, { page: 'This page', popout: 'Pop-out window' });
+  assert.strictEqual(SCHEMA['x-fields'].open_in.id, 'opt-openin');
+  const vis = (target, streaming) => ev(target, streaming, 'usable').fields.open_in.visible;
+  assert.strictEqual(vis('isolated', 'selkies'), true);
+  assert.strictEqual(vis('isolated', 'guac'), false);
+  assert.strictEqual(vis('console', 'guac'), false);
+  assert.strictEqual(ev('isolated', 'selkies', 'absent').fields.open_in.visible, false, 'no Selkies installed: nothing to open');
+});

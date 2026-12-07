@@ -72,8 +72,14 @@ class SchemaFiles(unittest.TestCase):
                 node = (node.get("properties") or {}).get(part)
                 self.assertIsNotNone(node, "%s: path %s is not a profile property" % (n, f["path"]))
         # the session fields are the Session window's own, by $ref
-        for n in ("resolution", "scale", "audio", "clipboard", "keep", "tdisc", "tinput", "tlife"):
+        for n in ("resolution", "scale", "audio", "clipboard", "open_in", "keep", "tdisc", "tinput", "tlife"):
             self.assertIn("edy-rdp:schema:session-types", json.dumps(prof["properties"]["session"]["properties"][n]), n)
+
+    def test_open_in_defaults_pop_out_for_applications_and_this_page_for_desktops(self):
+        prof = SCHEMAS.profile["properties"]["session"]["properties"]["open_in"]
+        self.assertEqual(prof["default"], "popout")
+        self.assertEqual(schema_doc("session-types")["properties"]["open_in"]["default"], "page")
+        self.assertEqual(schema_doc("session-types")["properties"]["open_in"]["enum"], ["page", "popout"])
 
     def test_container_is_disabled_with_the_phase_a2_reason(self):
         page = schema_doc("apps-page")
@@ -231,6 +237,20 @@ class Launcher(unittest.TestCase):
         self.assertEqual(env["LANG"], "de_DE.UTF-8")
         self.assertEqual(env["EDY_RDP_SELKIES_APP"], "ff")
         self.assertEqual(base["LANG"], "C", "the caller's mapping is not changed")
+
+    def test_the_x_cookie_is_copied_where_the_snap_profiles_allow_it(self):
+        with tempfile.TemporaryDirectory() as rt:
+            src = os.path.join(rt, "Xauthority")
+            open(src, "w").write("COOKIE")
+            env = {"XAUTHORITY": src, "XDG_RUNTIME_DIR": rt}
+            dst = self.x.private_xauth(env, "gimp")
+            self.assertEqual(dst, os.path.join(rt, "xauth_edy-rdp-selkies-app-gimp"))   # /run/user/<uid>/xauth_* is in the snap rules
+            self.assertEqual(env["XAUTHORITY"], dst)
+            self.assertEqual(open(dst).read(), "COOKIE")
+            self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o600)
+            self.assertEqual(open(src).read(), "COOKIE", "the original stays")
+            self.assertIsNone(self.x.private_xauth({"XAUTHORITY": os.path.join(rt, "none"), "XDG_RUNTIME_DIR": rt}, "gimp"))
+            self.assertIsNone(self.x.private_xauth({"XDG_RUNTIME_DIR": rt}, "gimp"))
 
     def test_workdir_falls_back_to_home(self):
         self.assertEqual(self.x.workdir({"cwd": "/definitely/not/there"}), os.path.expanduser("~"))

@@ -235,21 +235,23 @@
     }
 
     // ---- launch ---------------------------------------------------------------------------------------
-    function connectRunning(it) {
-        var p = it.profile, s = sel();
-        status(fill(T["x-texts"].connecting, { name: p.name }));
-        if (env.showConnect) env.showConnect();
-        return s.connectApp({ resume: p.id, mode: (running[p.id] && running[p.id].mode) || p.runs_in }, { id: p.id, name: p.name, mode: p.runs_in });
-    }
+    function itemById(id) { for (var i = 0; i < items.length; i++) if (items[i].profile.id === id) return items[i]; return null; }
+    // where an application opens: its profile's session.open_in; a profile without the field (or one we do not know) = a pop-out window
+    function openInFor(id) { var it = itemById(id); return sel() && sel().appOpenIn ? sel().appOpenIn(it && it.profile) : "popout"; }
+    // Launch / "Running - Connect": ONE entry. A pop-out is opened here, synchronously, inside the click (before anything is awaited).
     function launch(it) {
         var p = it.profile, s = sel();
         if (!s || !s.usable()) { status(T["x-texts"].needSelkies, "err"); return Promise.resolve(); }
-        if (running[p.id]) return connectRunning(it);
-        status(fill(T["x-texts"].launching, { name: p.name }));
+        var run = running[p.id], mode = (run && run.mode) || p.runs_in, openIn = s.appOpenIn(p);
+        var req = run ? { resume: p.id, mode: mode } : it.source === "admin" ? { catalog: p.id, mode: p.runs_in } : { app: p, mode: p.runs_in };
+        var info = { id: p.id, name: p.name, mode: run ? mode : p.runs_in, session: p.session || {} };
+        status(fill(T["x-texts"][run ? "connecting" : "launching"], { name: p.name }));
+        if (openIn === "popout") {
+            return s.openApp(req, info, "popout").then(function (r) { if (r && r.popout) return refreshRunning().catch(function () {}); }, function () { /* reported */ });
+        }
         if (env.showConnect) env.showConnect();
-        if (env.applySession) env.applySession(p.session || {});
-        var req = it.source === "admin" ? { catalog: p.id, mode: p.runs_in } : { app: p, mode: p.runs_in };
-        return s.connectApp(req, { id: p.id, name: p.name, mode: p.runs_in }).then(function () { return refreshRunning(); }, function () { /* connectApp reported it */ });
+        if (!run && env.applySession) env.applySession(p.session || {});
+        return s.connectApp(req, info).then(function () { return run ? undefined : refreshRunning(); }, function () { /* connectApp reported it */ });
     }
 
     // ---- editor ---------------------------------------------------------------------------------------
@@ -437,9 +439,11 @@
         }, function (err) { status("The Applications page definition could not be loaded: " + (err && err.message ? err.message : err), "err"); });
     }
 
-    var api = { init: init, show: show, launch: launch, connectRunning: connectRunning, renderCatalog: renderCatalog, openEditor: openEditor, saveEditor: saveEditor,
+    var api = { init: init, show: show, launch: launch, openInFor: openInFor, renderCatalog: renderCatalog, openEditor: openEditor, saveEditor: saveEditor,
                 listInstalled: listInstalled, loadProfiles: loadProfiles, parseDesktopEntry: parseDesktopEntry, splitExec: splitExec, profileFromEntry: profileFromEntry,
                 isSnap: isSnap, iconNode: iconNode, slug: slug, uniqueId: uniqueId, iconCandidates: iconCandidates, parseBlocks: parseBlocks, SCAN: SCAN };
+    // test seam (tests/js/apps_ui.test.js): the module's private state without a Cockpit page
+    api._seed = function (o) { if (o.T) T = o.T; if (o.items) items = o.items; if (o.running) running = o.running; if (o.env) env = o.env; };
     global.GuacAppsUI = api;
     if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -364,9 +364,9 @@
                 now[k] = true; keep[k] = !!a.keep;
                 var left = typeof a.idle_left === "number" ? a.idle_left : null, d = left !== null && a.warn,
                     i = typeof a.input_left === "number" && a.input_warn, l = typeof a.life_left === "number" && a.life_warn;
-                show(k, d, d ? fill(T.toast, { label: lbl, minutes: minutes(left) }) : "", "Reconnect", function () { if (opts.reconnectApp) opts.reconnectApp(a); });
-                show(k + ":input", i, i ? fill(T.inputToast, { label: lbl, idle: Math.max(1, Math.floor((a.input_ttl - a.input_left) / 60)), minutes: minutes(a.input_left) }) : "", null, null);
-                show(k + ":life", l, l ? fill(T.lifeToast, { label: lbl, minutes: minutes(a.life_left) }) : "", null, null);
+                show(k, d, d ? fill(T.appToast || T.toast, { label: lbl, minutes: minutes(left) }) : "", "Reconnect", function () { if (opts.reconnectApp) opts.reconnectApp(a); });
+                show(k + ":input", i, i ? fill(T.appInputToast || T.inputToast, { label: lbl, idle: Math.max(1, Math.floor((a.input_ttl - a.input_left) / 60)), minutes: minutes(a.input_left) }) : "", null, null);
+                show(k + ":life", l, l ? fill(T.appLifeToast || T.lifeToast, { label: lbl, minutes: minutes(a.life_left) }) : "", null, null);
                 if (d || i || l) warning = true;
             });
             Object.keys(seenApps).forEach(function (k) { if (!now[k]) { show(k, false); show(k + ":input", false); show(k + ":life", false); } });

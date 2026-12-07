@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -1007,6 +1008,16 @@ class StartScriptUserSession(unittest.TestCase):
         r = self.run_phase("run", self.rt, EDY_RDP_SELKIES_BIN=self.fakebin)
         self.assertEqual(r.returncode, 3); self.assertIn("no user session bus", r.stderr)
 
+    def test_gdk_debug_no_portals_is_appended_to_an_existing_value(self):
+        d = os.path.join(self.rt, str(ME))
+        sk = socket.socket(socket.AF_UNIX); sk.bind(os.path.join(d, "bus"))
+        try:
+            r = self.run_phase("run", self.rt, EDY_RDP_SELKIES_BIN=self.fakebin, INVOCATION_ID="inv1", GDK_DEBUG="gl-disable")
+        finally:
+            sk.close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("GDK_DEBUG=gl-disable,no-portals", open(self.fakebin + ".environ").read().splitlines())
+
     def test_runs_selkies_on_the_real_bus_with_host_and_a_clean_display_environment(self):
         d = os.path.join(self.rt, str(ME))
         sk = socket.socket(socket.AF_UNIX); sk.bind(os.path.join(d, "bus"))
@@ -1024,6 +1035,7 @@ class StartScriptUserSession(unittest.TestCase):
         self.assertEqual(wl, ["WAYLAND_DISPLAY=%s/edy-rdp-selkies-no-wayland" % d])
         self.assertFalse(os.path.exists(os.path.join(d, "wayland-0")))
         self.assertIn("GDK_BACKEND=x11", env); self.assertIn("QT_QPA_PLATFORM=xcb", env); self.assertIn("XDG_SESSION_TYPE=x11", env)
+        self.assertIn("GDK_DEBUG=no-portals", env); self.assertIn("GTK_USE_PORTAL=0", env); self.assertIn("GIO_USE_PORTALS=0", env)
         self.assertTrue([l for l in env if l.startswith("XDG_DATA_DIRS=")][0].startswith("XDG_DATA_DIRS=/usr/share/edy-rdp/selkies-desktop:"))
         args = open(self.fakebin + ".args").read()
         self.assertIn("session --host --desktop", args)
@@ -1087,7 +1099,7 @@ class StartScriptApp(unittest.TestCase):
         self.assertIn("EDY_RDP_SELKIES_APP_FILE=%s/%d-app-gimp.json" % (self.secret, ME), env)
         self.assertIn("EDY_RDP_SELKIES_APP_WM=selkies", env)
         self.assertFalse([l for l in env if l.startswith("DISPLAY=")])
-        for need in ("GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb", "XDG_SESSION_TYPE=x11"):
+        for need in ("GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb", "XDG_SESSION_TYPE=x11", "GDK_DEBUG=no-portals", "GTK_USE_PORTAL=0", "GIO_USE_PORTALS=0"):
             self.assertIn(need, env)                           # the same X11-only environment as the desktop
         self.assertFalse([l for l in env if "gimp" in l and "/usr/bin/gimp" in l], "the command is not in the environment")
         self.assertFalse(os.path.exists(os.path.join(self.d, "edy-rdp-selkies.sock")), "the desktop's socket name is not used")
@@ -1132,6 +1144,120 @@ class StartScriptApp(unittest.TestCase):
         self.assertIn("selkies/edy_rdp_apps.py:edy_rdp_apps.py", inst)
 
 
+class StartScriptX11AndPortals(unittest.TestCase):
+    """Snap-readable X cookie copy, the xhost grant, the companion's activation environment and the portal policy (1.17.1)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = os.path.join(here, "edy-rdp-selkies-start.sh")
+
+    def setUp(self):
+        self.t = tempfile.mkdtemp()
+        self.rt = os.path.join(self.t, "rt"); self.d = os.path.join(self.rt, str(ME))
+        os.makedirs(self.d, mode=0o700)
+        self.secret = os.path.join(self.t, "secret"); os.makedirs(self.secret)
+        for n in ("%d.pw" % ME, "%d-app-gimp.pw" % ME, "%d-app-gimp.json" % ME):
+            open(os.path.join(self.secret, n), "w").write("x")
+        self.bin = os.path.join(self.t, "bin"); os.makedirs(self.bin)
+        self.log = os.path.join(self.t, "calls.log")
+        for name in ("xhost", "systemctl", "dbus-update-activation-environment"):   # recorders: name, args, and the DISPLAY/XAUTHORITY seen
+            f = os.path.join(self.bin, name)
+            open(f, "w").write('#!/bin/sh\necho "%s $* DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY" >> "%s"\n' % (name, self.log))
+            os.chmod(f, 0o755)
+        open(os.path.join(self.d, "Xauthority"), "w").write("COOKIE")
+        self.comp = os.path.join(self.t, "companions")
+        self.fakebin = os.path.join(self.t, "fake-selkies")
+        open(self.fakebin, "w").write("#!/bin/sh\nenv > \"$0.environ\"\n")
+        os.chmod(self.fakebin, 0o755)
+        self.bus = socket.socket(socket.AF_UNIX); self.bus.bind(os.path.join(self.d, "bus")); self.addCleanup(self.bus.close)
+        self.procs = []
+        self.addCleanup(lambda: [p.kill() for p in self.procs])
+
+    def companion(self, yes):
+        open(self.comp, "w").write("%d %d bob-selkies\n" % (ME + 1, ME) if yes else "%d %d bob-selkies\n" % (ME, ME + 1))
+
+    def x_server(self, display=":7", inv="inv-x11"):
+        p = subprocess.Popen(["sleep", "60"], env=dict(os.environ, EDY_RDP_SELKIES_INVOCATION=inv, DISPLAY=display,
+                                                       XAUTHORITY=os.path.join(self.d, "Xauthority")))
+        self.procs.append(p); return p
+
+    def run_phase(self, phase, *args, **env):
+        e = dict(os.environ, EDY_RDP_SELKIES_RUNTIME_ROOT=self.rt, EDY_RDP_SELKIES_SECRET_DIR=self.secret, XDG_RUNTIME_DIR=self.d,
+                 EDY_RDP_COMPANIONS_FILE=self.comp, EDY_RDP_SELKIES_X11_WAIT="3", EDY_RDP_SELKIES_BIN=self.fakebin,
+                 PATH=self.bin + ":" + os.environ["PATH"], **env)
+        return subprocess.run(["bash", self.script, phase, str(ME)] + list(args), capture_output=True, text=True, env=e, timeout=30)
+
+    def calls(self):
+        return open(self.log).read().splitlines() if os.path.exists(self.log) else []
+
+    def test_login_desktop_gets_a_private_cookie_copy_and_xhost_but_never_the_activation_environment(self):
+        self.companion(False); self.x_server()
+        r = self.run_phase("x11-session", "0", INVOCATION_ID="inv-x11")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        copy = os.path.join(self.d, "xauth_edy-rdp-selkies")                # matches the snaps' /run/user/*/xauth_* rule
+        self.assertEqual(open(copy).read(), "COOKIE")
+        self.assertEqual(stat.S_IMODE(os.stat(copy).st_mode), 0o600)
+        self.assertEqual(open(os.path.join(self.d, "Xauthority")).read(), "COOKIE")        # the original is not touched
+        self.assertTrue(any(c.startswith("xhost +SI:localuser:") and "DISPLAY=:7" in c for c in self.calls()), self.calls())
+        self.assertFalse([c for c in self.calls() if c.startswith(("systemctl", "dbus-update"))], "This login: never imported")
+
+    def test_companion_desktop_imports_display_and_the_snap_readable_cookie(self):
+        self.companion(True); self.x_server(":9")
+        self.assertEqual(self.run_phase("x11-session", "0", INVOCATION_ID="inv-x11").returncode, 0)
+        c = self.calls()
+        copy = os.path.join(self.d, "xauth_edy-rdp-selkies")
+        imp = [x for x in c if x.startswith("systemctl --user import-environment")]
+        self.assertEqual(len(imp), 1, c)
+        self.assertIn("DISPLAY XAUTHORITY XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM", imp[0])
+        self.assertIn("DISPLAY=:9 XAUTHORITY=" + copy, imp[0])
+        self.assertTrue([x for x in c if x.startswith("dbus-update-activation-environment --systemd DISPLAY XAUTHORITY")], c)
+
+    def test_companion_app_does_not_take_the_display_from_a_running_desktop_but_does_when_alone(self):
+        self.companion(True); self.x_server(":11", "inv-app")
+        open(os.path.join(self.d, "edy-rdp-selkies-x11"), "w").write("DISPLAY=:5\nXAUTHORITY=/x\n")     # the desktop is running
+        self.assertEqual(self.run_phase("x11-session-app", "gimp", "0", INVOCATION_ID="inv-app").returncode, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.d, "xauth_edy-rdp-selkies-app-gimp")))
+        self.assertFalse([x for x in self.calls() if x.startswith("systemctl --user import")], "desktop wins")
+        os.unlink(os.path.join(self.d, "edy-rdp-selkies-x11"))
+        self.assertEqual(self.run_phase("x11-session-app", "gimp", "0", INVOCATION_ID="inv-app").returncode, 0)
+        self.assertTrue([x for x in self.calls() if x.startswith("systemctl --user import") and "DISPLAY=:11" in x], "alone: the newest app")
+
+    def test_reap_removes_the_copy_and_clears_or_hands_on_the_activation_environment(self):
+        self.companion(True)
+        copy = os.path.join(self.d, "xauth_edy-rdp-selkies-app-gimp"); rec = os.path.join(self.d, "edy-rdp-selkies-x11-app-gimp")
+        open(copy, "w").write("c"); open(rec, "w").write("DISPLAY=:11\nXAUTHORITY=%s\n" % copy)
+        sc = os.path.join(self.bin, "systemctl")                      # show-environment answers with this app's display
+        open(sc, "w").write('#!/bin/sh\necho "systemctl $*" >> "%s"\n[ "$2" = show-environment ] && echo DISPLAY=:11\nexit 0\n' % self.log)
+        r = self.run_phase("reap-app", "gimp", INVOCATION_ID="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(copy) or os.path.exists(rec))
+        self.assertTrue([x for x in self.calls() if x.startswith("systemctl --user unset-environment DISPLAY XAUTHORITY")], self.calls())
+        # another application still runs: the environment is handed to it instead of being cleared
+        open(self.log, "w").close()
+        open(copy, "w").write("c"); open(rec, "w").write("DISPLAY=:11\nXAUTHORITY=%s\n" % copy)
+        other = os.path.join(self.d, "edy-rdp-selkies-x11-app-calc"); open(other, "w").write("DISPLAY=:12\nXAUTHORITY=/y\n")
+        self.assertEqual(self.run_phase("reap-app", "gimp", INVOCATION_ID="").returncode, 0)
+        self.assertTrue([x for x in self.calls() if x.startswith("dbus-update-activation-environment --systemd") and "DISPLAY=:12 XAUTHORITY=/y" in x], self.calls())
+
+    def _env(self, phase, *args):
+        sk = os.path.join(self.d, "bus")
+        r = self.run_phase(phase, *args, INVOCATION_ID="inv-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return open(self.fakebin + ".environ").read().splitlines()
+
+    def test_portals_are_off_for_this_login_and_kept_for_the_companion(self):
+        for phase, args in (("run", ()), ("run-app", ("gimp",))):
+            self.companion(False)
+            env = self._env(phase, *args)
+            self.assertIn("GDK_DEBUG=no-portals", env); self.assertIn("GTK_USE_PORTAL=0", env)
+            self.companion(True)
+            env = self._env(phase, *args)
+            self.assertFalse([l for l in env if l.startswith(("GDK_DEBUG=", "GTK_USE_PORTAL=", "GIO_USE_PORTALS="))], env)
+
+    def test_the_only_importer_is_behind_the_companion_test(self):
+        code = "\n".join(l for l in open(self.script).read().splitlines() if not l.lstrip().startswith("#"))
+        a = code.index("    if is_companion; then\n        if [[ -n \"$app\" && -f"); self.assertIn("x11_apply_activation_env", code[a:a + 400])
+        self.assertEqual(code.count("x11_apply_activation_env \""), 2)     # x11_session (companion branch) and x11_reap (companion-only, after is_companion || return)
+
+
 class DesktopIsolationAndLogoff(unittest.TestCase):
     """The desktop stays on its X display; the "Log off remote desktop" helper ends only the caller's own session."""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -1145,6 +1271,9 @@ class DesktopIsolationAndLogoff(unittest.TestCase):
         for v in ("GDK_BACKEND=x11", "QT_QPA_PLATFORM=xcb", "SDL_VIDEODRIVER=x11", "MOZ_ENABLE_WAYLAND=0",
                   "ELECTRON_OZONE_PLATFORM_HINT=x11", "CLUTTER_BACKEND=x11", "XDG_SESSION_TYPE=x11"):
             self.assertIn(v, code)
+        self.assertIn('export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}no-portals" GTK_USE_PORTAL=0 GIO_USE_PORTALS=0', code)   # appended, not replaced
+        run = code[code.index("  run|run-app)"):]                                   # the run phase itself never touches the user manager's environment
+        self.assertNotRegex(run, r"set-environment|import-environment|dbus-update-activation-environment")
         self.assertIn("export DISABLE_WAYLAND=1", code)          # snap desktop-launch skips its wayland-0 override
         self.assertRegex(code, r'export WAYLAND_DISPLAY="\$nowl"')
         self.assertIn('nowl="$rt/edy-rdp-selkies-no-wayland"', code)

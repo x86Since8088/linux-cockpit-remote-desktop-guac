@@ -14,6 +14,7 @@ const SELKIES = {
   usable: { 'selkies.installed': true, 'selkies.usable': true, 'selkies.why': '', 'selkies.whyShort': '' }
 };
 function product(lists) { return lists.reduce((acc, l) => acc.flatMap((a) => l.map((x) => a.concat([x]))), [[]]); }
+// open_in (1.17.1) is left out of the hash: it is checked on its own in session_form.test.js; the snapshot pins every other field.
 function snapshot(evaluate) {
   const out = {};
   const B = [false, true];
@@ -24,7 +25,7 @@ function snapshot(evaluate) {
                     resolution: 'window', scale: 'fit', clipboard: false, audio: false, xmouse: true, trace: false, keep: false, tdisc: '', tinput: '', tlife: '' };
     const m = evaluate(SCHEMA, state, facts, {});
     const f = {};
-    Object.keys(m.fields).forEach((n) => { const x = m.fields[n]; f[n] = { visible: x.visible, applies: x.applies, enabled: x.enabled, reason: x.reason, note: x.note, value: x.value, options: x.options }; });
+    Object.keys(m.fields).filter((n) => n !== 'open_in').forEach((n) => { const x = m.fields[n]; f[n] = { visible: x.visible, applies: x.applies, enabled: x.enabled, reason: x.reason, note: x.note, value: x.value, options: x.options }; });
     out[c.join('/')] = crypto.createHash('sha256').update(JSON.stringify({ hint: m.hint, fields: f })).digest('hex').slice(0, 20);
   });
   return out;

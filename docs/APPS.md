@@ -135,3 +135,17 @@ in `assist`. `tests/js/apps_ui.test.js` and `tests/apps_test.py` fail if the ord
   application carry `app`, `app_name`, `app_icon`.
 - Nothing listens on TCP; each instance has its own unix socket. No CSP is loosened (icons are read as files and shown as `data:` images).
 - Not in A1: containers (A2), per-user application policy, application-specific audio routing beyond the per-session sink.
+
+
+## Where an application opens: the `open_in` session field (1.17.1)
+
+`session.open_in` (`page` | `popout`, the Session window's own field; labels "This page" / "Pop-out window"). **Applications default to `popout`**; a profile
+saved without the field means `popout`; set `page` to embed the application in the Connect tab as in 1.17.0. The Session window's value for a desktop defaults
+to `page`.
+
+For `popout`, Launch, "Running - Connect", Active Sessions Connect and the idle toast's Reconnect all go through `GuacSelkiesUI.openApp`: `window.open` is
+called synchronously in the click (a pop-up blocker only allows that) with the window name `edy-rdp-app-<id>`, so a second click focuses the same window. The
+URL is `#seat&target=isolated&stream=selkies&app=<id>&appmode=<mode>&appname=<name>&go=1`; the window issues its own key and starts the application (a launch
+reads the request the opener left in `localStorage` key `edy-rdp-app-launch-<id>`, valid one minute, removed when read) or re-attaches to the running one.
+It never shows the Session modal and a refresh reconnects to the same application. If the browser blocks the window, the Applications tab and a toast say so
+and offer **Open window** (a fresh click). Closing the window only disconnects; the application keeps running under its timers and Keep Running.
