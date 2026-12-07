@@ -2878,7 +2878,7 @@ APPX = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(APPX)
 
 
-class FakeRun:
+class FakeLauncher:
     """What the launcher's AppRun answers over the control socket, recorded."""
     def __init__(self):
         self.calls = []
@@ -2911,7 +2911,7 @@ class AppBar(unittest.TestCase):
             sock_dir=os.path.join(self.tmp, "run"), max_upload=100000, idle_ttls={"login": 900.0, "companion": 900.0})
         self.alive.add(BR1)
         self.pub = self.b.start(ME, None, None, profile=dict(json.loads(json.dumps(self.PROF))))["public"]
-        self.run = FakeRun()
+        self.run = FakeLauncher()
         self.ring = CT.LogRing(None)
         self.srv = CT.Server(CT.ctl_path(self.rt, "gimp"), APPX.make_handler(self.run, self.ring, self.work, 100000), (ME,)).start()
         self.addCleanup(self.srv.stop)
