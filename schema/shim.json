@@ -7,8 +7,7 @@
   "additionalProperties": false,
   "required": [
     "id",
-    "title",
-    "steps"
+    "title"
   ],
   "x-refs": [
     {
@@ -154,11 +153,32 @@
               "minLength": 1,
               "maxLength": 256,
               "pattern": "^[^\\u0000]*$"
+            },
+            "cmdline_globs": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[^\\u0000]*$"
+              },
+              "description": "Globs on the first three words of the command line (the program, the script or subcommand it runs), readable without ptrace rights."
+            },
+            "cgroup_globs": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[^\\u0000]*$"
+              },
+              "description": "Globs on the process's cgroup path (world readable), e.g. *snap.steam.* for every process of the Steam snap."
             }
           },
           "required": [
-            "uid",
-            "exe_glob"
+            "uid"
           ]
         },
         "message": {
@@ -166,13 +186,20 @@
           "minLength": 1,
           "maxLength": 300,
           "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "hold": {
+          "$ref": "#/$defs/id",
+          "description": "This shim HOLDS the named lock for the owner for as long as its root apply is active (the mount made, cleanup not yet run): the root unit writes a root-only record that the broker checks. Independent of any running process."
+        },
+        "held_by": {
+          "$ref": "#/$defs/id",
+          "description": "Refuse to launch while the named lock is held for this owner (by a `hold` of another shim)."
         }
       },
       "required": [
-        "process",
         "message"
       ],
-      "description": "Refuse to launch while a matching process runs (the same profile in use elsewhere)."
+      "description": "Refuse to launch while a matching process runs or a named lock is held (the same profile in use elsewhere). At least one of process / held_by is required (checked by the engine). A shim with a lock may have no steps (a lock-only shim)."
     },
     "steps": {
       "type": "array",

@@ -1008,6 +1008,43 @@ class LockFile:
             os.close(self.fd)
 
 
+HOLD_DIR = "shim-holds"
+
+
+def write_hold(secret_dir, name, ctx, tag, sid):
+    """Record that shim `sid` holds lock `name` for the owner: secret_dir/shim-holds/<name>.<owner_uid>.<tag>.hold, root-only (dir 0700,
+    file 0600). The broker's lock check (Probe.holds) reads it and trusts it only when owner and mode say root wrote it."""
+    d = os.path.join(secret_dir, HOLD_DIR)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    path = os.path.join(d, "%s.%d.%s.hold" % (name, ctx.owner_uid, tag))
+    tmp = path + ".new"
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"v": 1, "name": name, "owner_uid": ctx.owner_uid, "run_uid": ctx.run_uid, "tag": tag, "shim": sid}, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def release_holds(secret_dir, tag):
+    """Remove every hold record of this tag (the end of cleanup: the mount is gone)."""
+    d = os.path.join(secret_dir, HOLD_DIR)
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for n in names:
+        if n.endswith(".%s.hold" % tag):
+            try:
+                os.unlink(os.path.join(d, n))
+            except OSError:
+                pass
+
+
 def parse_tag(tag):
     m = TAG_RE.match(tag or "") if isinstance(tag, str) else None
     if not m:
@@ -1070,10 +1107,14 @@ def apply_root(tag, secret_dir, shims, mapping, ops, probe=None, getpwuid=pwd.ge
             sh = by[sid]["shim"]
             if sh.get("lock"):
                 locks.append(LockFile(lock_dir or os.path.join(secret_dir, "shim-locks"), "%s-%d.lock" % (sid, ctx.owner_uid)))
-                why = S.check_lock(sh, ctx, probe or S.Probe())
+                why = S.check_lock(sh, ctx, probe or S.Probe(holds_dir=os.path.join(secret_dir, HOLD_DIR), trusted_uid=plan_owner))
                 if why:
                     return 3, {"ok": False, "reason": "locked", "shim": sid, "message": why}
         state.save()
+        for sid in ids:                                   # the lock is held from before the first step until cleanup has run
+            hold = (by[sid]["shim"].get("lock") or {}).get("hold")
+            if hold:
+                write_hold(secret_dir, hold, ctx, tag, sid)
         for sid in ids:
             sh = by[sid]["shim"]
             for verb, params in S.steps_of(sh, "steps", "root", session=ctx.session):
@@ -1098,6 +1139,7 @@ def cleanup_root(tag, secret_dir, shims, mapping, ops, getpwuid=pwd.getpwuid, sh
     parse_tag(tag)
     state = state or RootState.load(os.path.join(secret_dir, "shim-state"), tag)
     if state is None:
+        release_holds(secret_dir, tag)
         return 0
     if ctx is None:
         c = state.data.get("ctx") or {}
@@ -1106,7 +1148,7 @@ def cleanup_root(tag, secret_dir, shims, mapping, ops, getpwuid=pwd.getpwuid, sh
             ctx.app = c.get("app") or {}
         except (KeyError, S.ShimError) as e:
             log.warning("cleanup %s: cannot rebuild the context: %s", tag, e)
-            return 1
+            return 1                                      # the hold stays: we cannot say the mount is gone
     rc = 0
     for sid in reversed(state.data.get("shims", [])):
         sh = shims.get(sid)
@@ -1123,6 +1165,7 @@ def cleanup_root(tag, secret_dir, shims, mapping, ops, getpwuid=pwd.getpwuid, sh
                 log.warning("cleanup %s %s: %s", sid, verb, e)
                 rc = 1
     unmount_recorded(state, ctx, ops)                     # whatever is still recorded
+    release_holds(secret_dir, tag)                        # only now: the mount is gone, the lock is free
     try:
         os.unlink(state.path)
     except OSError:

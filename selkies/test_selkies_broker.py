@@ -2490,13 +2490,41 @@ class Applications(unittest.TestCase):
         self.assertEqual((bad["ok"], bad["reason"]), (False, "bad-shim"))
         self.assertEqual(b.shims_for(ME, "container", profile=None), {"ok": True, "shims": []})
 
+    def test_a_login_steam_start_is_refused_while_the_companion_holds_the_steam_lock(self):
+        b, sysd, clock, lines, alive = self.mk()
+        b.cfg.secret_dir = tempfile.mkdtemp()
+        os.chmod(b.cfg.secret_dir, 0o700)
+        alive.add(BR1)
+        steam = self.prof(id="steam", name="Steam", command=["/snap/bin/steam"])
+        holds = os.path.join(b.cfg.secret_dir, "shim-holds")
+        # no hold: the launch goes ahead; a gimp launch is never looked at
+        ok = b.start(ME, None, None, profile=steam)
+        if ok.get("reason") == "shim-locked":
+            self.fail(ok)
+        self.assertTrue(ok["ok"], ok)
+        b2, sysd2, _, lines2, alive2 = self.mk()
+        b2.cfg.secret_dir = b.cfg.secret_dir
+        alive2.add(BR1)
+        os.makedirs(holds, mode=0o700)
+        with open(os.path.join(holds, "steam.%d.%d-app-steam.hold" % (ME, ME + 1)), "w") as fh:
+            json.dump({"v": 1, "name": "steam", "owner_uid": ME, "tag": "x"}, fh)
+        os.chmod(os.path.join(holds, "steam.%d.%d-app-steam.hold" % (ME, ME + 1)), 0o600)
+        r = b2.start(ME, None, None, profile=steam)
+        self.assertEqual((r["ok"], r["error"], r["reason"], r["shim"]), (False, "unavailable", "shim-locked", "steam-owner-lock"), r)
+        self.assertEqual(r["message"], "Steam is running in your Separate account; close it there first.")
+        self.assertEqual(sysd2.specs, {})
+        self.assertTrue(b2.start(ME, None, None, profile=self.prof())["ok"], "a non-Steam application is not affected")
+        for n in os.listdir(holds):
+            os.unlink(os.path.join(holds, n))                                  # cleanup ran
+        self.assertTrue(b2.start(ME, None, None, profile=steam)["ok"])
+
     def test_the_shims_report_names_every_file_and_its_validation_result(self):
         b, sysd, clock, lines, alive = self.mk()
         r = b.shims_report(ME)
         self.assertTrue(r["ok"] and r["engine"] and r["yaml"], r)
         self.assertEqual(sorted(f["id"] for f in r["files"] if f["source"] == "shipped"),
                          sorted(["x11-env", "no-portals-login", "snap-xauth", "companion-activation-env", "firefox-selkies-profile", "hide-gnome-settings",
-                                 "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library"]))
+                                 "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library", "steam-owner-lock"]))
         self.assertTrue(all(f["ok"] for f in r["files"]), [f for f in r["files"] if not f["ok"]])
         self.assertEqual(b.shims_report(0)["ok"], False)         # uid 0 is outside the login range: the uniform refusal
 

@@ -1,0 +1,16 @@
+# edy-rdp:schema shim
+# The other direction of the Steam lock. steam-companion-profile (and its sync fallback) HOLD the lock "steam" for the owner while the
+# Separate account's Steam uses the owner's profile (idmapped mount active, or the copy taken, until cleanup). A Steam app launched in the
+# owner's own login through us is refused while that lock is held. Lock-only: no steps, not user-toggleable, always on.
+# Not covered, and not coverable from here: the owner starting Steam on the PHYSICAL desktop (not launched through us). There Steam's own
+# single-instance behaviour applies, and the Separate account's launch is refused while the owner's Steam processes run.
+id: steam-owner-lock
+title: Steam cannot start in your login while the Separate account's Steam uses your profile
+order: 190
+user_toggle: false
+match:
+  app: {snap: steam}
+  runs_in: [login]
+lock:
+  held_by: steam
+  message: "Steam is running in your Separate account; close it there first."
