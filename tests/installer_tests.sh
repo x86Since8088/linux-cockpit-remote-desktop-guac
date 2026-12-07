@@ -630,6 +630,20 @@ pulse_bind_reentrant_read_does_not_delete_its_own_resolution() {
     return $bad
 }
 
+# Every deploy that installs the payload creates the tmpfiles.d entries, not only --with-units: a plain --with-selkies deploy left
+# /run/edy-rdp/headless and /run/edy-rdp/waylandvnc missing (1.18.1). Checked against deploy.sh's source: the call sits after the
+# installed install.sh (which copies the tmpfiles.d file), outside the --with-units block, and is `|| true`.
+deploy_creates_tmpfiles_on_every_deploy() {
+    local f="$SRC/deploy.sh" inst tmp units bad=0
+    inst="$(grep -n 'DESTDIR="\$D" "\$ROOT_D/payload/install.sh"' "$f" | head -n1 | cut -d: -f1)"
+    tmp="$(grep -n 'systemd-tmpfiles --create /usr/lib/tmpfiles.d/edy-rdp.conf || true' "$f" | head -n1 | cut -d: -f1)"
+    units="$(grep -n 'if ((WITH_UNITS)) && \[\[ -z "\$D" \]\]; then' "$f" | head -n1 | cut -d: -f1)"
+    [[ -n "$inst" && -n "$tmp" && -n "$units" ]] || { echo "cannot find the install.sh call ($inst), tmpfiles call ($tmp) or --with-units block ($units)"; return 1; }
+    (( tmp > inst )) || { echo "tmpfiles --create (line $tmp) must come after the installed install.sh (line $inst)"; bad=1; }
+    (( tmp < units )) || { echo "the first tmpfiles --create (line $tmp) is still inside/after the --with-units block (line $units)"; bad=1; }
+    return $bad
+}
+
 # 10c. deploy.sh itself, STAGED, end to end: copy, alias swap, the installed
 #      install.sh placing .env and linking, then --verify. Nothing had run this
 #      path to completion anywhere but a host with a masking job wrapper (I41).
@@ -948,6 +962,7 @@ for t in installer_staged_install_completes \
          pulse_bind_auto_resolves_source_preview \
          pulse_bind_reentrant_read_does_not_delete_its_own_resolution \
          deploy_staged_completes_and_verifies \
+         deploy_creates_tmpfiles_on_every_deploy \
          deploy_refuses_stale_env_before_swap \
          deploy_keeps_newest_previous_payload \
          shell_syntax \

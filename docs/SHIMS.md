@@ -106,30 +106,22 @@ Owner request: the Separate account's Steam must use the OWNER's Steam profile (
   backup is kept as `libraryfolders.vdf.edy-rdp-backup`; a file that does not parse is left alone). **Game data is never moved.** Needs the
   `steam:removable-media` plug (the snap cannot see `/mnt` otherwise).
 
-### The snap-namespace question (UNVERIFIED on a real Steam; check before relying on it)
+### The snap namespace (checked, 1.18.2)
 
-The mount is made in the host's mount namespace. A snap runs in its own mount namespace (`snap-confine`), created from the host's when the
-snap's first process starts. A mount made BEFORE that is inherited; one made after only propagates if the snap namespace is a slave of the
-host's (it normally is: snapd sets `rslave` propagation on the host root). The shim is applied before the application starts, so the order is
-the favourable one, but a Steam snap namespace that is already alive (from an earlier session of the same account) was cloned earlier, and
-may or may not see a mount made later. Verify on the machine:
+A snap runs in its own mount namespace, created once by `snap-confine` and kept in `/run/snapd/ns/<snap>.mnt`. In snapd's
+`cmd/snap-confine/mount-support.c` the new namespace first makes `/` recursively SHARED ("propagation events will be shared with the main
+mount namespace"), binds the host directories (`/home` among them) into the scratch root and marks each non-bidirectional bind `MS_REC|MS_SLAVE`
+("mount events will only propagate inwards"), and makes the old root under `/var/lib/snapd/hostfs` recursively slave. So the snap's `/home`
+is a slave of the host's root mount (`master:1` in its mountinfo) and a mount made on the host later, under `/home`, appears inside the
+namespace. Verified on edt1 against the live `steam.mnt`: a tmpfs, a new-API bind and a new-API idmapped bind mounted under `/home` after the
+namespace existed were all visible inside it (the idmapped one with the mapped uid). No namespace discard or `nsenter` mount is needed, and
+none is implemented (discarding it would kill a running Steam of any user). A `findmnt` taken inside the namespace AFTER the session ended
+shows only `/home`, because the unmount propagates the same way: look while Steam is running.
 
 ```sh
-# 1. what the engine would do for this owner, nothing is changed
-edy-rdp-selkies-shim check --owner-uid <owner-uid> --exec steam --snap steam
-# 2. start Steam from the Applications tab in the Separate account, then, as root, look INSIDE the snap's namespace
-sudo nsenter --mount=/run/snapd/ns/steam.mnt ls -la /home/<companion>/snap/steam/common/.local/share/Steam | head
-sudo nsenter --mount=/run/snapd/ns/steam.mnt findmnt -T /home/<companion>/snap/steam/common/.local/share/Steam
-# 3. the host's view, and the mount's id mapping
-findmnt -T /home/<companion>/snap/steam/common/.local/share/Steam
-stat -c '%U %n' /home/<companion>/snap/steam/common/.local/share/Steam/config   # owner of the files as the Separate account sees them
-# 4. if the snap namespace did not see it: end the session and discard the stale namespace, then start Steam again
-sudo snap stop steam; sudo umount /run/snapd/ns/steam.mnt 2>/dev/null; sudo rm -f /run/snapd/ns/steam.mnt /run/snapd/ns/snap.steam.fstab
+edy-rdp-selkies-shim check --owner-uid <owner-uid> --exec steam --snap steam      # what the engine would do, changes nothing
+sudo nsenter --mount=/run/snapd/ns/steam.mnt findmnt -R /home/<companion>/snap/steam/common/.local/share/Steam
 ```
-
-If step 2 shows the files with the Separate account as owner, it works. If the mount is missing in step 2 but present in step 3, the stale
-namespace is the cause (step 4, or have the shim refuse to launch while `/run/snapd/ns/steam.mnt` exists and is older than the session: a
-follow-up, not built).
 
 ## The command-line dry run
 

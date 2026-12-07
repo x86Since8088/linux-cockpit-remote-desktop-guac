@@ -732,6 +732,10 @@ do_deploy() {
     step "running the INSTALLED install.sh (not this checkout copy)"
     DESTDIR="$D" "$ROOT_D/payload/install.sh"
 
+    # EVERY deploy creates the tmpfiles.d entries (install.sh has just copied the file): a plain `--with-selkies` deploy never reached the
+    # --with-units block below, so a new /run/edy-rdp/... entry stayed missing until someone ran this by hand. Same `|| true` as there.
+    [[ -z "$D" ]] && { systemd-tmpfiles --create /usr/lib/tmpfiles.d/edy-rdp.conf || true; }
+
     # AFTER install.sh, not beside create_users() above - see ensure_shadow_group()'s
     # own comment for why this one has to read the FINAL, reconciled .env.
     ((WITH_USERS)) && { step "shadow group"; ensure_shadow_group; }

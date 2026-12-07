@@ -620,6 +620,77 @@ class IdmapMount(unittest.TestCase):
 
 
 # ===================================================================================================================
+class BrokerReadsWhatTheUnitWrites(unittest.TestCase):
+    """1.18.2: the broker reported `shim-failed` although the unit had succeeded. Both ends are REAL here: the broker's `_shim_apply`
+    runs, its `systemctl start` is answered by the real `cmd_root` of edy-rdp-selkies-shim (result-writing code included), only the
+    kernel mount calls and the account database are stand-ins."""
+    TAG = "1102-app-steam"
+
+    def setUp(self):
+        import importlib.util
+        import edy_rdp_selkies_broker as B
+        self.B = B
+        self.w = World(self)
+        os.makedirs(os.path.join(self.w.owner_home, "snap/steam/common/.local/share/Steam"))
+        spec = importlib.util.spec_from_file_location("shimcli", os.path.join(ROOT, "selkies", "edy-rdp-selkies-shim.py"))
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+        self.cli.SECRET_DIR = self.w.secret
+        cfg = B.Config(secret_dir=self.w.secret, secret_uid=ME)
+        self.sd = B.Systemd(cfg)
+        self.ops = FakeOps()
+        self.calls = []
+        self.rc = 0
+        real_apply = R.apply_root
+        shims = shipped().shims
+        patches = [mock.patch.object(os, "geteuid", lambda: 0), mock.patch("edy_rdp_mounts.Mounts", lambda: self.ops),
+                   mock.patch.object(self.cli.C, "read_mapping", lambda *a, **k: self.w.mapping),
+                   mock.patch.object(self.cli, "load_all", lambda: (None, mock.Mock(shims=shims))),
+                   mock.patch.object(self.cli.R, "apply_root", lambda tag, sd, sh, mp, ops: real_apply(
+                       tag, sd, sh, mp, ops, FakeProbe(), self.w.getpwuid, self.w.shared, runtime_root=self.w.rt, plan_owner=ME))]
+        for p in patches:
+            p.start(); self.addCleanup(p.stop)
+
+        def run(*argv, timeout=60, input=None):
+            self.calls.append(argv)
+            assert argv[:2] == ("systemctl", "start") and "--wait" not in argv, argv      # `--wait` never returns for RemainAfterExit
+            rc = self.cli.cmd_root(["apply", self.TAG])
+            return mock.Mock(returncode=rc or self.rc)
+        self.sd._run = run
+        self.spec = {"owner_uid": self.w.owner_uid, "app": {"exec": "steam", "snap": "steam", "desktop_id": None, "profile_id": "steam"},
+                     "ids": ["steam-companion-profile"], "toggles": {}}
+
+    def test_success_of_the_real_unit_is_success_of_the_broker(self):
+        self.assertTrue(self.sd._shim_apply(self.w.run_uid, "steam", self.spec), self.sd.shim_failure)
+        self.assertEqual(self.sd.shim_failure, {})
+        res = json.load(open(os.path.join(self.w.secret, self.TAG + ".shims.result")))
+        self.assertTrue(res["ok"]); self.assertIn("attach", self.ops.names())
+
+    def test_a_refusal_of_the_real_unit_names_the_shim(self):
+        self.spec["ids"] = ["steam-shared-library"]                       # off by default: the unit refuses it
+        self.assertFalse(self.sd._shim_apply(self.w.run_uid, "steam", self.spec))
+        why = self.sd.shim_failure[(self.w.run_uid, "steam")]
+        self.assertEqual((why["reason"], why["shim"]), ("unavailable", "steam-shared-library"), why)
+
+    def test_a_unit_that_left_no_result_is_a_failure_named_result_missing(self):
+        with mock.patch.object(self.cli, "_write_result", lambda *a: None):
+            self.assertFalse(self.sd._shim_apply(self.w.run_uid, "steam", self.spec))
+        self.assertEqual(self.sd.shim_failure[(self.w.run_uid, "steam")]["shim"], "result-missing")
+
+    def test_systemctl_failing_after_a_success_result_is_still_a_failure(self):
+        self.rc = 1
+        self.assertFalse(self.sd._shim_apply(self.w.run_uid, "steam", self.spec))
+        self.assertEqual(self.sd.shim_failure[(self.w.run_uid, "steam")]["shim"], "unit-status")
+
+    def test_a_result_file_a_user_could_have_written_is_not_believed(self):
+        path = os.path.join(self.w.secret, self.TAG + ".shims.result")
+        for mode in (0o666, 0o640):
+            with open(path, "w") as fh:
+                json.dump({"ok": True}, fh)
+            os.chmod(path, mode)
+            self.assertEqual(self.B._read_shim_result(path, ME)["shim"], "result-unreadable", oct(mode))
+
+
 class SyncFallbackAndSharedLibrary(unittest.TestCase):
     def setUp(self):
         self.w = World(self)
