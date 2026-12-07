@@ -96,19 +96,26 @@ test('I75: the error handler appends the hint and never auto-reconnects on an er
 });
 
 // ---- I76
+// The per-target default now lives in schema/session-types.json (field clipboard); clipboardAutoDefault only adds
+// "a remembered choice wins". The two are exercised together the way applyClipboardDefault calls them.
+const FORM = require('../../sessionform.js');
+const SCHEMA = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema', 'session-types.json'), 'utf8'));
+const eng = FORM.create(SCHEMA, { doc: { getElementById: () => null } });
+const dflt = (k) => eng.defaultFor(k, 'clipboard');
 test('I76: auto-sync defaults on only for managed scenarios, off for remote and vnc', () => {
     const h = hook();
-    for (const k of ['console', 'greeter', 'isolated', 'virtual', 'headless', 'wayland-vnc'])
-        assert.strictEqual(h.clipboardAutoDefault(k, {}), true, k);
-    for (const k of ['remote', 'vnc', 'something-new'])
-        assert.strictEqual(h.clipboardAutoDefault(k, {}), false, k);
+    for (const k of ['console', 'greeter', 'isolated', 'virtual', 'wayland-vnc'])
+        assert.strictEqual(h.clipboardAutoDefault(k, {}, dflt(k)), true, k);
+    for (const k of ['remote', 'vnc'])
+        assert.strictEqual(h.clipboardAutoDefault(k, {}, dflt(k)), false, k);
+    assert.strictEqual(h.clipboardAutoDefault('something-new', {}, undefined), false);
 });
 test('I76: a remembered per-scenario choice wins, in both directions, and only for that scenario', () => {
     const h = hook();
-    assert.strictEqual(h.clipboardAutoDefault('vnc', { vnc: true }), true);
-    assert.strictEqual(h.clipboardAutoDefault('isolated', { isolated: false }), false);
-    assert.strictEqual(h.clipboardAutoDefault('remote', { vnc: true }), false);
-    assert.strictEqual(h.clipboardAutoDefault('vnc', { vnc: 'yes' }), false, 'non-boolean is ignored');
+    assert.strictEqual(h.clipboardAutoDefault('vnc', { vnc: true }, dflt('vnc')), true);
+    assert.strictEqual(h.clipboardAutoDefault('isolated', { isolated: false }, dflt('isolated')), false);
+    assert.strictEqual(h.clipboardAutoDefault('remote', { vnc: true }, dflt('remote')), false);
+    assert.strictEqual(h.clipboardAutoDefault('vnc', { vnc: 'yes' }, dflt('vnc')), false, 'non-boolean is ignored');
 });
 test('I76: the Clipboard checkbox is no longer hard-coded checked in index.html', () => {
     const html = fs.readFileSync(path.join(__dirname, '..', '..', 'index.html'), 'utf8');

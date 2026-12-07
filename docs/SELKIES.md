@@ -306,8 +306,8 @@ next Connect. The pick is remembered per target while the page is open and the e
 The Session modal has a **Use companion account** toggle (beside Clipboard and Sound). With Isolated + Selkies it runs the Selkies desktop as a separate
 account `<user>-selkies` (e.g. `eddie-selkies`) instead of inside your login. That is a real second session: its own D-Bus, sound server, runtime directory
 and user systemd, so single-instance apps, notifications, polkit/portal dialogs and GNOME Log Out never touch your physical session. Snaps work (a normal uid).
-The full design and the owner's decisions are in `docs/SELKIES-MODES.md`. Where the toggle can apply is one pure function, `companionApplies(target, streaming)`
-(selkies-client.js): Isolated + Selkies only; everything else shows it disabled with the reason ("Coming later: ..." / "Not applicable: ...").
+The full design and the owner's decisions are in `docs/SELKIES-MODES.md`. Where the toggle can apply is the `companion` field of `schema/session-types.json`
+(evaluated by sessionform.js, docs/SESSION-FORM.md): Isolated + Selkies only; everything else shows it disabled with the reason ("Coming later: ..." / "Not applicable: ...").
 
 **Owner decisions (2026-12-06, binding)**
 1. Name `<username>-selkies`; a normal uid >= 1000, home under /home, shell /bin/bash.

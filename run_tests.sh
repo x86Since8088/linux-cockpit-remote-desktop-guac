@@ -42,6 +42,9 @@ else
   echo "  gjs not present; skipping standalone JS check"
 fi
 
+echo "== Session form schema (valid 2020-12 schema + its own meta-schema) =="
+python3 -W ignore "$SRC/tests/session_schema_test.py" || { echo "  FAIL"; fail=1; }
+
 echo "== JS unit tests (keyboard remap: parenleft/parenright/less/greater/bar, incl. international layouts) =="
 if command -v node >/dev/null 2>&1; then
   ( cd "$SRC" && node --test tests/js/*.test.js ) || { echo "  FAIL"; fail=1; }

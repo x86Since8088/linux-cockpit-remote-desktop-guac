@@ -1,0 +1,797 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "edy-rdp:schema:session-types",
+  "title": "Session form",
+  "description": "The Session window of Remote Desktop for Cockpit as data: every session type, which fields it shows, the options each field offers, the defaults, and the field-to-field rules. sessionform.js interprets this file at page time; add a session type by editing this file (docs/SESSION-FORM.md). Static rules say what a type allows; runtime facts (the Selkies probe, the companion account, administrative access) overlay them.",
+  "type": "object",
+  "x-refs": [
+    {
+      "file": "sessionform.js",
+      "functions": [
+        "create",
+        "evaluate",
+        "sync",
+        "apply",
+        "load"
+      ]
+    },
+    {
+      "file": "guac-rdp.js",
+      "functions": [
+        "refreshUi",
+        "applyClipboardDefault",
+        "buildSessionCard"
+      ]
+    },
+    {
+      "file": "selkies-ui.js",
+      "functions": [
+        "refresh",
+        "refreshCompanion",
+        "companionWanted"
+      ]
+    },
+    {
+      "file": "index.html",
+      "ids": [
+        "target",
+        "streaming",
+        "opt-companion",
+        "authmode",
+        "host",
+        "port",
+        "user",
+        "pass",
+        "resolution",
+        "scale",
+        "opt-clipboard",
+        "opt-audio",
+        "opt-xmouse",
+        "opt-trace",
+        "hint",
+        "streamnote",
+        "companionnote"
+      ]
+    }
+  ],
+  "properties": {
+    "target": {
+      "title": "Session",
+      "enum": [
+        "isolated",
+        "virtual",
+        "console",
+        "greeter",
+        "remote",
+        "wayland-vnc",
+        "vnc"
+      ]
+    },
+    "streaming": {
+      "title": "Streaming",
+      "enum": [
+        "guac",
+        "selkies"
+      ],
+      "default": "guac"
+    },
+    "companion": {
+      "title": "Use companion account",
+      "type": "boolean",
+      "default": false
+    },
+    "authmode": {
+      "title": "Sign in",
+      "enum": [
+        "auto",
+        "manual"
+      ],
+      "default": "auto"
+    },
+    "host": {
+      "title": "Remote host",
+      "type": "string"
+    },
+    "port": {
+      "title": "Port",
+      "type": "string",
+      "pattern": "^[0-9]{0,5}$"
+    },
+    "user": {
+      "title": "RDP username",
+      "type": "string"
+    },
+    "pass": {
+      "title": "RDP password",
+      "type": "string"
+    },
+    "resolution": {
+      "title": "Resolution",
+      "enum": [
+        "window",
+        "1280x720",
+        "1600x900",
+        "1920x1080",
+        "2560x1440",
+        "3840x2160"
+      ],
+      "default": "window"
+    },
+    "scale": {
+      "title": "Scale",
+      "enum": [
+        "fit",
+        "1",
+        "1.25",
+        "1.5",
+        "2"
+      ],
+      "default": "fit"
+    },
+    "clipboard": {
+      "title": "Clipboard",
+      "type": "boolean"
+    },
+    "audio": {
+      "title": "Sound",
+      "type": "boolean",
+      "default": false
+    },
+    "xmouse": {
+      "title": "Extra mouse buttons",
+      "type": "boolean",
+      "default": true
+    },
+    "trace": {
+      "title": "Trace clipboard/sound/keyboard",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "target"
+  ],
+  "x-facts": {
+    "admin": "Cockpit administrative access is on (bool)",
+    "active": "a Selkies session is live, so engine-related choices apply on the next Connect (bool)",
+    "selkies.installed": "the broker probe says Selkies is installed (bool)",
+    "selkies.usable": "the broker probe says Selkies is usable on this host now (bool)",
+    "selkies.why": "sentence naming why Selkies is unavailable (text)",
+    "selkies.whyShort": "the same without its trailing full stop (text)",
+    "companion.name": "the companion account's name, or <you>-selkies (text)",
+    "companion.mapped": "the companion account is set up for this user (bool)"
+  },
+  "x-order": [
+    "target",
+    "streaming",
+    "authmode",
+    "companion",
+    "companionsetup",
+    "host",
+    "port",
+    "user",
+    "pass",
+    "resolution",
+    "scale",
+    "clipboard",
+    "audio",
+    "xmouse",
+    "trace"
+  ],
+  "x-fields": {
+    "target": {
+      "id": "target",
+      "kind": "select",
+      "driver": true,
+      "base": {
+        "visible": true
+      }
+    },
+    "streaming": {
+      "id": "streaming",
+      "kind": "select",
+      "wrap": "streamwrap",
+      "noteId": "streamnote",
+      "driver": true,
+      "manageEnabled": true,
+      "rememberPerTarget": true,
+      "base": {
+        "visible": true,
+        "default": "guac",
+        "requires": {
+          "visible": "selkies.installed"
+        },
+        "options": {
+          "guac": {
+            "label": "Guacamole"
+          },
+          "selkies": {
+            "label": "Selkies — Isolated session only",
+            "disabled": true,
+            "reason": "Selkies runs in the Isolated session only"
+          }
+        },
+        "notes": [
+          {
+            "if": {
+              "target": "isolated",
+              "selkies.usable": false
+            },
+            "text": "{selkies.why}"
+          },
+          {
+            "if": {
+              "target": "isolated",
+              "selkies.usable": true,
+              "streaming": "selkies"
+            },
+            "text": "A separate private desktop (not GNOME), streamed over this Cockpit connection."
+          },
+          {
+            "if": {
+              "active": true
+            },
+            "text": "A change applies on the next Connect."
+          }
+        ]
+      }
+    },
+    "authmode": {
+      "id": "authmode",
+      "kind": "select",
+      "wrap": "authwrap",
+      "driver": true,
+      "base": {
+        "visible": true,
+        "default": "auto"
+      },
+      "optionLabels": {
+        "auto": "Automatically (server holds the key)",
+        "manual": "As a specific user"
+      }
+    },
+    "companion": {
+      "id": "opt-companion",
+      "kind": "checkbox",
+      "wrap": "companionwrap",
+      "noteId": "companionnote",
+      "driver": true,
+      "manageEnabled": true,
+      "base": {
+        "visible": true,
+        "applies": false,
+        "reason": "Not applicable",
+        "note": "({companion.name}, isolated from your session)",
+        "requires": {
+          "visible": "selkies.installed"
+        },
+        "lockWhen": {
+          "active": true
+        }
+      }
+    },
+    "companionsetup": {
+      "id": "companionsetup",
+      "kind": "group",
+      "wrap": "companionsetup",
+      "base": {
+        "visible": false,
+        "requires": {
+          "visible": "selkies.installed"
+        },
+        "rules": [
+          {
+            "if": {
+              "companion": true,
+              "companion.applies": true,
+              "companion.mapped": false
+            },
+            "then": {
+              "visible": true
+            }
+          }
+        ]
+      }
+    },
+    "host": {
+      "id": "host",
+      "kind": "text",
+      "wrap": "hostwrap",
+      "base": {
+        "visible": false
+      }
+    },
+    "port": {
+      "id": "port",
+      "kind": "text",
+      "wrap": "portwrap",
+      "applyDefault": true,
+      "base": {
+        "visible": false
+      }
+    },
+    "user": {
+      "id": "user",
+      "kind": "text",
+      "wrap": "credwrap",
+      "base": {
+        "visible": false
+      }
+    },
+    "pass": {
+      "id": "pass",
+      "kind": "text",
+      "wrap": "passwrap",
+      "base": {
+        "visible": false
+      }
+    },
+    "resolution": {
+      "id": "resolution",
+      "kind": "select",
+      "base": {
+        "visible": true
+      },
+      "optionLabels": {
+        "window": "Window size",
+        "1280x720": "1280 × 720",
+        "1600x900": "1600 × 900",
+        "1920x1080": "1920 × 1080",
+        "2560x1440": "2560 × 1440",
+        "3840x2160": "3840 × 2160"
+      }
+    },
+    "scale": {
+      "id": "scale",
+      "kind": "select",
+      "base": {
+        "visible": true
+      },
+      "optionLabels": {
+        "fit": "Fit to window",
+        "1": "100%",
+        "1.25": "125%",
+        "1.5": "150%",
+        "2": "200%"
+      }
+    },
+    "clipboard": {
+      "id": "opt-clipboard",
+      "kind": "checkbox",
+      "owner": "guac-rdp.js applyClipboardDefault (a remembered per-target choice beats this default)",
+      "base": {
+        "visible": true,
+        "default": true
+      }
+    },
+    "audio": {
+      "id": "opt-audio",
+      "kind": "checkbox",
+      "base": {
+        "visible": true
+      }
+    },
+    "xmouse": {
+      "id": "opt-xmouse",
+      "kind": "checkbox",
+      "base": {
+        "visible": true
+      }
+    },
+    "trace": {
+      "id": "opt-trace",
+      "kind": "checkbox",
+      "base": {
+        "visible": true
+      }
+    }
+  },
+  "x-hint": {
+    "id": "hint"
+  },
+  "x-types": {
+    "isolated": {
+      "label": "Isolated session (Remote Login)",
+      "description": "Your own private desktop, separate from the console. Started on demand; the first connect can take ~20s.",
+      "kind": "managed",
+      "admin": false,
+      "vnc": false,
+      "x-connection": {
+        "port": "3390",
+        "mode": null
+      },
+      "fields": {
+        "authmode": {
+          "visible": false
+        },
+        "user": {
+          "visible": false
+        },
+        "pass": {
+          "visible": false
+        },
+        "streaming": {
+          "options": {
+            "guac": {
+              "label": "Guacamole — GNOME Remote Login (RDP)"
+            },
+            "selkies": {
+              "disabled": false,
+              "requires": "selkies.usable",
+              "label": "Selkies — separate private desktop",
+              "unavailableLabel": "Selkies — unavailable: {selkies.whyShort}",
+              "unavailableReason": "{selkies.why}"
+            }
+          }
+        },
+        "companion": {
+          "applies": false,
+          "reason": "Coming later: needs a managed credential for the companion",
+          "rules": [
+            {
+              "if": {
+                "streaming": "selkies"
+              },
+              "then": {
+                "applies": true,
+                "reason": ""
+              }
+            }
+          ]
+        }
+      },
+      "hint": [
+        {
+          "if": {},
+          "text": "  You reach your own session; no credentials needed."
+        }
+      ],
+      "managed": true,
+      "remote": false
+    },
+    "virtual": {
+      "label": "My desktop — virtual monitor",
+      "description": "A new virtual monitor inside your session — an empty desktop, not a copy of the screen.",
+      "kind": "local",
+      "admin": false,
+      "vnc": false,
+      "x-connection": {
+        "port": "3389",
+        "mode": "extend"
+      },
+      "fields": {
+        "authmode": {
+          "visible": true
+        },
+        "user": {
+          "visible": false,
+          "rules": [
+            {
+              "if": {
+                "authmode": "manual"
+              },
+              "then": {
+                "visible": true
+              }
+            }
+          ]
+        },
+        "pass": {
+          "visible": false,
+          "rules": [
+            {
+              "if": {
+                "authmode": "manual"
+              },
+              "then": {
+                "visible": true
+              }
+            }
+          ]
+        },
+        "streaming": {
+          "options": {
+            "guac": {
+              "label": "Guacamole (RDP)"
+            }
+          }
+        },
+        "companion": {
+          "applies": false,
+          "reason": "Not applicable: this shows your own physical session"
+        }
+      },
+      "hint": [
+        {
+          "if": {
+            "authmode": "auto"
+          },
+          "text": "  The gate key is read from the server; you never see or type it."
+        }
+      ],
+      "managed": false,
+      "remote": false
+    },
+    "console": {
+      "label": "Console — mirrored screen",
+      "description": "A live mirror of the physical screen. Requires administrative access.",
+      "kind": "local",
+      "admin": true,
+      "vnc": false,
+      "x-connection": {
+        "port": "3389",
+        "mode": "mirror-primary"
+      },
+      "fields": {
+        "authmode": {
+          "visible": true
+        },
+        "user": {
+          "visible": false,
+          "rules": [
+            {
+              "if": {
+                "authmode": "manual"
+              },
+              "then": {
+                "visible": true
+              }
+            }
+          ]
+        },
+        "pass": {
+          "visible": false,
+          "rules": [
+            {
+              "if": {
+                "authmode": "manual"
+              },
+              "then": {
+                "visible": true
+              }
+            }
+          ]
+        },
+        "streaming": {
+          "options": {
+            "guac": {
+              "label": "Guacamole (RDP)"
+            }
+          }
+        },
+        "companion": {
+          "applies": false,
+          "reason": "Not applicable: this shows your own physical session"
+        }
+      },
+      "hint": [
+        {
+          "if": {
+            "admin": false
+          },
+          "text": "  ⚠ Needs administrative access."
+        },
+        {
+          "if": {
+            "authmode": "auto"
+          },
+          "text": "  The gate key is read from the server; you never see or type it."
+        }
+      ],
+      "managed": false,
+      "remote": false
+    },
+    "greeter": {
+      "label": "Login screen (GDM greeter)",
+      "description": "The GDM login screen, in a session of its own. Not affected by the console being locked — sign in here to reach your desktop.",
+      "kind": "local",
+      "admin": true,
+      "vnc": false,
+      "x-connection": {
+        "port": "3390",
+        "mode": null
+      },
+      "fields": {
+        "authmode": {
+          "visible": true
+        },
+        "user": {
+          "visible": false,
+          "rules": [
+            {
+              "if": {
+                "authmode": "manual"
+              },
+              "then": {
+                "visible": true
+              }
+            }
+          ]
+        },
+        "pass": {
+          "visible": false,
+          "rules": [
+            {
+              "if": {
+                "authmode": "manual"
+              },
+              "then": {
+                "visible": true
+              }
+            }
+          ]
+        },
+        "streaming": {
+          "options": {
+            "guac": {
+              "label": "Guacamole (RDP)"
+            }
+          }
+        },
+        "companion": {
+          "applies": false,
+          "reason": "Not applicable: this shows the login screen"
+        }
+      },
+      "hint": [
+        {
+          "if": {
+            "admin": false
+          },
+          "text": "  ⚠ Needs administrative access."
+        },
+        {
+          "if": {
+            "authmode": "auto"
+          },
+          "text": "  The gate key is read from the server; you never see or type it."
+        }
+      ],
+      "managed": false,
+      "remote": false
+    },
+    "remote": {
+      "label": "Remote host (RDP)",
+      "description": "RDP into another host on the network. Enter its address and your RDP credentials for that host.",
+      "kind": "remote",
+      "admin": false,
+      "vnc": false,
+      "x-connection": {
+        "port": "3389",
+        "mode": null
+      },
+      "fields": {
+        "authmode": {
+          "visible": false
+        },
+        "host": {
+          "visible": true
+        },
+        "port": {
+          "visible": true,
+          "default": "3389"
+        },
+        "user": {
+          "visible": true
+        },
+        "pass": {
+          "visible": true
+        },
+        "clipboard": {
+          "default": false
+        },
+        "streaming": {
+          "options": {
+            "guac": {
+              "label": "Guacamole (RDP)"
+            }
+          }
+        },
+        "companion": {
+          "applies": false,
+          "reason": "Not applicable: remote host"
+        }
+      },
+      "hint": [
+        {
+          "if": {},
+          "text": "  The relay only permits hosts an administrator has allow-listed."
+        }
+      ],
+      "managed": false,
+      "remote": true
+    },
+    "wayland-vnc": {
+      "label": "Wayland desktop (VNC)",
+      "description": "Your own headless Wayland desktop (sway), served over VNC. Unaffected by the console being locked, and it runs alongside a local login. Started on demand.",
+      "kind": "managed",
+      "admin": false,
+      "vnc": false,
+      "x-connection": {
+        "port": "",
+        "mode": null
+      },
+      "fields": {
+        "authmode": {
+          "visible": false
+        },
+        "user": {
+          "visible": false
+        },
+        "pass": {
+          "visible": false
+        },
+        "streaming": {
+          "options": {
+            "guac": {
+              "label": "Guacamole (VNC)"
+            }
+          }
+        },
+        "companion": {
+          "applies": false,
+          "reason": "Coming later: the relay starts this desktop for your login only"
+        }
+      },
+      "hint": [
+        {
+          "if": {},
+          "text": "  You reach your own session; no credentials needed."
+        }
+      ],
+      "managed": true,
+      "remote": false
+    },
+    "vnc": {
+      "label": "Remote host (VNC)",
+      "description": "A VNC server on the network. guacd speaks VNC natively, so this connects straight through — no RDP bridge in the path.",
+      "kind": "remote",
+      "admin": false,
+      "vnc": true,
+      "x-connection": {
+        "port": "5900",
+        "mode": null
+      },
+      "fields": {
+        "authmode": {
+          "visible": false
+        },
+        "host": {
+          "visible": true
+        },
+        "port": {
+          "visible": true,
+          "default": "5900"
+        },
+        "user": {
+          "visible": false
+        },
+        "pass": {
+          "visible": true
+        },
+        "clipboard": {
+          "default": false
+        },
+        "streaming": {
+          "options": {
+            "guac": {
+              "label": "Guacamole (VNC)"
+            }
+          }
+        },
+        "companion": {
+          "applies": false,
+          "reason": "Not applicable: remote host"
+        }
+      },
+      "hint": [
+        {
+          "if": {},
+          "text": "  Password only — VNC has no username. The relay only permits hosts an administrator has allow-listed."
+        }
+      ],
+      "managed": false,
+      "remote": true
+    }
+  }
+}

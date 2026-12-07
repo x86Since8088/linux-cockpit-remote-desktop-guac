@@ -16,21 +16,16 @@
 
     // scenario -> { port, mode, admin } . The relay independently enforces the
     // admin gate; the marker below lets it identify the scenario authoritatively.
+    // Connection plumbing only: the Session form (labels, notes, fields, options) is schema/session-types.json,
+    // and a test keeps port/mode/managed/admin/remote/vnc here equal to its x-connection and flags.
     var TARGETS = {
-        isolated: { port: "3390", mode: null, managed: true,
-            note: "Your own private desktop, separate from the console. Started on demand; the first connect can take ~20s." },
-        virtual:  { port: "3389", mode: "extend",
-            note: "A new virtual monitor inside your session — an empty desktop, not a copy of the screen." },
-        console:  { port: "3389", mode: "mirror-primary", admin: true,
-            note: "A live mirror of the physical screen. Requires administrative access." },
-        greeter:  { port: "3390", mode: null, admin: true,
-            note: "The GDM login screen, in a session of its own. Not affected by the console being locked \u2014 sign in here to reach your desktop." },
-        "wayland-vnc": { port: "", mode: null, managed: true,
-            note: "Your own headless Wayland desktop (sway), served over VNC. Unaffected by the console being locked, and it runs alongside a local login. Started on demand." },
-        vnc:      { port: "5900", mode: null, remote: true, vnc: true,
-            note: "A VNC server on the network. guacd speaks VNC natively, so this connects straight through \u2014 no RDP bridge in the path." },
-        remote:   { port: "3389", mode: null, remote: true,
-            note: "RDP into another host on the network. Enter its address and your RDP credentials for that host." }
+        isolated: { port: "3390", mode: null, managed: true },
+        virtual:  { port: "3389", mode: "extend" },
+        console:  { port: "3389", mode: "mirror-primary", admin: true },
+        greeter:  { port: "3390", mode: null, admin: true },
+        "wayland-vnc": { port: "", mode: null, managed: true },
+        vnc:      { port: "5900", mode: null, remote: true, vnc: true },
+        remote:   { port: "3389", mode: null, remote: true }
     };
     var CONTROL = "/run/edy-rdp/control.sock";
     // grd refuses console/virtual outright while the seat is locked ("Session
@@ -109,7 +104,8 @@
     function applyClipboardDefault(scenario) {
         var cb = $("opt-clipboard");
         if (!cb || !scenario) return;
-        cb.checked = clipboardAutoDefault(scenario, loadClipPrefs());
+        // edy-rdp:schema session-types -- the per-target default is declared in the schema; a remembered choice beats it
+        cb.checked = clipboardAutoDefault(scenario, loadClipPrefs(), sessionForm ? sessionForm.defaultFor(scenario, "clipboard") : false);
         syncPassthroughFlags();
     }
     function syncPassthroughFlags() {
@@ -279,14 +275,14 @@
     // I73: wayvnc is UTF-8; guacd's VNC default (ISO-8859-1) is right for the
     // x11vnc bridge and for a plain `vnc` host, so only wayland-vnc overrides it.
     function clipboardEncodingParam(scenario) { return scenario === "wayland-vnc" ? "UTF-8" : null; }
-    // I76: scenarios whose remote end this project manages; clipboard auto-sync is
-    // on for them by default. `remote` and `vnc` point at arbitrary hosts, where a
-    // focus-triggered push of the local clipboard and a remote->local overwrite
-    // are a leak and a clobber: off by default, the user can tick it.
-    var CLIP_AUTO_SCENARIOS = { console: 1, greeter: 1, isolated: 1, virtual: 1, headless: 1, "wayland-vnc": 1 };
-    function clipboardAutoDefault(scenario, prefs) {
+    // I76: scenarios whose remote end this project manages have clipboard auto-sync on by default;
+    // `remote` and `vnc` point at arbitrary hosts, where a focus-triggered push of the local clipboard and a
+    // remote->local overwrite are a leak and a clobber: off by default, the user can tick it. That default now
+    // lives in schema/session-types.json (field clipboard, per type) and arrives as `dflt`; here only the rule
+    // that a remembered per-scenario choice wins.
+    function clipboardAutoDefault(scenario, prefs, dflt) {
         if (prefs && typeof prefs[scenario] === "boolean") return prefs[scenario];
-        return CLIP_AUTO_SCENARIOS.hasOwnProperty(scenario);
+        return dflt === true;
     }
     // I74: guacd truncates VNC clipboard text at 256 KiB; Latin-1 scenarios (the
     // x11vnc bridge, direct vnc) cannot carry characters above U+00FF.
@@ -2830,27 +2826,13 @@
         updateLockButtons();
     }
 
+    // The Session form follows schema/session-types.json (edy-rdp:schema session-types): sessionform.js shows/hides
+    // the fields, enables/disables options with the reason, picks a valid value and writes the hint; the Selkies
+    // part supplies the runtime facts (probe) first.
     function refreshUi() {
-        var key = $("target").value, manual = $("authmode").value === "manual", t = TARGETS[key];
-        var managed = !!t.managed, remote = !!t.remote;
-        // Isolated is relay-managed: no sign-in choice and no credential fields.
-        // Remote: no gate-key chooser (always your own creds for that host) plus the
-        // host/port fields; the relay enforces the admin-configured remote allow-list.
-        $("authwrap").hidden = managed || remote;
-        $("hostwrap").hidden = !remote;
-        $("portwrap").hidden = !remote;
-        var vnc = !!t.vnc;
-        // VNC has no username in the protocol -- only a password. Showing a
-        // username box would invite someone to type one that is then discarded.
-        $("credwrap").hidden = vnc ? true : (remote ? false : (managed || !manual));
-        $("passwrap").hidden = remote ? false : (managed || !manual);
-        var extra = managed ? "  You reach your own session; no credentials needed."
-                  : vnc ? "  Password only \u2014 VNC has no username. The relay only permits hosts an administrator has allow-listed."
-                  : remote ? "  The relay only permits hosts an administrator has allow-listed."
-                  : (t.admin && !isAdmin) ? "  ⚠ Needs administrative access."
-                  : (manual ? "" : "  The gate key is read from the server; you never see or type it.");
-        $("hint").textContent = t.note + extra;
-        if (window.GuacSelkiesUI) window.GuacSelkiesUI.refresh(key);   // optional Streaming: Selkies field
+        sessionForm.setFacts({ admin: isAdmin });
+        if (window.GuacSelkiesUI) window.GuacSelkiesUI.refresh($("target").value);   // sets the Selkies facts, then syncs the form
+        else sessionForm.sync();
         if (seatSyncUi) seatSyncUi();   // pop-out: monitor picker follows the chosen target
     }
 
@@ -4062,7 +4044,8 @@
         try { localStorage.setItem(CONTROLS_LS_KEY, JSON.stringify(vals)); } catch (e) { /* ignore */ }
     }
 
-    document.addEventListener("DOMContentLoaded", function () {
+    var sessionForm = null;   // the Session form engine (sessionform.js + schema/session-types.json), created before the page starts
+    function startPage() {
         $("tab-connect").addEventListener("click", function () { selectTab("tab-connect"); });
         $("tab-sessions").addEventListener("click", function () { selectTab("tab-sessions"); });
         $("tab-deskui").addEventListener("click", function () { selectTab("tab-deskui"); });
@@ -4098,9 +4081,9 @@
         isAdmin = !!perm.allowed;
         loadControls();   // restore persisted toggles/selectors BEFORE any auto-connect
         applyClipboardDefault($("target").value);   // per-scenario Clipboard default beats the generic restored value (I76)
-        $("target").addEventListener("change", refreshUi);
+        // Session, Streaming, Sign in and the companion toggle drive the other fields: the form reports each change
+        sessionForm.bind(function () { refreshUi(); });
         $("target").addEventListener("change", function () { if (!client) applyClipboardDefault($("target").value); });
-        $("authmode").addEventListener("change", refreshUi);
         // the Connect click is the user gesture: start the audio context and ask for clipboard-read now
         trackClipboardPermission();
         $("go").addEventListener("click", function () {
@@ -4200,7 +4183,7 @@
         $("addmon").addEventListener("click", openMonitorWindow);
         $("popout").addEventListener("click", openSeatWindow);
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
-            $: $, setStatus: setStatus,
+            $: $, setStatus: setStatus, form: sessionForm,
             capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); }
         });
@@ -4212,5 +4195,16 @@
         if (MONITOR_MODE) enterMonitorMode();
         else if (SEAT_MODE) enterSeatMode();
         else enterConnectMode();
+    }
+
+    // The Session form is data: fetch schema/session-types.json (same origin, like the Selkies client files) before
+    // the page starts. Without it the form keeps index.html's defaults and says so; nothing is connected for it.
+    document.addEventListener("DOMContentLoaded", function () {
+        window.GuacSessionForm.load("schema/session-types.json").then(function (form) { sessionForm = form; startPage(); }, function (e) {
+            sessionForm = { setFacts: function () {}, sync: function () { return null; }, bind: function () {}, last: function () { return null; },
+                            defaultFor: function () { return false; }, fieldState: function () { return { applies: false }; } };
+            startPage();
+            setStatus("The Session form definition (schema/session-types.json) could not be loaded: " + (e && e.message ? e.message : e), "err");
+        });
     });
 })();

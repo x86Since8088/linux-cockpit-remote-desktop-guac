@@ -9,6 +9,7 @@
   <script type="text/javascript" src="../base1/cockpit.js"></script>
   <script type="text/javascript" src="guacamole-common-js/all.min.js"></script>
   <script type="text/javascript" src="guac-proto.js"></script>
+  <script type="text/javascript" src="sessionform.js"></script>
   <script type="text/javascript" src="selkies-client.js"></script>
   <script type="text/javascript" src="selkies-ui.js"></script>
   <script type="text/javascript" src="guac-rdp.js"></script>
@@ -38,6 +39,8 @@
           <option value="vnc">Remote host (VNC)</option>
         </select>
       </div>
+      <!-- edy-rdp:schema session-types -- which of these fields show, their options, defaults and the rules between them are
+           declared in schema/session-types.json and applied by sessionform.js; the markup below only holds the controls. -->
       <!-- Streaming engine for the Isolated desktop (selkies-ui.js). Hidden unless Selkies is installed
            (deploy.sh --with-selkies). Always selectable; selkies-ui.js relabels the options per target
            (Selkies is enabled for Isolated only, its option text says why it is not elsewhere). -->
@@ -651,6 +654,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.14.2.20261206</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.15.0.20261206</span></footer>
 </body>
 </html>

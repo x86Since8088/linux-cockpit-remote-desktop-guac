@@ -35,11 +35,11 @@ set -Eeuo pipefail
 # there is no second list to disagree with this one.
 PROJECT=cockpit-guac-rdp
 PAGE_NAME=guac-rdp
-PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css selkies-client.js selkies-ui.js)
+PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css sessionform.js selkies-client.js selkies-ui.js)
 # An asset directory linked WHOLE - the JC-6 escape hatch, and the only one.
 # It must contain servable assets and nothing else; the top level stays per-file
 # and the payload root is never linked.
-PAGE_DIRS=(guacamole-common-js)
+PAGE_DIRS=(guacamole-common-js schema)
 # A SECOND Cockpit package, linked as a real directory TREE (the Selkies web client has an assets/
 # subdirectory). "src-dir:cockpit-package-name". It is a separate package on purpose: the Selkies
 # client needs eval/blob in its Content-Security-Policy and Cockpit sets a CSP per package, so the
