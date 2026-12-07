@@ -107,6 +107,33 @@ def private_xauth(env, app):
     return dst
 
 
+def activate_portal_env(env, app, uid=None):
+    """COMPANION accounts: import DISPLAY & co into the account's user manager (and recover a stuck xdg-desktop-portal) BEFORE the
+    window manager and the program start, SYNCHRONOUSLY: the start script's phase x11-activate-app returns only when both import
+    commands did (each is bounded to 5 s there). A program that asks for org.freedesktop.portal.Desktop right at its start then finds
+    the display; imported later in the background, the call raced it and waited out xdg-desktop-portal's 120 s timeout. The phase does
+    nothing for This login. Failure is a warning, never a failed start. Returns True when the phase ran and succeeded."""
+    start = os.environ.get("EDY_RDP_SELKIES_START") or ""
+    if not start:
+        for n in ("edy-rdp-selkies-start", "edy-rdp-selkies-start.sh"):
+            if os.path.isfile(os.path.join(LIBEXEC, n)):
+                start = os.path.join(LIBEXEC, n)
+                break
+    if not start:
+        return False
+    try:
+        r = subprocess.run([start, "x11-activate-app", str(os.getuid() if uid is None else uid), app], env=env, timeout=40,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("edy-rdp-selkies-app-exec: activation environment not set (%s); continuing" % e, file=sys.stderr)
+        return False
+    if r.returncode != 0:
+        print("edy-rdp-selkies-app-exec: activation environment not set (exit %d); continuing" % r.returncode, file=sys.stderr)
+    if r.stderr:
+        sys.stderr.write(r.stderr.decode("utf-8", "replace"))
+    return r.returncode == 0
+
+
 def workdir(profile):
     c = profile.get("cwd") or "~"
     if c == "~" or c.startswith("~/"):
@@ -155,6 +182,7 @@ def main(argv):
         return 3
     env = build_env(prof, schemas, os.environ)
     xauth = private_xauth(env, app)
+    activate_portal_env(env, app)                          # companion: synchronous, before the window manager and the program
     wm, wmdir = start_wm(os.environ.get("EDY_RDP_SELKIES_APP_WM", "selkies"), env)
     if wm is not None:
         time.sleep(0.5)                                    # the window manager owns the screen before the first window maps

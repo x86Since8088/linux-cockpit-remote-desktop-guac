@@ -268,6 +268,32 @@ class Launcher(unittest.TestCase):
         self.assertEqual(called, [], "an id that is not an id never reaches a unit name")
         self.assertEqual(self.x.main(["x"]), 2)
 
+    def test_activation_env_is_set_synchronously_before_the_window_manager_and_the_program(self):
+        import inspect, time
+        src = inspect.getsource(self.x.main)
+        a = src.index("activate_portal_env(env, app)")
+        self.assertLess(a, src.index("start_wm("))
+        self.assertLess(a, src.index("subprocess.Popen(build_argv"))
+        self.assertLess(src.index("private_xauth(env, app)"), a)
+        # the launcher waits for the start script's phase: it has finished when the call returns
+        fake = os.path.join(self.d, "fake-start"); mark = os.path.join(self.d, "done")
+        open(fake, "w").write('#!/bin/sh\nsleep 0.5\necho "$@" > "%s"\n' % mark); os.chmod(fake, 0o755)
+        os.environ["EDY_RDP_SELKIES_START"] = fake
+        try:
+            t = time.time(); self.assertTrue(self.x.activate_portal_env({"PATH": os.environ["PATH"]}, "gimp", uid=1234))
+        finally:
+            del os.environ["EDY_RDP_SELKIES_START"]
+        self.assertGreaterEqual(time.time() - t, 0.5)
+        self.assertEqual(open(mark).read().strip(), "x11-activate-app 1234 gimp")
+
+    def test_activation_env_failure_is_a_warning_not_a_failed_start(self):
+        fake = os.path.join(self.d, "bad-start"); open(fake, "w").write("#!/bin/sh\nexit 9\n"); os.chmod(fake, 0o755)
+        os.environ["EDY_RDP_SELKIES_START"] = fake
+        try:
+            self.assertFalse(self.x.activate_portal_env({"PATH": os.environ["PATH"]}, "gimp"))
+        finally:
+            del os.environ["EDY_RDP_SELKIES_START"]
+
 
 if __name__ == "__main__":
     unittest.main()

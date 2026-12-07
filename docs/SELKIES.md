@@ -262,12 +262,16 @@ Selkies Xvfb (`xwininfo -root -tree`). Limit: a single-instance app (GApplicatio
 physical desktop still opens there, because the session bus is shared on purpose (snap tracking, systemd scopes).
 
 **No desktop portals (1.17.1).** For This login, `run` and `run-app` also export `GDK_DEBUG=no-portals` (appended to an existing `GDK_DEBUG` with a comma),
-`GTK_USE_PORTAL=0` and `GIO_USE_PORTALS=0`. The user manager has no `DISPLAY`, so D-Bus activation of `xdg-desktop-portal-gtk`
+`GTK_USE_PORTAL=0`, `GIO_USE_PORTALS=0` and (1.17.2) `ADW_DISABLE_PORTAL=1`. The user manager has no `DISPLAY`, so D-Bus activation of `xdg-desktop-portal-gtk`
 fails ("cannot open display:") and a GTK app then waits for the portal calls ("Cannot get portal org.freedesktop.host.portal.Registry /
 Inhibit version: Timeout was reached"); gnome-calculator needed over 25 s for its first window. GTK4's `gdk_display_should_use_portal()`
 returns false for `no-portals` before it probes or registers with a portal. We deliberately do NOT import `DISPLAY` into the user manager
 (`systemctl --user set-environment`, `dbus-update-activation-environment`): that would point the portals and every other activated service of the
 user's real session at the Selkies display.
+
+`ADW_DISABLE_PORTAL=1` (1.17.2) is libadwaita's own switch: `AdwSettingsImplPortal` reads the Settings portal regardless of GDK's `no-portals`
+(gnome-calculator still needed 29 s); libadwaita `src/adw-settings-impl.c`, `adw_get_disable_portal()` = `g_getenv ("ADW_DISABLE_PORTAL")` starting with `1`, checked at
+the top of `adw_settings_impl_portal_new()`. Companions do not set it.
 
 **Portals per mode, snap X access, companion activation environment (1.17.1).**
 - *This login*: no portals (above); the user manager is never given `DISPLAY`.
@@ -275,7 +279,7 @@ user's real session at the Selkies display.
   them) and the `no-portals` variables are not set. Once Xvfb is up, `edy-rdp-selkies-start` imports `DISPLAY`, `XAUTHORITY`,
   `XDG_SESSION_TYPE=x11`, `GDK_BACKEND=x11` and `QT_QPA_PLATFORM=xcb` with `systemctl --user import-environment` and
   `dbus-update-activation-environment --systemd`, so xdg-desktop-portal(-gtk) and the D-Bus-activated gnome-terminal server start at once
-  instead of timing out after 120 s. `reap` removes them again (or hands them to the next running Selkies session of that account).
+  instead of timing out after 120 s. 1.17.2: the import is synchronous and happens BEFORE the program: for an application the launcher runs `edy-rdp-selkies-start x11-activate-app` (after the cookie copy, before the window manager and the program; both commands bounded to 5 s, then a warning), for a desktop the helper imports first, before the xhost grant. A stuck `xdg-desktop-portal(-gtk)` (failed or activating) of the companion's manager is `reset-failed` and stopped first. `reap` removes them again (or hands them to the next running Selkies session of that account).
   The activation environment holds ONE display: the desktop's if it runs, else the newest application's; a portal dialog of another
   application may open on the other display (known limitation of one user manager shared by several sessions).
 - *Snap apps and the X cookie*: Selkies' Xvfb is started with `-auth $XDG_RUNTIME_DIR/Xauthority` (not configurable) and every child

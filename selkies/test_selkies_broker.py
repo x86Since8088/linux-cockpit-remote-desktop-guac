@@ -1212,12 +1212,14 @@ class StartScriptX11AndPortals(unittest.TestCase):
 
     def test_companion_app_does_not_take_the_display_from_a_running_desktop_but_does_when_alone(self):
         self.companion(True); self.x_server(":11", "inv-app")
+        act = dict(DISPLAY=":11", XAUTHORITY="/xa")
         open(os.path.join(self.d, "edy-rdp-selkies-x11"), "w").write("DISPLAY=:5\nXAUTHORITY=/x\n")     # the desktop is running
         self.assertEqual(self.run_phase("x11-session-app", "gimp", "0", INVOCATION_ID="inv-app").returncode, 0)
         self.assertTrue(os.path.exists(os.path.join(self.d, "xauth_edy-rdp-selkies-app-gimp")))
+        self.assertEqual(self.run_phase("x11-activate-app", "gimp", **act).returncode, 0)
         self.assertFalse([x for x in self.calls() if x.startswith("systemctl --user import")], "desktop wins")
         os.unlink(os.path.join(self.d, "edy-rdp-selkies-x11"))
-        self.assertEqual(self.run_phase("x11-session-app", "gimp", "0", INVOCATION_ID="inv-app").returncode, 0)
+        self.assertEqual(self.run_phase("x11-activate-app", "gimp", **act).returncode, 0)
         self.assertTrue([x for x in self.calls() if x.startswith("systemctl --user import") and "DISPLAY=:11" in x], "alone: the newest app")
 
     def test_reap_removes_the_copy_and_clears_or_hands_on_the_activation_environment(self):
@@ -1248,14 +1250,63 @@ class StartScriptX11AndPortals(unittest.TestCase):
             self.companion(False)
             env = self._env(phase, *args)
             self.assertIn("GDK_DEBUG=no-portals", env); self.assertIn("GTK_USE_PORTAL=0", env)
+            self.assertIn("ADW_DISABLE_PORTAL=1", env)       # libadwaita's own Settings-portal switch (adw-settings-impl.c: first char '1')
             self.companion(True)
             env = self._env(phase, *args)
-            self.assertFalse([l for l in env if l.startswith(("GDK_DEBUG=", "GTK_USE_PORTAL=", "GIO_USE_PORTALS="))], env)
+            self.assertFalse([l for l in env if l.startswith(("GDK_DEBUG=", "GTK_USE_PORTAL=", "GIO_USE_PORTALS=", "ADW_DISABLE_PORTAL="))], env)
 
     def test_the_only_importer_is_behind_the_companion_test(self):
         code = "\n".join(l for l in open(self.script).read().splitlines() if not l.lstrip().startswith("#"))
-        a = code.index("    if is_companion; then\n        if [[ -n \"$app\" && -f"); self.assertIn("x11_apply_activation_env", code[a:a + 400])
-        self.assertEqual(code.count("x11_apply_activation_env \""), 2)     # x11_session (companion branch) and x11_reap (companion-only, after is_companion || return)
+        a = code.index("x11_activate() {"); self.assertIn("is_companion || return 0", code[a:a + 300])
+        self.assertLess(code.index("is_companion || return 0", a), code.index("x11_apply_activation_env \"$1\"", a))
+        self.assertEqual(code.count("x11_apply_activation_env \""), 2)     # x11_activate (companion-only) and x11_reap (companion-only, after is_companion || return)
+
+    def _fake_systemctl(self, state=""):
+        """systemctl recorder; `show -p ActiveState --value <unit>` answers `state` (a file the test can change)."""
+        sf = os.path.join(self.t, "state"); open(sf, "w").write(state)
+        f = os.path.join(self.bin, "systemctl")
+        open(f, "w").write('#!/bin/sh\necho "systemctl $*" >> "%s"\n[ "$2" = show ] && cat "%s"\nexit 0\n' % (self.log, sf))
+        os.chmod(f, 0o755)
+
+    def test_activate_imports_both_ways_in_order_and_recovers_a_stuck_portal_for_companions_only(self):
+        self.companion(True); self._fake_systemctl("failed\n")
+        r = self.run_phase("x11-activate-app", "gimp", DISPLAY=":11", XAUTHORITY="/xa")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        c = [x.split(" DISPLAY=")[0] for x in self.calls()]
+        i = lambda pre: next(n for n, x in enumerate(c) if x.startswith(pre))
+        self.assertLess(i("systemctl --user show -p ActiveState"), i("systemctl --user reset-failed xdg-desktop-portal-gtk.service xdg-desktop-portal.service"))
+        self.assertLess(i("systemctl --user reset-failed"), i("systemctl --user stop xdg-desktop-portal.service"))
+        self.assertLess(i("systemctl --user stop"), i("systemctl --user import-environment"))      # next activation sees the new env
+        self.assertLess(i("systemctl --user import-environment"), i("dbus-update-activation-environment --systemd"))
+        # healthy portals: nothing is reset or stopped
+        open(self.log, "w").close(); self._fake_systemctl("active\n")
+        self.assertEqual(self.run_phase("x11-activate-app", "gimp", DISPLAY=":11", XAUTHORITY="/xa").returncode, 0)
+        c = self.calls()
+        self.assertFalse([x for x in c if " reset-failed" in x or " stop " in x], c)
+        self.assertTrue([x for x in c if x.startswith("systemctl --user import-environment")], c)
+        # activating counts as stuck too
+        open(self.log, "w").close(); self._fake_systemctl("activating\n")
+        self.run_phase("x11-activate", DISPLAY=":9", XAUTHORITY="/xa")
+        self.assertTrue([x for x in self.calls() if " reset-failed" in x] and [x for x in self.calls() if " stop xdg-desktop-portal" in x])
+
+    def test_activate_does_nothing_for_this_login(self):
+        self.companion(False); self._fake_systemctl("failed\n")
+        for ph, a in (("x11-activate", ()), ("x11-activate-app", ("gimp",))):
+            self.assertEqual(self.run_phase(ph, *a, DISPLAY=":11", XAUTHORITY="/xa").returncode, 0)
+        self.assertEqual(self.calls(), [], "no systemctl / dbus-update call for This login")
+
+    def test_environ_loop_skips_unreadable_processes_silently(self):
+        if os.geteuid() == 0: self.skipTest("root reads everything")
+        proc = os.path.join(self.t, "proc")
+        for pid, readable in (("101", False), ("102", True)):
+            os.makedirs(os.path.join(proc, pid)); e = os.path.join(proc, pid, "environ")
+            open(e, "wb").write(b"EDY_RDP_SELKIES_INVOCATION=inv-x\0DISPLAY=:42\0"); os.chmod(e, 0 if not readable else 0o600)
+        self.companion(False)
+        r = self.run_phase("x11-session", "0", INVOCATION_ID="inv-x", EDY_RDP_SELKIES_PROC=proc)
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertNotIn("Permission denied", r.stderr)
+        self.assertTrue([c for c in self.calls() if "DISPLAY=:42" in c] or os.path.exists(os.path.join(self.d, "edy-rdp-selkies-x11")), "the readable one was used")
+        r = self.run_phase("reap", INVOCATION_ID="inv-x", EDY_RDP_SELKIES_PROC=proc)
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertNotIn("Permission denied", r.stderr)
 
 
 class DesktopIsolationAndLogoff(unittest.TestCase):
