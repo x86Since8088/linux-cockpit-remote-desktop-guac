@@ -126,7 +126,10 @@ def request(path, run_uid, req, timeout=15.0):
                 raise CtlError("bad-peer", "the control channel is not served by the session's account")
         except OSError:
             raise CtlError("bad-peer", "the control channel's server is gone")
-        _write_line(s, req)
+        try:
+            _write_line(s, req)
+        except OSError:
+            pass                                    # the server already answered (a refusal) and closed: its reply is still readable
         return _read_line(s, MAX_REPLY, time.monotonic() + timeout)
     except OSError:
         raise CtlError("no-channel", "the application's control channel is not available")
