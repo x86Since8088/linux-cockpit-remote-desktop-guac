@@ -9,19 +9,17 @@
 #     an ACL entry for this one uid) and checks it again with the same code (edy_rdp_apps);
 #   * builds the environment: the session's own (the X11-only variables the start script exported) plus the profile's
 #     validated variables, never one on the deny list;
-#   * for an app that hands off to a running instance of itself (Firefox) runs the Selkies-private wrapper instead;
+#   * applies the shims that match the application (docs/SHIMS.md): the wrapper of an app that hands off to a running instance of
+#     itself (Firefox: its own profile), the snap-readable X cookie copy, the companion's activation environment;
 #   * when the profile asks for a window manager other than Selkies' own, starts it (openbox maximising every normal
 #     window, matchbox) before the app and stops it after;
 #   * runs the program (an argument list: no shell), waits for it, and then STOPS THE UNIT: Selkies restarts an exited
 #     session command, so the application exiting must end the session from here.
 # Nothing here reads a file from the user's home as root; it runs as the user and only reads the one file addressed to it.
 # edy-rdp:schema app-profile
-import json
 import os
-import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +27,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import edy_rdp_apps as A  # noqa: E402
+import edy_rdp_shims as SH  # noqa: E402
+import edy_rdp_shim_run as SR  # noqa: E402
 
 LIBEXEC = os.environ.get("EDY_RDP_SELKIES_LIBEXEC") or os.path.dirname(os.path.abspath(__file__))
 SECRET_DIR = os.environ.get("EDY_RDP_SELKIES_SECRET_DIR", "/run/edy-rdp-selkies-secret")
@@ -45,32 +45,14 @@ def load_profile(app, schemas, secret_dir=SECRET_DIR, uid=None, owner_uid=0):
     if not A.APP_ID_RE.match(app):
         raise ValueError("bad app id")
     path = os.environ.get("EDY_RDP_SELKIES_APP_FILE") or os.path.join(secret_dir, "%d-app-%s.json" % (uid, app))
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022 or st.st_uid != owner_uid or st.st_size > A.MAX_PROFILE_BYTES:
-            raise ValueError("the profile file has the wrong owner, mode or size")
-        doc = json.loads(os.read(fd, A.MAX_PROFILE_BYTES + 1).decode("utf-8"))
-    finally:
-        os.close(fd)
-    prof, err = A.validate_profile(doc, schemas)
-    if prof is None:
-        raise ValueError("invalid profile: %s" % err)
-    if prof["id"] != app:
-        raise ValueError("profile id does not match the instance")
-    return prof
+    return A.load_profile_file(path, schemas, app, owner_uid)
 
 
-def build_argv(profile, schemas, libexec=LIBEXEC):
-    """The argv to run: the profile's command, with the Selkies-private wrapper in place of an app that hands off to a running
-    instance of itself (the wrapper exists in libexec; otherwise the command runs as given)."""
+def build_argv(profile, schemas, libexec=LIBEXEC, plan=None):
+    """The argv to run: the profile's command, run through the wrapper of the matching shim (`plan`, from the shim engine) when one
+    applies and the engine's program exists in libexec; otherwise the command as given."""
     argv = list(profile["command"])
-    w = A.single_instance_wrapper(argv, schemas)
-    if w:
-        path = os.path.join(libexec, w)
-        if os.access(path, os.X_OK):
-            return [path] + argv[1:]
-    return argv
+    return plan.argv(argv, libexec) if plan is not None else argv
 
 
 def build_env(profile, schemas, base):
@@ -81,30 +63,6 @@ def build_env(profile, schemas, base):
             env[k] = v
     env["EDY_RDP_SELKIES_APP"] = profile["id"]
     return env
-
-
-def private_xauth(env, app):
-    """The snap AppArmor profiles deny $XDG_RUNTIME_DIR/Xauthority (Selkies' X cookie) but allow /run/user/<uid>/xauth_*: copy
-    the cookie there (0600, the user's own, a name of our own) and point XAUTHORITY at the copy for the application and the
-    window manager. Returns the copy's path, or None (no cookie / cannot copy: the start script's xhost grant still applies)."""
-    src, rt = env.get("XAUTHORITY"), env.get("XDG_RUNTIME_DIR")
-    if not src or not rt or not os.path.isfile(src):
-        return None
-    dst = os.path.join(rt, "xauth_edy-rdp-selkies-app-%s" % app)
-    tmp = dst + ".new"
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as out, open(src, "rb") as f:
-            out.write(f.read())
-        os.replace(tmp, dst)
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return None
-    env["XAUTHORITY"] = dst
-    return dst
 
 
 def activate_portal_env(env, app, uid=None):
@@ -132,6 +90,18 @@ def activate_portal_env(env, app, uid=None):
     if r.stderr:
         sys.stderr.write(r.stderr.decode("utf-8", "replace"))
     return r.returncode == 0
+
+
+def shim_plan(app, prof, env):
+    """The launcher's part of the shims (SR.run_launch_stage). A shim engine that cannot start is a warning here, never a failed
+    launch: the start script has already refused to start the session if a shipped shim did not load."""
+    try:
+        ctx, entries, _ = SR.user_context("app", app, prof)
+        ctx.runtime_dir = env.get("XDG_RUNTIME_DIR") or ctx.runtime_dir
+        return SR.run_launch_stage(entries, ctx, env)
+    except (OSError, ValueError, KeyError, SH.ShimError) as e:
+        print("edy-rdp-selkies-app-exec: shims not applied (%s); continuing" % e, file=sys.stderr)
+        return SR.LaunchPlan()
 
 
 def workdir(profile):
@@ -181,14 +151,14 @@ def main(argv):
         stop_unit(app) if A.APP_ID_RE.match(app) else None
         return 3
     env = build_env(prof, schemas, os.environ)
-    xauth = private_xauth(env, app)
+    plan = shim_plan(app, prof, env)                       # the shims: snap-readable cookie copy (XAUTHORITY of the program and the wm), wrapper
     activate_portal_env(env, app)                          # companion: synchronous, before the window manager and the program
     wm, wmdir = start_wm(os.environ.get("EDY_RDP_SELKIES_APP_WM", "selkies"), env)
     if wm is not None:
         time.sleep(0.5)                                    # the window manager owns the screen before the first window maps
     child = None
     try:
-        child = subprocess.Popen(build_argv(prof, schemas), env=env, cwd=workdir(prof), stdin=subprocess.DEVNULL)
+        child = subprocess.Popen(build_argv(prof, schemas, LIBEXEC, plan), env=env, cwd=workdir(prof), stdin=subprocess.DEVNULL)
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(sig, lambda s, f: child.send_signal(s))
         rc = child.wait()
@@ -200,11 +170,7 @@ def main(argv):
             wm.terminate()
         if wmdir:
             shutil.rmtree(wmdir, ignore_errors=True)
-        if xauth:
-            try:
-                os.unlink(xauth)
-            except OSError:
-                pass
+        plan.cleanup()
     stop_unit(app)
     return rc if rc >= 0 else 128 - rc
 

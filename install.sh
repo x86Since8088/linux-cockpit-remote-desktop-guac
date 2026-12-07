@@ -40,6 +40,8 @@ PAGE=(manifest.json index.html guac-rdp.js guac-proto.js guac-rdp.css sessionfor
 # It must contain servable assets and nothing else; the top level stays per-file
 # and the payload root is never linked.
 PAGE_DIRS=(guacamole-common-js schema)
+# Payload directories that are NOT served by the page: read by the root-owned broker and the shim helper beside selkies/ (docs/SHIMS.md).
+PAYLOAD_DIRS=(shims)
 # A SECOND Cockpit package, linked as a real directory TREE (the Selkies web client has an assets/
 # subdirectory). "src-dir:cockpit-package-name". It is a separate package on purpose: the Selkies
 # client needs eval/blob in its Content-Security-Policy and Cockpit sets a CSP per package, so the
@@ -74,7 +76,7 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
          selkies/edy-rdp-selkies-companion.py:edy-rdp-selkies-companion
          selkies/edy-rdp-selkies-start.sh:edy-rdp-selkies-start
          selkies/edy-rdp-selkies-logoff.py:edy-rdp-selkies-logoff
-         selkies/edy-rdp-selkies-firefox.sh:edy-rdp-selkies-firefox
+         selkies/edy-rdp-selkies-shim.py:edy-rdp-selkies-shim
          selkies/edy-rdp-selkies-app-exec.py:edy-rdp-selkies-app-exec
          depcheck/edy-rdp-depsnapshot.py:edy-rdp-depsnapshot
          selfupdate/edy-rdp-selfupdate-apply.py:edy-rdp-selfupdate-apply
@@ -86,7 +88,11 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
 LIBS=(lib/edy-rdp-env.sh:edy-rdp-env.sh
       lib/edy-rdp-requires.sh:edy-rdp-requires.sh
       selkies/edy_rdp_companion.py:edy_rdp_companion.py
-      selkies/edy_rdp_apps.py:edy_rdp_apps.py)
+      selkies/edy_rdp_apps.py:edy_rdp_apps.py
+      selkies/edy_rdp_shims.py:edy_rdp_shims.py
+      selkies/edy_rdp_shim_run.py:edy_rdp_shim_run.py
+      selkies/edy_rdp_vdf.py:edy_rdp_vdf.py
+      selkies/edy_rdp_mounts.py:edy_rdp_mounts.py)
 UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        edy-rdp-relay.service edy-rdp-reaper.service edy-rdp-reaper.timer
        edy-rdp-headless@.service edy-rdp-firewall.service
@@ -117,7 +123,9 @@ UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        # enables the socket, and nothing here is enabled by --with-units.
        edy-rdp-selkies.socket edy-rdp-selkies-broker.service
        # the companion-account provisioning one-shots (started only by the broker; never enabled)
-       edy-rdp-selkies-companion-enable@.service edy-rdp-selkies-companion-disable@.service)
+       edy-rdp-selkies-companion-enable@.service edy-rdp-selkies-companion-disable@.service
+       # the ONE-SHOT root unit of the shims' root steps (idmapped mounts, the shared Steam library): started only by the broker
+       edy-rdp-selkies-shim@.service)
 # System files that are COPIED (rendered where they carry a placeholder), because
 # the software that reads them - systemd-tmpfiles, dbus, polkit, nft - does not
 # follow a symlink out of its own configuration directory in every distro's
@@ -138,15 +146,17 @@ SYSFILES=(systemd/edy-rdp-tmpfiles.conf:/usr/lib/tmpfiles.d/edy-rdp.conf
           # "Log off remote desktop": in a data dir ONLY the Selkies desktop puts on XDG_DATA_DIRS, never
           # in /usr/share/applications (it must not appear in the physical GNOME menu).
           selkies/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop:/usr/share/edy-rdp/selkies-desktop/applications/edy-rdp-selkies-logoff.desktop
-          # Same-id shadows (the dir is prepended to XDG_DATA_DIRS, so they apply ONLY inside the Selkies desktop):
-          # Firefox with its own profile (so it does not open in the physical Firefox), and GNOME Settings / Shell
-          # Extensions hidden (they configure the physical GNOME session).
-          selkies/selkies-desktop/applications/firefox_firefox.desktop:/usr/share/edy-rdp/selkies-desktop/applications/firefox_firefox.desktop
-          selkies/selkies-desktop/applications/org.gnome.Settings.desktop:/usr/share/edy-rdp/selkies-desktop/applications/org.gnome.Settings.desktop
-          selkies/selkies-desktop/applications/org.gnome.Shell.Extensions.desktop:/usr/share/edy-rdp/selkies-desktop/applications/org.gnome.Shell.Extensions.desktop)
+          # (The same-id shadows of Firefox and GNOME Settings / Shell Extensions are SHIMS now: shims/firefox-selkies-profile.yaml
+          # and shims/hide-gnome-settings.yaml write them per session; docs/SHIMS.md.)
+          )
 # Units of an OLDER payload that this one no longer ships (1.12.x ran the desktop as a system
 # template). Removed on install and uninstall so a stale template cannot start a private-bus desktop.
 OBSOLETE_UNITS=(edy-rdp-selkies@.service)
+# Files of an OLDER payload (1.17.x) that are shims now. A stale static copy would keep shadowing the desktop entry even with the shim off.
+OBSOLETE_FILES=(/usr/share/edy-rdp/selkies-desktop/applications/firefox_firefox.desktop
+                /usr/share/edy-rdp/selkies-desktop/applications/org.gnome.Settings.desktop
+                /usr/share/edy-rdp/selkies-desktop/applications/org.gnome.Shell.Extensions.desktop
+                /usr/libexec/edy-rdp/edy-rdp-selkies-firefox)
 SEEDS=()
 ENVDEFAULT=.envdefault
 REQUIRES=requires.txt          # OS prerequisites + guacd image (parsed by lib/edy-rdp-requires.sh)
@@ -437,6 +447,7 @@ preflight() {
 
     for f in "${PAGE[@]}";      do [[ -f "$SRC/$f" ]] || miss+=("$f"); done
     for f in "${PAGE_DIRS[@]}"; do [[ -d "$SRC/$f" ]] || miss+=("$f/"); done
+    for f in "${PAYLOAD_DIRS[@]}"; do compgen -G "$SRC/$f/*.yaml" >/dev/null || miss+=("$f/*.yaml"); done
     for f in "${PAGE_PKGS[@]}"; do [[ -f "$SRC/$(pkg_src "$f")/manifest.json" ]] || miss+=("$(pkg_src "$f")/manifest.json"); done
     for f in "${LIBEXEC[@]}";   do [[ -f "$(libexec_src "$f")" ]] || miss+=("${f%%:*}"); done
     for f in "${LIBS[@]}";      do [[ -f "$(libexec_src "$f")" ]] || miss+=("${f%%:*}"); done
@@ -924,7 +935,8 @@ do_uninstall() {
         systemctl daemon-reload || true
         systemctl reset-failed 2>/dev/null || true   # else a removed unit lingers as failed
     fi
-    for f in "${SYSFILES[@]}"; do remove_file "$D${f#*:}"; done
+    for f in "${SYSFILES[@]}" ; do remove_file "$D${f#*:}"; done
+    for f in "${OBSOLETE_FILES[@]}"; do remove_file "$D$f"; done
     remove_dir_if_empty "$D/usr/share/edy-rdp/selkies-desktop/applications"; remove_dir_if_empty "$D/usr/share/edy-rdp/selkies-desktop"; remove_dir_if_empty "$D/usr/share/edy-rdp"
     # I61: removing the sysctl drop-in only stops the NEXT boot reserving the
     # headless ports; the running kernel still holds the list. Release it - but
@@ -1055,6 +1067,8 @@ do_install() {
         fi
         chmod 0644 "$dst.new"; mv -f -- "$dst.new" "$dst"; say installed "$dst"
     done
+
+    for f in "${OBSOLETE_FILES[@]}"; do remove_file "$D$f"; done
 
     # units: rendered and PLACED. Never enabled, started, stopped or disabled.
     if [[ "$KIND" == dev && $WITH_UNITS -eq 0 ]]; then

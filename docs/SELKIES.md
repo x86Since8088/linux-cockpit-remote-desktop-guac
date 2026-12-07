@@ -483,6 +483,16 @@ Broker ops: `start` takes an optional `timers` ({disconnected, input, lifetime i
   --with-selkies`, and Playwright: Session modal, desktop, typing, inside the desktop `systemctl --user is-system-running` answers and `systemd-run --user --scope true` succeeds on the user's real bus, TTL renewal, a second user, leak scan, no CSP refusal / AudioWorklet error on load, a second login of the same
   user superseding the first (no ping-pong, Take it back).
 
+## Shims (1.18.0)
+
+The one-off adjustments of this document (X11 only, no portals in This login, the activation environment of the Separate account, the
+snap-readable X cookie, Firefox's own profile, hiding GNOME Settings, the "Log off remote desktop" launcher) are YAML **shims** now:
+`shims/*.yaml` checked against `schema/shim.json`, run by `edy-rdp-selkies-shim`. The start script keeps only the account checks, the
+password and application files, the audio sink and the `exec` of Selkies; its `run` phase asks `edy-rdp-selkies-shim user env` for the
+variables to set and exits 3 if a shipped shim does not load. Root steps (idmapped mounts for Steam, the shared library folder) run in the
+one-shot unit `edy-rdp-selkies-shim@.service` started by the broker. Everything is in `docs/SHIMS.md`; the behaviour of each mode is pinned
+by `tests/golden/modes.json`.
+
 ## One application instead of the desktop (1.17.0)
 
 The same broker, unit, frame and key handling stream a single application: see `docs/APPS.md` (the Applications tab, the profile, the

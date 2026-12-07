@@ -1,0 +1,29 @@
+# edy-rdp:schema shim
+# X11 ONLY, for every Selkies session (desktop and application, This login and Separate account).
+# The user's runtime directory also holds the PHYSICAL GNOME session's wayland-0 socket, and libwayland falls back to that
+# default name when WAYLAND_DISPLAY is unset, so a GTK4/libadwaita app would open on the host's monitor. Every toolkit is
+# forced to X11. DISABLE_WAYLAND: the snapcraft gnome/kde desktop-launch (snap apps such as LibreOffice) otherwise defaults to
+# wayland-0 and exports GDK_BACKEND=wayland & co; it skips all of that when DISABLE_WAYLAND is non-empty. The WAYLAND_DISPLAY
+# decoy is a path that is never a socket (a regular empty file): connect() on it fails, which protects raw libwayland clients.
+id: x11-env
+title: Keep every application on the Selkies X11 display
+order: 10
+match:
+  runs_in: [login, companion]
+steps:
+  - env:
+      set:
+        DISABLE_WAYLAND: "1"
+        GDK_BACKEND: x11
+        QT_QPA_PLATFORM: xcb
+        SDL_VIDEODRIVER: x11
+        MOZ_ENABLE_WAYLAND: "0"
+        ELECTRON_OZONE_PLATFORM_HINT: x11
+        CLUTTER_BACKEND: x11
+        XDG_SESSION_TYPE: x11
+  - profile_dir:
+      path: "{runtime_dir}/edy-rdp-selkies-no-wayland"
+      kind: empty_file
+  - env:
+      set:
+        WAYLAND_DISPLAY: "{runtime_dir}/edy-rdp-selkies-no-wayland"

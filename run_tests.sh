@@ -48,6 +48,9 @@ python3 -W ignore "$SRC/tests/session_schema_test.py" || { echo "  FAIL"; fail=1
 echo "== Applications page: schemas, profile validator (shared corpus), admin catalog, per-app launcher =="
 python3 -W ignore "$SRC/tests/apps_test.py" || { echo "  FAIL"; fail=1; }
 
+echo "== Shims: schema, shipped shims, loader, placeholder/path safety, privilege split, lock, idmap mount (mocked), sync fallback, VDF, golden modes =="
+python3 -W ignore "$SRC/tests/shims_test.py" || { echo "  FAIL"; fail=1; }
+
 echo "== JS unit tests (keyboard remap: parenleft/parenright/less/greater/bar, incl. international layouts) =="
 if command -v node >/dev/null 2>&1; then
   ( cd "$SRC" && node --test tests/js/*.test.js ) || { echo "  FAIL"; fail=1; }

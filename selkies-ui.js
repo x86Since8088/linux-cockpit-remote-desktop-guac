@@ -201,10 +201,13 @@
                          app: x.app || "", appName: x.app_name || "", appIcon: x.app_icon || "",
                          label: (T.modes[x.mode] || {}).label || x.mode, text: state,
                          timersLine: F(T.timersLine, { disc: d(x.idle_ttl), input: d(x.input_ttl), life: d(x.life_ttl) }),
-                         overrides: x.overrides || {}, labels: { edit: T.edit, save: T.save, cancel: T.cancel, keep: T.modes && "Keep Running" } };
+                         shims: Array.isArray(x.shims) ? x.shims.slice() : [], overrides: x.overrides || {}, labels: { edit: T.edit, save: T.save, cancel: T.cancel, keep: T.modes && "Keep Running" } };
             });
         }, function () { return []; });
     }
+    // the shims matching an application profile (broker-validated) and the report of every loaded shim file
+    function shimsFor(profile) { return ctl && usable() ? ctl.shims(profile) : Promise.reject(new Error("unavailable")); }
+    function shimsReport() { return ctl && usable() ? ctl.shimsReport() : Promise.reject(new Error("unavailable")); }
     function stopSession(publicHandle) { return ctl ? ctl.stopPublic(publicHandle) : Promise.reject(new Error("unavailable")); }
     // change the timers of a running desktop (public handle from listRows); minutes in, the broker validates and clamps
     function setTimersOf(publicHandle, form) {
@@ -696,6 +699,19 @@
             row("Applications: " + w + " (optional)", wms[w].available ? "installed" : "not installed (optional host package " + wms[w].binary + ")");
         });
         row("Applications per user (at most)", String(probeInfo.max_apps || "?"));
+        renderShimDeps(body, row);
+    }
+    // docs/SHIMS.md: every loaded shim, the file it came from and its validation result (an invalid file is listed with why it was skipped)
+    function renderShimDeps(body, row) {
+        if (!ctl || !usable()) return;
+        shimsReport().then(function (r) {
+            if (!r || !r.ok) { row("Shims", "the broker did not answer", true); return; }
+            if (r.engine === false) { row("Shims", "engine not available" + (r.yaml === false ? " (python3-yaml is missing)" : ""), true); return; }
+            (r.files || []).forEach(function (f) {
+                row("Shim file " + f.file.replace(/^.*\//, "") + " (" + f.source + ")", f.ok ? "valid" + (f.id ? ", id " + f.id : "") + (f.overrides ? ", overrides the shipped one" : "") : "SKIPPED: " + f.error, !f.ok);
+            });
+            if (!(r.files || []).length) row("Shims", "none found", true);
+        }, function () { /* the rows above stay */ });
     }
 
     function init(e) {
@@ -750,6 +766,6 @@
                                  return { "selkies.usable": usable(), "companion.mapped": companionMapped(),
                                           "wm.openbox": !!(w.openbox && w.openbox.available), "wm.matchbox": !!(w.matchbox && w.matchbox.available) };
                              },
-                             companionWanted: companionWanted, listRows: listRows, setTimersOf: setTimersOf, timersFromMinutes: timersFromMinutes,
+                             companionWanted: companionWanted, listRows: listRows, shimsFor: shimsFor, shimsReport: shimsReport, setTimersOf: setTimersOf, timersFromMinutes: timersFromMinutes,
                              _state: function () { return ctl ? ctl.state() : null; } };
 })(window);

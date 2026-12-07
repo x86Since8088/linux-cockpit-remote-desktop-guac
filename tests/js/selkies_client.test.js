@@ -102,7 +102,7 @@ test("begin: start then issue; state never carries the key or the handle", async
     assert.strictEqual(st.phase, "ready"); assert.strictEqual(st.haveKey, true);
     const dump = JSON.stringify(c.state()) + JSON.stringify(Object.keys(c)) + String(c.begin);
     assert.ok(!/K\d|H\d/.test(JSON.stringify(c.state())));
-    assert.deepStrictEqual(Object.keys(c).sort(), ["begin", "companionDisable", "companionEnable", "companionStatus", "end", "list", "openStream", "probe", "refresh", "release", "sessionGone", "setApp", "setMode", "setTimers", "setTimersOf", "state", "stopPublic", "takeBack"]);
+    assert.deepStrictEqual(Object.keys(c).sort(), ["begin", "companionDisable", "companionEnable", "companionStatus", "end", "list", "openStream", "probe", "refresh", "release", "sessionGone", "setApp", "setMode", "setTimers", "setTimersOf", "shims", "shimsReport", "state", "stopPublic", "takeBack"]);
     assert.deepStrictEqual(r.log.map((x) => x.op), ["start", "issue"]);
     void dump;
 });

@@ -144,6 +144,10 @@
         function probe() { return rpc({ op: "probe" }, 15000); }
         // The caller's desktops with their timers (administrators: everyone's), and a change of one's timers.
         function list() { return rpc({ op: "list" }, 15000); }
+        // The shims (docs/SHIMS.md) matching an application profile (the broker validates it) or the plain desktop of `mode`, and the
+        // report of every loaded shim file (Dependencies / Self Tests).
+        function shims(app, mode) { return rpc(app ? { op: "shims", app: app } : { op: "shims", mode: mode || "login" }, 15000); }
+        function shimsReport() { return rpc({ op: "shims-report" }, 15000); }
         function stopPublic(publicHandle) { return rpc({ op: "stop", public: publicHandle }, 60000); }
         function setTimersOf(publicHandle, timers) { return rpc({ op: "set-timers", public: publicHandle, timers: timers }, 15000); }
         var startTimers = null;      // sent with the next `start` (seconds + keep), then forgotten
@@ -310,7 +314,7 @@
                 return true;
             }, function () { return false; });
         }
-        return { probe: probe, list: list, stopPublic: stopPublic, setTimersOf: setTimersOf, setTimers: setTimers, companionStatus: companionStatus, companionEnable: companionEnable,
+        return { probe: probe, list: list, shims: shims, shimsReport: shimsReport, stopPublic: stopPublic, setTimersOf: setTimersOf, setTimers: setTimers, companionStatus: companionStatus, companionEnable: companionEnable,
                  companionDisable: companionDisable, setMode: setMode, setApp: setApp, begin: begin, refresh: refresh, openStream: openStream,
                  release: release, end: end, state: state, takeBack: takeBack, sessionGone: sessionGone };
     }

@@ -3377,6 +3377,10 @@
                 if (c[2] && window.GuacAppsUI && window.GuacAppsUI.iconNode) e.insertBefore(window.GuacAppsUI.iconNode(x.appName || x.app, x.appIcon), e.firstChild);
                 tr.appendChild(e);
             });
+            if (x.shims && x.shims.length) {                  // docs/SHIMS.md: the shims applied to this session
+                var sh = document.createElement("div"); sh.className = "hint"; sh.setAttribute("data-session-shims", "1");
+                sh.textContent = "Shims: " + x.shims.join(", "); tr.children[1].appendChild(sh);
+            }
             var act = document.createElement("td"), eb = document.createElement("button");
             if (x.app) {                                      // an application: attach to it again, or stop it
                 var cb = document.createElement("button"), sb = document.createElement("button");
@@ -3967,6 +3971,26 @@
                 }, function (e) {
                     return { status: "skip", detail: String(e) };
                 });
+            }
+        },
+        {
+            name: "Shim files load and validate",
+            // docs/SHIMS.md: every shipped shim (shims/*.yaml) and administrator shim (/etc/edy-rdp/shims.d) is validated against
+            // schema/shim.json by the broker. A shipped shim that does not load makes the session start fail closed; an invalid
+            // administrator file is skipped and named here. Read-only: the broker evaluates nothing and starts nothing.
+            run: function () {
+                var s = window.GuacSelkiesUI;
+                if (!s || !s.shimsReport) return Promise.resolve({ status: "skip", detail: "Selkies is not available on this host" });
+                return s.shimsReport().then(function (r) {
+                    if (!r || !r.ok) return { status: "skip", detail: "the broker did not answer the shim report" };
+                    if (r.engine === false) return { status: "fail", detail: "the shim engine did not start" + (r.yaml === false ? " (python3-yaml is missing)" : "") };
+                    var bad = (r.files || []).filter(function (f) { return !f.ok; });
+                    var shipped = bad.filter(function (f) { return f.source === "shipped"; });
+                    var detail = (r.shims || []).length + " shim(s) loaded from " + (r.files || []).length + " file(s)";
+                    if (shipped.length) return { status: "fail", detail: "a SHIPPED shim does not load, sessions will not start: " + shipped.map(function (f) { return f.file + ": " + f.error; }).join("; ") };
+                    if (bad.length) return { status: "fail", detail: detail + "; skipped: " + bad.map(function (f) { return f.file + ": " + f.error; }).join("; ") };
+                    return { status: "pass", detail: detail };
+                }, function (e) { return { status: "skip", detail: String(e && e.message || e) }; });
             }
         },
         {

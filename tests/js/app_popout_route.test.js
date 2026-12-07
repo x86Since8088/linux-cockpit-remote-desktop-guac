@@ -77,19 +77,19 @@ function load(probeResult, opts) {
     global.GuacSelkiesLib = {
         create: () => ({
             probe: () => gate.then(() => { log.order.push('probe-answered'); return probeResult; }),
-            setMode() {}, setApp: (r) => log.setApp.push(r), state: () => ({}),
-            begin: () => { log.order.push('begin'); log.begin++; return new Promise(() => {}); },
+            setMode() {}, setApp: (r) => { if (r) log.setApp.push(r); }, state: () => (opts.state || {}),
+            begin: () => { log.order.push('begin'); log.begin++; return opts.begin ? opts.begin() : new Promise(() => {}); },
             sessionGone: () => Promise.resolve(false), end: () => Promise.resolve()
         })
     };
     delete require.cache[require.resolve('../../selkies-ui.js')];
     delete global.GuacSelkiesUI;
     require('../../selkies-ui.js');
-    global.GuacSelkiesUI.init({
+    global.GuacSelkiesUI.init(Object.assign({
         $: () => el(), form: { setFacts() {}, sync() {}, fieldState: () => ({ applies: false }), bind() {} },
         setStatus: (t, k) => log.status.push([t, k]), setBusy: (b) => log.busy.push(b),
-        popoutApp: () => (opts.noApp ? null : { app: 'text-editor', mode: 'login', name: null }), applySession() {}
-    });
+        popoutApp: () => (opts.noApp ? null : opts.popout || { app: 'text-editor', mode: 'login', name: null }), applySession() {}
+    }, opts.env || {}));
     return { log, release, S: global.GuacSelkiesUI };
 }
 
@@ -128,4 +128,71 @@ test('selkies-ui: connectPopoutApp does nothing in a window that is not an appli
     await t.S.connectPopoutApp();
     assert.strictEqual(t.log.begin, 0);
     assert.deepStrictEqual(t.log.status, []);
+});
+
+// ---- instance-exact windows: sid= -------------------------------------------------------------------------
+const SID = '0123456789abcdef';
+test('sid: the pop-out URL carries the session id and the window is named per session; app/appmode stay', () => {
+    const t = load({ ok: true, installed: true, usable: true }, { noApp: true });
+    const opens = [];
+    global.open = (url, name) => { opens.push({ url, name }); return { closed: false, focus() {}, location: { href: 'https://x/#seat' } }; };
+    global.location = { href: 'https://h:9090/cockpit/guac/index.html#tab=apps' };
+    t.S.openApp({ resume: 'code', mode: 'login', sid: SID }, { id: 'code', name: 'Code', mode: 'login', sid: SID }, 'popout');
+    assert.strictEqual(opens[0].url, '', 'an existing window of that name is focused, never navigated');
+    assert.strictEqual(opens[0].name, 'edy-rdp-app-' + SID);
+    t.S.openApp({ app: { id: 'code' }, mode: 'login' }, { id: 'code', name: 'Code', mode: 'login' }, 'popout');   // a launch: no sid yet
+    assert.strictEqual(opens[1].name, 'edy-rdp-app-launch-code');
+    assert.ok(/app=code&appmode=login&appname=Code&go=1$/.test(opens[1].url) && !/sid=/.test(opens[1].url));
+});
+test('sid: a new window for a sid is pointed at the URL (with sid); a live one is left alone', () => {
+    let t = load({ ok: true, installed: true, usable: true }, { noApp: true });
+    global.location = { href: 'https://h:9090/cockpit/guac/index.html#tab=apps' };
+    const win = { closed: false, focus() {}, location: { href: 'about:blank' } };
+    global.open = () => win;
+    t.S.openApp({ resume: 'code', mode: 'login', sid: SID }, { id: 'code', name: 'Code', mode: 'login', sid: SID }, 'popout');
+    assert.ok(/#seat&target=isolated&stream=selkies&app=code&appmode=login&appname=Code&sid=0123456789abcdef&go=1$/.test(win.location.href), win.location.href);
+    const live = { closed: false, focus() {}, location: { href: 'https://h/#seat&sid=' + SID } };
+    global.open = () => live;
+    t = load({ ok: true, installed: true, usable: true }, { noApp: true });
+    t.S.openApp({ resume: 'code', mode: 'login', sid: SID }, { id: 'code', name: 'Code', mode: 'login', sid: SID }, 'popout');
+    assert.strictEqual(live.location.href, 'https://h/#seat&sid=' + SID, 'a live window is not navigated (its stream would restart)');
+});
+test('sid: a pop-out with a sid asks the broker for exactly that session', async () => {
+    const t = load({ ok: true, installed: true, usable: true }, { popout: { app: 'code', mode: 'login', name: null, sid: SID }, begin: () => Promise.reject(new Error('stop')) });
+    t.release();
+    await t.S.connectPopoutApp();
+    assert.deepStrictEqual(t.log.setApp.pop(), { resume: 'code', mode: 'login', sid: SID });
+});
+test('sid: an ended session shows the ended state with Launch again and starts nothing', async () => {
+    const po = { app: 'code', mode: 'login', name: 'Code', sid: SID }, ended = [];
+    const t = load({ ok: true, installed: true, usable: true }, { popout: po, begin: () => Promise.reject(new Error('not-running')), env: { appEnded: (text, again) => ended.push({ text, again }) } });
+    global.GuacAppsUI = { launchRequest: (id) => Promise.resolve({ req: { app: { id }, mode: 'login' }, info: { id, name: 'Code', mode: 'login' }, session: {} }) };
+    t.release();
+    await t.S.connectPopoutApp();
+    assert.strictEqual(ended.length, 1);
+    assert.strictEqual(ended[0].text, 'This Code session has ended.');
+    assert.deepStrictEqual(t.log.setApp, [{ resume: 'code', mode: 'login', sid: SID }], 'only the resume was asked; no start request');
+    assert.strictEqual(t.log.begin, 1);
+    await ended[0].again();                                            // Launch again is the only way to a new session
+    assert.deepStrictEqual(t.log.setApp.pop(), { app: { id: 'code' }, mode: 'login' });
+    assert.strictEqual(po.sid, null, 'the dead sid is dropped');
+    delete global.GuacAppsUI;
+});
+test('sid: once the session exists the window keeps it (hash, refresh) and renames itself', async () => {
+    const set = [];
+    const po = { app: 'code', mode: 'login', name: 'Code', sid: null };
+    const t2 = load({ ok: true, installed: true, usable: true }, { popout: po, state: { sid: SID }, begin: () => Promise.resolve(), env: { setSid: (x) => set.push(x) } });
+    global.document.createElement = () => ({ setAttribute() {}, addEventListener() {}, style: {}, classList: { add() {} }, appendChild() {} });
+    t2.release();
+    try { await t2.S.connectPopoutApp(); } catch (e) { /* showFrame needs a real page */ }
+    assert.deepStrictEqual(set, [SID]);
+    assert.strictEqual(global.name, 'edy-rdp-app-' + SID);
+});
+test('sid: guac-rdp parses sid from the hash, setSid writes it into the hash, Active Sessions and the card connect by sid', () => {
+    assert.ok(/\[#&\]sid=\(\[0-9a-f\]\{16\}\)/.test(SRC));
+    assert.ok(/POPOUT_APP\.sid = sid \|\| null;[\s\S]*?keep\.push\("sid=" \+ encodeURIComponent\(sid\)\);[\s\S]*?writeHash\(/.test(SRC));
+    assert.ok(/sel\.openApp\(\{ resume: x\.app, mode: x\.mode, sid: x\.public \}/.test(SRC), 'Active Sessions');
+    const APPS = fs.readFileSync(path.join(ROOT, 'apps-ui.js'), 'utf8');
+    assert.ok(/\{ resume: p\.id, mode: mode, sid: run\.public \}/.test(APPS), 'the app card');
+    assert.ok(/ap\.sid \? \["sid=" \+ encodeURIComponent\(ap\.sid\)\]/.test(SRC), 'Pop-out of a streaming app keeps the session');
 });

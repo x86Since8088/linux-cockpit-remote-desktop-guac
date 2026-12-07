@@ -1,0 +1,13 @@
+# edy-rdp:schema shim
+# SEPARATE ACCOUNT only. Its user manager exists only for Selkies, so DISPLAY & co are imported into it (systemd and D-Bus
+# activation environment) SYNCHRONOUSLY, before the window manager and the program start: a program that asks for
+# org.freedesktop.portal.Desktop right at its start then finds the display (imported later, the call waited out
+# xdg-desktop-portal's 120 s timeout). A portal stuck from an earlier attempt (it started with no DISPLAY) is reset first.
+# ONE DISPLAY fits: the desktop's if it runs, else the newest application's. Never done for This login.
+id: companion-activation-env
+title: Give the Separate account's services the Selkies display
+order: 40
+match:
+  runs_in: [companion]
+steps:
+  - activation_env: {recover_portals: true}

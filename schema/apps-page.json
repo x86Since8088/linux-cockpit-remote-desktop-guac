@@ -119,6 +119,9 @@
     },
     "env": {
       "$ref": "edy-rdp:schema:app-profile#/properties/env"
+    },
+    "shims": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/shims"
     }
   },
   "x-order": [
@@ -138,7 +141,8 @@
     "tdisc",
     "tinput",
     "tlife",
-    "env"
+    "env",
+    "shims"
   ],
   "x-sections": [
     {
@@ -181,6 +185,14 @@
       "title": "Environment",
       "fields": [
         "env"
+      ]
+    },
+    {
+      "id": "shims",
+      "title": "Shims",
+      "intro": "Small, shipped adjustments that make an application work inside a Selkies session (docs/SHIMS.md). Only those that match this application are listed.",
+      "fields": [
+        "shims"
       ]
     }
   ],
@@ -668,6 +680,32 @@
       },
       "manageEnabled": true,
       "errorText": "One NAME=value per line; names are UPPER_CASE letters, digits and underscores, and not one the host reserves (HOME, DISPLAY, LD_*, XDG_SESSION_*, SELKIES_*, EDY_RDP_*, ...)."
+    },
+    "shims": {
+      "id": "ap-shims",
+      "kind": "shims",
+      "path": "shims",
+      "omitEmpty": true,
+      "label": "Shims",
+      "wrap": "ap-shims-wrap",
+      "noteId": "ap-shims-note",
+      "hint": "A shim marked optional can be switched off or on for this application; the others are always applied when they match. A shim that is unavailable says why.",
+      "assist": "A list of the shims the broker says match this application and its mode (the drop-down table of the field is the list itself); nothing to type.",
+      "base": {
+        "visible": true,
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ]
+      },
+      "manageEnabled": true,
+      "errorText": "A shim choice is not valid: use the switches in the list."
     }
   },
   "x-catalog": {
@@ -765,6 +803,10 @@
     "launchFailed": "{name} could not be started: {why}",
     "needSelkies": "Selkies is not available on this host, so applications cannot be launched.",
     "tooMany": "You already run {max} applications. Close one first.",
-    "connecting": "Connecting to {name}…"
+    "connecting": "Connecting to {name}…",
+    "shimsNone": "No shim matches this application.",
+    "shimsLoading": "Looking up the shims…",
+    "shimsEngine": "The shim engine is not available on this host.",
+    "shimsFailed": "The shim list could not be read: {why}"
   }
 }
