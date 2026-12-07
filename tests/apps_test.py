@@ -493,6 +493,101 @@ class XCloseUsesTheAppEnv(unittest.TestCase):
         self.assertIn("not installed", why[0])
 
 
+class SessionCookieFile(unittest.TestCase):
+    """Selkies' one shared Xauthority (a single wild entry) becomes a per-session file python-xlib matches."""
+
+    def setUp(self):
+        import edy_rdp_shim_run as SR
+        self.SR = SR
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.shared = os.path.join(self.d, "Xauthority")
+        self.cookie = bytes(range(16))
+        with open(self.shared, "wb") as f:
+            f.write(SR.xauth_pack([(SR.XA_WILD, b"", b"", SR.XA_NAME, self.cookie)]))
+
+    def ctx(self, session="app", app="txt"):
+        return type("C", (), {"runtime_dir": self.d, "session": session, "app_id": app})()
+
+    def test_local_entry_with_host_and_display_number_is_written_0600(self):
+        SR = self.SR
+        dst = SR.session_cookie_path(self.ctx())
+        self.assertEqual(dst, os.path.join(self.d, "edy-rdp-selkies", "app-txt.xauth"))
+        self.assertTrue(SR.write_session_cookie(self.shared, dst, ":7", hostname="h1"))
+        self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(dst)).st_mode), 0o700)
+        ents = SR.xauth_read(dst)
+        self.assertIn((SR.XA_LOCAL, b"h1", b"7", SR.XA_NAME, self.cookie), ents)
+        self.assertIn((SR.XA_WILD, b"", b"", SR.XA_NAME, self.cookie), ents)
+        self.assertFalse(SR.write_session_cookie(os.path.join(self.d, "none"), dst + "2", ":7"), "no cookie: nothing written")
+        self.assertFalse(SR.write_session_cookie(self.shared, dst + "3", "nonsense"))
+
+    def test_python_xlib_matches_the_session_file_but_not_the_shared_one(self):
+        try:
+            from Xlib import xauth
+        except ImportError:
+            self.skipTest("python3-xlib is absent")
+        SR, host = self.SR, "h1"
+        dst = SR.session_cookie_path(self.ctx())
+        SR.write_session_cookie(self.shared, dst, ":7", hostname=host)
+        mine = xauth.Xauthority(dst).get_best_auth(xauth.FamilyLocal, host.encode(), 7)
+        self.assertEqual(mine, (b"MIT-MAGIC-COOKIE-1", self.cookie))
+        with self.assertRaises(Exception):
+            xauth.Xauthority(self.shared).get_best_auth(xauth.FamilyLocal, host.encode(), 7)
+
+    def test_two_sessions_have_their_own_files_and_removal_is_per_session(self):
+        SR = self.SR
+        a, b = self.ctx("app", "txt"), self.ctx("app", "calc")
+        d = self.ctx("desktop", None)
+        for c, n in ((a, ":6"), (b, ":7"), (d, ":5")):
+            self.assertTrue(SR.write_session_cookie(self.shared, SR.session_cookie_path(c), n))
+        paths = {SR.session_cookie_path(c) for c in (a, b, d)}
+        self.assertEqual(len(paths), 3)
+        SR.remove_session_cookie(a)
+        self.assertFalse(os.path.exists(SR.session_cookie_path(a)))
+        self.assertTrue(os.path.exists(SR.session_cookie_path(b)))
+        SR.remove_session_cookie(b); SR.remove_session_cookie(d)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "edy-rdp-selkies")), "the folder goes with the last file")
+        self.assertTrue(os.path.exists(self.shared), "the shared file is never touched")
+
+    def test_launch_stage_points_the_program_at_its_own_file(self):
+        SR = self.SR
+        env = {"XAUTHORITY": self.shared, "XDG_RUNTIME_DIR": self.d, "DISPLAY": ":6"}
+        plan = SR.run_launch_stage([], self.ctx(), env)
+        own = SR.session_cookie_path(self.ctx())
+        self.assertEqual(env["XAUTHORITY"], own)
+        self.assertTrue(os.path.isfile(own))
+        plan.cleanup()
+        self.assertFalse(os.path.exists(own), "removed when the application ends")
+
+    @unittest.skipUnless(shutil.which("Xvfb") and shutil.which("xmessage"), "needs Xvfb and xmessage")
+    def test_real_xvfb_with_the_shared_wild_cookie_closes_politely(self):
+        try:
+            import Xlib  # noqa: F401
+        except ImportError:
+            self.skipTest("python3-xlib is absent")
+        SR, x = self.SR, load_exec()
+        r, w = os.pipe()
+        xv = subprocess.Popen(["Xvfb", "-displayfd", str(w), "-screen", "0", "640x480x24", "-nolisten", "tcp", "-auth", self.shared],
+                              pass_fds=(w,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(w)
+        self.addCleanup(lambda: (xv.terminate(), xv.wait()))
+        n = os.read(r, 16).decode().strip()
+        own = SR.session_cookie_path(self.ctx())
+        self.assertTrue(SR.write_session_cookie(self.shared, own, ":" + n))
+        env = {"DISPLAY": ":" + n, "XAUTHORITY": own}
+        app = subprocess.Popen(["xmessage", "hello"], env=dict(os.environ, **env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: app.poll() is None and app.kill())
+        found = sent = 0
+        why = []
+        end = time.time() + 10
+        while time.time() < end and not sent:
+            found, sent = x.x_close_windows(env, why)
+            time.sleep(0.2)
+        self.assertEqual((found, sent), (1, 1), why)
+        self.assertIsNotNone(app.wait(10))
+
+
 @unittest.skipUnless(shutil.which("Xvfb") and shutil.which("xmessage"), "needs Xvfb and xmessage")
 class PoliteCloseOnXvfb(unittest.TestCase):
     """Close app, for real: a WM_DELETE_WINDOW ClientMessage over python-xlib closes an X client that handles it (no window manager,

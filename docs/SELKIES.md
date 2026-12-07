@@ -290,6 +290,10 @@ the top of `adw_settings_impl_portal_new()`. Companions do not set it.
   `xhost +SI:localuser:<user>` is added on that private display so apps the desktop panel starts need no cookie at all (`xhost` comes
   from x11-xserver-utils; best effort). Both are removed with the session. Verified against a scratch Selkies: a client without a cookie
   is refused before the grant and accepted after it.
+  **Per-session cookie (1.19.2).** Selkies' own file is shared by every session of the uid and rewritten by each new one, and its single
+  wild entry is not matched by python-xlib. Each session therefore first derives `/run/user/<uid>/edy-rdp-selkies/<desktop|app-ID>.xauth`
+  (folder 0700, file 0600; the cookie as FamilyLocal hostname + display number, and as wild) and the snap copy above is made from that
+  file; the launcher, the window manager, Close app and the activation environment use it; it is removed with the session.
 
 **Snap apps (1.13.8).** `selkies session` does not pass our `WAYLAND_DISPLAY` sentinel through to `selkies-desktop` (GDK_BACKEND and
 XDG_SESSION_TYPE do survive), so the sentinel alone protected nothing. The snapcraft gnome `desktop-launch` (LibreOffice snap) then defaulted to

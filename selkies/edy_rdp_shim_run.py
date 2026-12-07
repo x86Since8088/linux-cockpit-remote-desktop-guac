@@ -474,10 +474,123 @@ def _copy_cookie(src, dst):
         return False
 
 
+# ------------------------------------------------------------------------------------------------------------------------
+# THE PER-SESSION X COOKIE FILE. Selkies starts every Xvfb with `-auth $XDG_RUNTIME_DIR/Xauthority` (hardcoded in --host mode): ONE file
+# shared by the desktop and every application session of the uid, rewritten by each new session, with a single FamilyWild entry that
+# python-xlib does not match (it wants FamilyLocal + hostname + display number). So each session derives its OWN file from that one as
+# soon as its display is up: <runtime>/edy-rdp-selkies/<tag>.xauth (0700 folder, 0600 file, the run-as user's), holding the session's
+# cookie as FamilyLocal(hostname, display number) -- python-xlib and libXau -- and as FamilyWild (libXau, xauth). The session's own
+# programs, the polite close and the snap-readable copy use it; it is removed when the session ends.
+# ------------------------------------------------------------------------------------------------------------------------
+XA_LOCAL, XA_WILD = 256, 65535
+XA_NAME = b"MIT-MAGIC-COOKIE-1"
+XA_DIR = "edy-rdp-selkies"
+
+
+def xauth_read(path, limit=65536):
+    """[(family, address, number, name, data)] of an Xauthority file (nothing for a missing, unreadable or broken one)."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(limit)
+    except OSError:
+        return []
+    out, n = [], 0
+    try:
+        while n + 2 <= len(raw):
+            fields = []
+            fam = int.from_bytes(raw[n:n + 2], "big")
+            n += 2
+            for _ in range(4):
+                ln = int.from_bytes(raw[n:n + 2], "big")
+                v = raw[n + 2:n + 2 + ln]
+                if len(v) != ln:
+                    return out
+                fields.append(v)
+                n += 2 + ln
+            out.append((fam, fields[0], fields[1], fields[2], fields[3]))
+    except (IndexError, ValueError):
+        pass
+    return out
+
+
+def xauth_pack(entries):
+    def f(b):
+        return len(b).to_bytes(2, "big") + b
+    return b"".join(fam.to_bytes(2, "big") + f(a) + f(num) + f(name) + f(data) for fam, a, num, name, data in entries)
+
+
+def display_number(display):
+    m = re.match(r"^[A-Za-z0-9_.:-]*:(\d{1,5})(?:\.\d+)?$", display or "")
+    return m.group(1) if m else None
+
+
+def session_cookie_path(ctx):
+    tag = "app-" + ctx.app_id if ctx.session == "app" else "desktop"
+    return os.path.join(ctx.runtime_dir, XA_DIR, tag + ".xauth")
+
+
+def write_session_cookie(src, dst, display, hostname=None):
+    """dst = the session's own cookie file, from the shared file `src`: the entry of this display number when there is one, else the
+    wild/first MIT-MAGIC-COOKIE-1 entry. False when there is no cookie to derive from (the caller then keeps `src`)."""
+    num = display_number(display)
+    if num is None:
+        return False
+    ents = [e for e in xauth_read(src) if e[3] == XA_NAME]
+    pick = [e for e in ents if e[2] == num.encode()] or ents
+    if not pick:
+        return False
+    data = pick[-1][4]
+    host = (hostname or os.uname().nodename).encode()
+    folder = os.path.dirname(dst)
+    try:
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(folder)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        os.chmod(folder, 0o700)
+    except OSError:
+        return False
+    tmp = dst + ".new"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(xauth_pack([(XA_LOCAL, host, num.encode(), XA_NAME, data), (XA_WILD, b"", b"", XA_NAME, data)]))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def remove_session_cookie(ctx):
+    p = session_cookie_path(ctx)
+    for f in (p, p + ".new"):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    try:
+        os.rmdir(os.path.dirname(p))                     # the last session's file: the folder goes too (a busy one stays)
+    except OSError:
+        pass
+
+
 def run_display_stage(entries, ctx, display, cookie, user):
     """The background helper of the `run` phase, once Xvfb is up: the snap-readable cookie copy, the companion's activation
     environment (desktop sessions; an application's is done synchronously by its launcher), the xhost grant."""
     copy_to, xhost = None, False
+    own = session_cookie_path(ctx)
+    if ctx.session == "app" and os.path.isfile(own):
+        cookie = own                                      # the launcher already made it (before the program started)
+    elif write_session_cookie(cookie, own, display):
+        cookie = own
     for e in _active(entries):
         for v, p in _steps(e, "user", "display", session=ctx.session):
             if v == "xauth":
@@ -501,6 +614,7 @@ def run_display_stage(entries, ctx, display, cookie, user):
 def run_reap_stage(entries, ctx, systemctl_env=None):
     """ExecStopPost, as the user: remove the cookie copy and the record; hand the activation environment on (or clear it)."""
     rec = x11_record_path(ctx)
+    remove_session_cookie(ctx)
     disp = None
     try:
         with open(rec) as fh:
@@ -590,6 +704,10 @@ def run_launch_stage(entries, ctx, env):
     """The application launcher's part: which wrapper runs the program, and the private cookie copy (XAUTHORITY of the program and
     the window manager pointed at it). `env` is updated."""
     plan = LaunchPlan()
+    src0 = env.get("XAUTHORITY")
+    if src0 and env.get("XDG_RUNTIME_DIR") and write_session_cookie(src0, session_cookie_path(ctx), env.get("DISPLAY")):
+        env["XAUTHORITY"] = session_cookie_path(ctx)      # this session's own cookie file, not the one shared by every session
+        plan.cleanups.append(lambda: remove_session_cookie(ctx))
     for e in _active(entries):
         for v, p in _steps(e, "user", None, session=ctx.session):
             if v == "wrapper":
