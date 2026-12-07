@@ -172,3 +172,39 @@ Each phase is one PR, deployed and live-checked before the next.
 - Added after the first draft (owner): the companion's home gets a link `<user>-home` to the real home next to `Remote-Shared`, plus GTK bookmarks for both.
   The companion can browse the real home read-only, except group-writable places such as `Remote-Shared` (the main-group decision above).
 - Not built, shown disabled: Isolated + Guacamole, Wayland desktop (VNC). Tracked in `todo.md`.
+
+## 10. Session timers, Keep Running and the cleanup warning (1.16.0; owner decision 8, 2026-12-06)
+
+Each Selkies desktop has three timers and a Keep Running switch.
+
+| Timer | Counts | Ends the desktop when | Default |
+|---|---|---|---|
+| **Disconnected** | no browser stream attached (closing the tab or losing the network counts) and no session-key activity | `now - last activity >= timer` | per mode, below |
+| **No input** | a browser is attached but there has been no real input | no keyboard, mouse, touch or gamepad input for the timer | off (0) |
+| **Maximum lifetime** | total time since the desktop started | `now - start >= timer`, whatever the activity (also while connected, also under Keep Running) | off (0) |
+
+**Keep Running** (a toggle): the disconnected and no-input timers never end the desktop, and no idle or disconnected warning is shown (a small "Keep running" badge instead). The maximum lifetime, if set, still applies. The administrator can turn the toggle off for everyone with `EDY_RDP_SELKIES_ALLOW_KEEP_RUNNING=0`.
+
+- **Defaults per desktop type** (an unset disconnected timer falls back to `EDY_RDP_SELKIES_IDLE_TTL`, 900 s, minimum 60 s):
+
+  | Disconnected | No input | Lifetime | Applies to | Disconnected default | Built |
+  |---|---|---|---|---|---|
+  | `EDY_RDP_SELKIES_IDLE_TTL_LOGIN` | `EDY_RDP_SELKIES_INPUT_IDLE_TTL_LOGIN` | `EDY_RDP_SELKIES_MAX_LIFETIME_LOGIN` | This login | 900 s | yes |
+  | `..._IDLE_TTL_COMPANION` | `..._INPUT_IDLE_TTL_COMPANION` | `..._MAX_LIFETIME_COMPANION` | Separate account | 3600 s | yes |
+  | `..._IDLE_TTL_PRIVATE` | `..._INPUT_IDLE_TTL_PRIVATE` | `..._MAX_LIFETIME_PRIVATE` | Private container | 900 s | parsed, no effect until the container phase |
+  | `..._IDLE_TTL_PERSONAL` | `..._INPUT_IDLE_TTL_PERSONAL` | `..._MAX_LIFETIME_PERSONAL` | Personal container | 3600 s | parsed, no effect until the container phase |
+
+  Non-zero values are 60 to 604800 s. The broker logs the effective values at start.
+- **Per-session overrides.** The Session window (Isolated + Selkies) has Keep Running and three fields, in minutes; empty or 0 means "use the default". They are sent with `start`, only when you edited a field (otherwise a running desktop keeps its own settings, and the fields show them). The Active Sessions tab lists each Selkies desktop with its state, effective timers and countdowns, and an Edit timers action; both use the broker ops `start` (`timers`) and `set-timers`. Only the owner (or an administrator, by public handle) may change them; a companion account may not. The broker validates every value (whole seconds, 0 or 60..604800, known keys only) and never trusts the page.
+- **Caps (a placeholder for policies).** `EDY_RDP_SELKIES_MAX_DISCONNECTED`, `EDY_RDP_SELKIES_MAX_INPUT_IDLE`, `EDY_RDP_SELKIES_MAX_LIFETIME` (0 = no cap) clamp what a session may ask for; the reply lists the clamped names. When a cap is set, "off" for the no-input or lifetime timer becomes the cap. Per-user and per-group policies that assign these maxima are a LATER phase: they will replace the one function `Broker.limits_for(uid, mode)`.
+- **What counts as input.** The broker looks at the page-to-Selkies messages on the attach stream: mouse (`m,`, `m2,`; touch arrives as mouse), key down/up (`kd,`, `ku,`) and gamepad buttons/axes (`js,b,`, `js,a,`). Key resets and heartbeats (`kr`, `kh,`, `js,h`), pointer-lock, FPS/latency/stats, pings, resize, bitrate and clipboard messages are never input. The broker is the right place: it sees the real stream whatever page opened it, needs no cooperation from the sandboxed Selkies frame (which a page-to-broker report would depend on), and a keepalive cannot be mistaken for input because the classification is an allow-list of prefixes.
+- **Broker restart.** The session table used to be memory only: a broker restart (a deploy) kept the desktop unit running but forgot the session, so a later Connect made a new session with the default timers. Each session's settings (owner, mode, start time, overrides, Keep Running; no key, no handle) are now saved to `/run/edy-rdp/selkies-sessions.json` (root, 0600) and re-adopted at start for every desktop whose unit is still running with the same invocation. After a restart the page's old handle is gone, so it says the desktop was logged off; press Connect and it attaches to the same desktop with its settings. The disconnected and no-input clocks restart at the restart; the lifetime keeps counting from the real start. A reboot ends the desktops, so nothing is restored then.
+- **Warnings** (reported by `list` rows and `probe`'s `modes.<mode>`, kept in step with the older fields, which are unchanged):
+  - `idle_ttl`, `idle_left` (whole seconds, never negative, null while a stream is attached or Keep Running is on), `warn`: the disconnected timer;
+  - `input_ttl`, `input_left`, `input_warn`: the no-input timer (null unless attached);
+  - `life_ttl`, `life_left`, `life_warn`: the lifetime; `keep`; `overrides`.
+  A warning starts `EDY_RDP_SELKIES_IDLE_WARN` seconds (default 300, minimum 30, at most half of that timer) before cleanup.
+  - While the page is open it polls `probe` every 30 s (10 s while a warning is showing). A disconnected desktop in warning gets one toast per desktop per warning period, updated in place: "Your <mode> desktop will be removed in N min. Reconnect to keep it." (plus " Everything in it is lost." for a mode whose schema says `lostOnCleanup`; none today), with a Reconnect button that runs the same action as Connect. While connected, a no-input warning says "No input for N min; this desktop will be removed in M min. Move the mouse to keep it." and the lifetime gets its own warning before the hard limit.
+  - On reconnect the status line says "Reconnected; the desktop had N min left."
+  - The texts, mode labels, the `lostOnCleanup` flag and the poll intervals are declared in `schema/session-types.json` (`x-idle`); the timer fields are schema fields (`keep`, `tdisc`, `tinput`, `tlife`).
+  - The toast only appears while the Remote Desktop page is open; there is no browser notification or push. A desktop with nobody watching is still removed on time.

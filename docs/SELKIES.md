@@ -97,7 +97,7 @@ SHA-256 in the CSP) that receives everything over a **MessagePort** the page han
 | failures | every failure answers the single word `denied` (bad key, wrong user, wrong bridge, expired, revoked, unknown handle, bad path, locked out) |
 | rate limit | per uid: 8 denials in 60 s lock that uid out for 60 s (answered `denied` too); other uids are unaffected |
 | TTL | default 10 minutes (`EDY_RDP_SELKIES_AUTH_TTL`, 30-86400 s). The page **renews at half the TTL** (the old key is revoked), re-issues from the session handle if a renew is refused, and the key is **checked only at attach**: an expired key never drops a live stream, it only stops a *new* stream |
-| revocation | keys, handles and streams are dropped when the session ends (explicit End session, unit stopped or restarted, idle for `EDY_RDP_SELKIES_IDLE_TTL`) and the keys and streams of a bridge are dropped when that bridge process exits |
+| revocation | keys, handles and streams are dropped when the session ends (explicit End session, unit stopped or restarted, idle for the mode's timer, `EDY_RDP_SELKIES_IDLE_TTL_LOGIN` / `_COMPANION`) and the keys and streams of a bridge are dropped when that bridge process exits |
 | uid policy | `start` (and `probe`) refuse uid 0, uids outside `UID_MIN`..`UID_MAX` of `/etc/login.defs`, the relay account (`edy-relay`: its primary group is the socket group, so it can reach the socket), unknown uids and `nologin`/`false` shells, with the same `denied`; `edy-rdp-selkies-start prepare` and `run` apply the same rule (belt and braces) |
 | resources | per-uid (16) and global (128) connection caps; the first byte of a request must arrive within 30 s, and every frame must be complete within 15 s of its first byte (an absolute deadline, so a dribbling client is cut off), at most 8 requests per short connection; declared sizes are capped (64 KiB control, 8 MiB data) before any buffer is allocated and read into one preallocated buffer; `probe` is cached 5 s; `start` is throttled to one per 2 s per uid; **successful** `issue`/`renew` are rate limited too (30 per minute per uid) |
 | stream slots | `check_attach` reserves the slot under the broker lock; after the upstream connects the slot is re-validated against the live session generation, and a session that ended in between closes the reservation (nothing attaches to a dead session) |
@@ -422,6 +422,24 @@ Users must be in group `cockpit-guac-rdp`, like the rest of the plugin.
 Settings (`.env`, see `.envdefault`): `EDY_RDP_SELKIES_AUTH_TTL`, `EDY_RDP_SELKIES_IDLE_TTL`,
 `EDY_RDP_SELKIES_CPU_QUOTA`, `EDY_RDP_SELKIES_MEMORY_MAX`, `EDY_RDP_SELKIES_TASKS_MAX`, `EDY_RDP_SELKIES_SESSION` (`desktop` or one program),
 `EDY_RDP_SELKIES_AUDIO` (`on`|`off`, default `on`), `EDY_RDP_SELKIES_BIN`. Apply with `systemctl restart edy-rdp-selkies-broker.service`.
+
+Timer settings (details: `docs/SELKIES-MODES.md`, section 10):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `EDY_RDP_SELKIES_IDLE_TTL` | 900 | fallback disconnected timer (s, min 60) for any mode whose own setting is unset |
+| `EDY_RDP_SELKIES_IDLE_TTL_LOGIN` | 900 | disconnected timer of This login |
+| `EDY_RDP_SELKIES_IDLE_TTL_COMPANION` | 3600 | disconnected timer of the Separate account desktop |
+| `EDY_RDP_SELKIES_INPUT_IDLE_TTL_<MODE>` | 0 (off) | no-input timer while connected (0 or 60-604800) |
+| `EDY_RDP_SELKIES_MAX_LIFETIME_<MODE>` | 0 (off) | maximum lifetime from start (0 or 60-604800) |
+| `..._PRIVATE`, `..._PERSONAL` of each | 900/3600/0/0 | parsed now for the container phase; no effect yet |
+| `EDY_RDP_SELKIES_IDLE_WARN` | 300 | seconds before cleanup the page warns (min 30; at most half of a timer) |
+| `EDY_RDP_SELKIES_MAX_DISCONNECTED`, `_MAX_INPUT_IDLE`, `_MAX_LIFETIME` | 0 (no cap) | server-side caps on what a session may ask for (per-user policies are a later phase) |
+| `EDY_RDP_SELKIES_ALLOW_KEEP_RUNNING` | 1 | allow the per-session Keep Running toggle |
+
+Broker ops: `start` takes an optional `timers` ({disconnected, input, lifetime in seconds, keep}); `set-timers` ({session | public, timers}) changes a running desktop (owner, or an administrator by public handle; never a companion caller). Running sessions' timer settings are kept in `/run/edy-rdp/selkies-sessions.json` (root, 0600) so a broker restart does not forget them.
+
+`list` rows and `probe`'s `modes.<mode>` carry `idle_ttl`, `idle_left` (null while a stream is attached), `warn`, `keep`, `input_*`, `life_*` and `overrides`.
 
 ## Tests
 

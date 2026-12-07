@@ -182,6 +182,31 @@ EDY_RDP_SELKIES_AUTH_TTL=600
 # Seconds a Selkies desktop with no connected stream and no key activity is kept before the broker
 # stops it (60-604800). Default 15 minutes, matching the Isolated desktop's reconnect window.
 EDY_RDP_SELKIES_IDLE_TTL=900
+# Per-desktop-type idle timers (60-604800). An unset one falls back to EDY_RDP_SELKIES_IDLE_TTL when that is set,
+# else to its default: This login 900, Separate account (companion) 3600. PRIVATE and PERSONAL are for the container
+# desktops of a later phase: parsed now, no effect yet.
+#EDY_RDP_SELKIES_IDLE_TTL_LOGIN=900
+#EDY_RDP_SELKIES_IDLE_TTL_COMPANION=3600
+#EDY_RDP_SELKIES_IDLE_TTL_PRIVATE=900
+#EDY_RDP_SELKIES_IDLE_TTL_PERSONAL=3600
+# Seconds before cleanup at which the Remote Desktop page warns about a disconnected desktop (30-604800; never more
+# than half of that desktop's timer).
+EDY_RDP_SELKIES_IDLE_WARN=300
+# Two more per-desktop-type timers, both OFF (0) by default (0 or 60-604800 seconds):
+#   NO-INPUT: a browser is connected but no keyboard, mouse or gamepad input for this long ends the desktop.
+#   MAX LIFETIME: the desktop is removed this long after it started, whatever the activity.
+# Suffixes _LOGIN, _COMPANION (and _PRIVATE, _PERSONAL: parsed for the container phase, no effect yet).
+#EDY_RDP_SELKIES_INPUT_IDLE_TTL_LOGIN=0
+#EDY_RDP_SELKIES_INPUT_IDLE_TTL_COMPANION=0
+#EDY_RDP_SELKIES_MAX_LIFETIME_LOGIN=0
+#EDY_RDP_SELKIES_MAX_LIFETIME_COMPANION=0
+# A user may override all three timers per session (Session window, Active Sessions tab) and turn on Keep Running (the
+# no-input and disconnected timers then never end the desktop; the maximum lifetime still does). These server-side caps
+# clamp what a session may ask for (0 = no cap); per-user/group policies are a later phase and will replace them.
+#EDY_RDP_SELKIES_MAX_DISCONNECTED=0
+#EDY_RDP_SELKIES_MAX_INPUT_IDLE=0
+#EDY_RDP_SELKIES_MAX_LIFETIME=0
+EDY_RDP_SELKIES_ALLOW_KEEP_RUNNING=1
 # Limits of the Selkies desktop's systemd unit (CPUQuota=, MemoryMax=, TasksMax=), applied at every
 # desktop start. The desktop is the user's own login-equivalent session and runs games (Steam), so the
 # defaults are generous, not a sandbox. A set value that cannot be applied refuses the start; a value that

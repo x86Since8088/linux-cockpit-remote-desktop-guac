@@ -135,6 +135,24 @@
         if (h) h.textContent = model.hint;
     }
 
+    // The per-session timer fields (schema properties with "x-timer"): minutes in the form, seconds on the wire.
+    // Returns {errors: {field: message}, timers: {disconnected|input|lifetime: seconds (0 = the default), keep: bool}}.
+    // An empty text = 0 = use the default. The broker validates again (it never trusts the page).
+    function timersRequest(schema, state) {
+        var errors = {}, timers = {};
+        Object.keys(schema.properties).forEach(function (name) {
+            var p = schema.properties[name], k = p["x-timer"];
+            if (!k) return;
+            if (k === "keep") { timers.keep = !!state[name]; return; }
+            var v = String(state[name] == null ? "" : state[name]).trim();
+            if (v === "") { timers[k] = 0; return; }
+            var n = /^[0-9]{1,5}$/.test(v) ? parseInt(v, 10) : NaN;
+            if (isNaN(n) || (n !== 0 && (n < (p["x-min"] || 1) || n > (p["x-max"] || 10080)))) { errors[name] = p["x-error"] || "Invalid value."; return; }
+            timers[k] = n * 60;
+        });
+        return { errors: errors, timers: timers };
+    }
+
     function create(schema, opts) {
         opts = opts || {};
         var doc = opts.doc || global.document, facts = {}, touched = {}, prefs = {}, last = null;
@@ -164,6 +182,8 @@
                 return m;
             },
             last: function () { return last; },
+            values: function () { return state(); },
+            timersRequest: function () { return timersRequest(schema, state()); },
             // the default of a field for a session type (static; e.g. the Clipboard default per target)
             defaultFor: function (target, name) {
                 var spec = specFor(schema, name, target);
@@ -194,7 +214,7 @@
         }).then(function (schema) { return create(schema, opts); });
     }
 
-    var api = { evaluate: evaluate, create: create, load: load, apply: apply, match: match, interp: interp };
+    var api = { timersRequest: timersRequest, evaluate: evaluate, create: create, load: load, apply: apply, match: match, interp: interp };
     global.GuacSessionForm = api;
     if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

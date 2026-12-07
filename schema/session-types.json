@@ -28,7 +28,9 @@
       "functions": [
         "refresh",
         "refreshCompanion",
-        "companionWanted"
+        "companionWanted",
+        "idleNote",
+        "startIdleWatcher"
       ]
     },
     {
@@ -50,7 +52,13 @@
         "opt-trace",
         "hint",
         "streamnote",
-        "companionnote"
+        "companionnote",
+        "idlenote",
+        "timersgroup",
+        "opt-keep",
+        "t-disc",
+        "t-input",
+        "t-life"
       ]
     }
   ],
@@ -146,6 +154,39 @@
       "title": "Trace clipboard/sound/keyboard",
       "type": "boolean",
       "default": false
+    },
+    "keep": {
+      "title": "Keep Running",
+      "type": "boolean",
+      "default": false,
+      "x-timer": "keep"
+    },
+    "tdisc": {
+      "title": "Disconnected timer (minutes)",
+      "type": "string",
+      "pattern": "^[0-9]{0,5}$",
+      "x-timer": "disconnected",
+      "x-min": 1,
+      "x-max": 10080,
+      "x-error": "Enter whole minutes from 1 to 10080, or leave it empty to use the default."
+    },
+    "tinput": {
+      "title": "No-input timer (minutes)",
+      "type": "string",
+      "pattern": "^[0-9]{0,5}$",
+      "x-timer": "input",
+      "x-min": 1,
+      "x-max": 10080,
+      "x-error": "Enter whole minutes from 1 to 10080, or leave it empty to use the default."
+    },
+    "tlife": {
+      "title": "Maximum lifetime (minutes)",
+      "type": "string",
+      "pattern": "^[0-9]{0,5}$",
+      "x-timer": "lifetime",
+      "x-min": 1,
+      "x-max": 10080,
+      "x-error": "Enter whole minutes from 1 to 10080, or leave it empty to use the default."
     }
   },
   "required": [
@@ -176,7 +217,12 @@
     "clipboard",
     "audio",
     "xmouse",
-    "trace"
+    "trace",
+    "timers",
+    "keep",
+    "tdisc",
+    "tinput",
+    "tlife"
   ],
   "x-fields": {
     "target": {
@@ -384,10 +430,94 @@
       "base": {
         "visible": true
       }
+    },
+    "timers": {
+      "id": "timersgroup",
+      "kind": "group",
+      "wrap": "timersgroup",
+      "base": {
+        "visible": false,
+        "requires": {
+          "visible": "selkies.installed"
+        },
+        "rules": [
+          {
+            "if": {
+              "companion.applies": true
+            },
+            "then": {
+              "visible": true
+            }
+          }
+        ]
+      }
+    },
+    "keep": {
+      "id": "opt-keep",
+      "kind": "checkbox",
+      "base": {
+        "visible": true
+      }
+    },
+    "tdisc": {
+      "id": "t-disc",
+      "kind": "text",
+      "base": {
+        "visible": true
+      }
+    },
+    "tinput": {
+      "id": "t-input",
+      "kind": "text",
+      "base": {
+        "visible": true
+      }
+    },
+    "tlife": {
+      "id": "t-life",
+      "kind": "text",
+      "base": {
+        "visible": true
+      }
     }
   },
   "x-hint": {
     "id": "hint"
+  },
+  "x-idle": {
+    "noteId": "idlenote",
+    "note": "Idle cleanup: {duration} after disconnect",
+    "toast": "Your {label} desktop will be removed in {minutes} min. Reconnect to keep it.",
+    "lost": " Everything in it is lost.",
+    "reconnected": "Reconnected; the desktop had {minutes} min left.",
+    "countdown": "removed in {minutes} min",
+    "pollMs": 30000,
+    "warnPollMs": 10000,
+    "modes": {
+      "login": {
+        "label": "This login",
+        "lostOnCleanup": false
+      },
+      "companion": {
+        "label": "Separate account",
+        "lostOnCleanup": false
+      }
+    },
+    "inputToast": "No input for {idle} min; this {label} desktop will be removed in {minutes} min. Move the mouse to keep it.",
+    "lifeToast": "Your {label} desktop reaches its maximum lifetime in {minutes} min and will be removed.",
+    "keepBadge": "Keep running",
+    "stateConnected": "connected",
+    "stateDisconnected": "disconnected, {countdown}",
+    "stateKeep": "keep running",
+    "inputCountdown": "; no input: removed in {minutes} min",
+    "lifeCountdown": "; ends in {minutes} min",
+    "timersLine": "Timers: disconnected {disc}, no input {input}, lifetime {life}",
+    "off": "off",
+    "edit": "Edit timers",
+    "save": "Save",
+    "cancel": "Cancel",
+    "clamped": "Reduced to the server limit: {names}.",
+    "saved": "Timers saved."
   },
   "x-types": {
     "isolated": {

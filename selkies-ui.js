@@ -12,6 +12,10 @@
     var MAX_TRIES = 6;
     var companionInfo = null;    // the broker's companion-status answer (name, group, mapped, ...)
     var settingUp = false;
+    var watcher = null;          // idle cleanup watcher (selkies-client.js createIdleWatcher)
+    var timersTouched = false;   // the user edited a timer field: only then does Connect send the timers (else the running desktop keeps its own)
+    var curMode = "login";
+    var reconnectLeft = null;    // seconds the desktop had left when we pressed Connect (for the status line)
     var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
     var SUPERSEDED_TEXT = "This Selkies desktop was opened in another window or tab";
     var REASONS = {
@@ -44,6 +48,7 @@
         env.form.setFacts(facts());
         env.form.sync();
         refreshCompanion(target);
+        idleNote();
     }
 
     // ---- "Use companion account" (a separate account <you>-selkies; the broker maps your uid to it) -------------------
@@ -111,6 +116,85 @@
             env.setStatus(pr.textContent, "err");
             refresh($("target").value);
         });
+    }
+    // ---- idle cleanup: the timer note in the Session window, the warning toast, the Active Sessions countdown ------
+    // Texts and the per-mode labels are declared in schema/session-types.json ("x-idle"); the values come from the probe.
+    function idleSchema() { var sc = env && env.form && env.form.schema; return sc && sc["x-idle"] ? sc["x-idle"] : null; }
+    function idleNote() {
+        var T = idleSchema(), el = T && $(T.noteId);
+        if (!el) return;
+        var mode = companionWanted($("target").value) ? "companion" : "login";
+        var info = probeInfo && probeInfo.modes && probeInfo.modes[mode];
+        el.textContent = info && info.idle_ttl && watcher
+            ? T.note.replace("{duration}", watcher.idleDuration(info.idle_ttl)) : "";
+    }
+    function startIdleWatcher() {
+        var T = idleSchema();
+        if (watcher || !T || !ctl || !env.idleToast || !lib.createIdleWatcher) return;
+        watcher = lib.createIdleWatcher({
+            text: T, toast: env.idleToast,
+            onPoll: function (sum) {
+                var b = $("selkies-keep");
+                if (b) { b.textContent = T.keepBadge; b.hidden = !(isActive && sum.keep && sum.keep[curMode]); }
+            },
+            probe: function () { return ctl.probe().then(function (r) { if (r && r.ok) { probeInfo = r; idleNote(); if (r.modes && r.sessions && r.sessions[isActive ? curMode : (companionWanted($("target").value) ? "companion" : "login")]) fillTimersFrom(r.modes[isActive ? curMode : (companionWanted($("target").value) ? "companion" : "login")]); } return r; }); },
+            reconnect: function (mode) {
+                // the same action as Connect for that mode: pick Isolated + Selkies with the companion toggle at that mode, press Connect
+                if (isActive) return;
+                var tg = $("target"), st = $("streaming"), cb = $("opt-companion"), go = $("go");
+                if (tg.value !== "isolated") { tg.value = "isolated"; tg.dispatchEvent(new global.Event("change")); }
+                if (st.value !== "selkies") { st.value = "selkies"; st.dispatchEvent(new global.Event("change")); }
+                if (cb) { cb.checked = mode === "companion"; cb.dispatchEvent(new global.Event("change")); }
+                if (go && !go.disabled) go.click();
+            }
+        });
+        if (usable()) watcher.start();
+    }
+    // Active Sessions tab: this user's Selkies desktops (administrators: all) with their effective timers and countdowns
+    function listRows() {
+        var T = idleSchema();
+        if (!ctl || !T || !usable() || !watcher) return Promise.resolve([]);
+        return ctl.list().then(function (r) {
+            if (!r || !r.ok) return [];
+            return (r.sessions || []).map(function (x) {
+                var min = watcher.minutes, F = watcher.fill, off = T.off;
+                var state = x.streams > 0 ? T.stateConnected
+                    : x.keep ? T.stateKeep : F(T.stateDisconnected, { countdown: F(T.countdown, { minutes: min(x.idle_left || 0) }) });
+                if (x.streams > 0 && typeof x.input_left === "number") state += F(T.inputCountdown, { minutes: min(x.input_left) });
+                if (typeof x.life_left === "number") state += F(T.lifeCountdown, { minutes: min(x.life_left) });
+                var d = function (sec) { return sec ? min(sec) + " min" : off; };
+                return { mode: x.mode, public: x.public, uid: x.uid, since: x.since, connected: x.streams > 0, keep: !!x.keep,
+                         label: (T.modes[x.mode] || {}).label || x.mode, text: state,
+                         timersLine: F(T.timersLine, { disc: d(x.idle_ttl), input: d(x.input_ttl), life: d(x.life_ttl) }),
+                         overrides: x.overrides || {}, labels: { edit: T.edit, save: T.save, cancel: T.cancel, keep: T.modes && "Keep Running" } };
+            });
+        }, function () { return []; });
+    }
+    // change the timers of a running desktop (public handle from listRows); minutes in, the broker validates and clamps
+    function setTimersOf(publicHandle, form) {
+        var T = idleSchema();
+        if (!ctl || !T) return Promise.reject(new Error("unavailable"));
+        return ctl.setTimersOf(publicHandle, form).then(function (r) {
+            if (!r || !r.ok) throw new Error((r && (r.reason || r.error)) || "failed");
+            return { clamped: r.clamped || [], text: T.saved + (r.clamped && r.clamped.length ? " " + watcher.fill(T.clamped, { names: r.clamped.join(", ") }) : "") };
+        });
+    }
+    function timersFromMinutes(vals) {            // {disconnected, input, lifetime: minutes (""/0 = default), keep} -> seconds, or {error}
+        var sc = env.form.schema, state = {};
+        Object.keys(sc.properties).forEach(function (n) {
+            var k = sc.properties[n]["x-timer"];
+            if (k) state[n] = vals[k];
+        });
+        var r = global.GuacSessionForm.timersRequest(sc, state);
+        var bad = Object.keys(r.errors)[0];
+        return bad ? { error: r.errors[bad] } : { timers: r.timers };
+    }
+    // keep the form showing the running desktop's own settings until the user edits them
+    function fillTimersFrom(info) {
+        if (timersTouched || !info || !info.overrides) return;
+        var o = info.overrides, set = function (id, v) { var e = $(id); if (e) e.value = v ? String(Math.round(v / 60)) : ""; };
+        set("t-disc", o.disconnected); set("t-input", o.input); set("t-life", o.lifetime);
+        var k = $("opt-keep"); if (k) k.checked = !!o.keep;
     }
     function wants(target) {
         var sel = env && $("streaming");
@@ -281,7 +365,8 @@
     function onStreamOpen() {
         tries = 0;
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
-        env.setStatus("Selkies desktop connected.");
+        env.setStatus(reconnectLeft !== null && watcher ? watcher.reconnectedText(reconnectLeft) : "Selkies desktop connected.");
+        reconnectLeft = null;
     }
     // The broker said a newer attach for this user's session took over (explicit control frame, surfaced by the
     // controller as a close with reason "superseded"). Tear the frame down so the Selkies client cannot reconnect
@@ -371,6 +456,16 @@
             return Promise.resolve();
         }
         ctl.setMode(companionWanted(tgt) ? "companion" : "login");
+        curMode = companionWanted(tgt) ? "companion" : "login";
+        if (timersTouched && env.form.timersRequest) {              // send what the user typed (minutes -> seconds), validated here and again by the broker
+            var tr = env.form.timersRequest(), bad = Object.keys(tr.errors)[0];
+            if (bad) {
+                var tn = $("timersnote"); if (tn) tn.textContent = tr.errors[bad];
+                env.setStatus(tr.errors[bad], "err"); return Promise.resolve();
+            }
+            ctl.setTimers(tr.timers);
+        }
+        reconnectLeft = watcher ? watcher.takeLeft(companionWanted(tgt) ? "companion" : "login") : null;
         intentional = false; isActive = true; tries = 0; superseded = false;
         var dlg = global.document && global.document.getElementById("sessioncard");   // get the Session modal out of the way
         if (dlg && dlg.open && dlg.close) dlg.close();
@@ -448,15 +543,19 @@
         var dc = $("selkies-disconnect");
         if (dc) dc.addEventListener("click", disconnect);
         // the Streaming and companion fields' change events are bound by the Session form (env.form.bind)
+        ["opt-keep", "t-disc", "t-input", "t-life"].forEach(function (id) {
+            var e = $(id);
+            if (e) e.addEventListener(e.type === "checkbox" ? "change" : "input", function (ev) { if (ev.isTrusted !== false) timersTouched = true; });
+        });
         var cs = $("companion-setup");
         if (cs) cs.addEventListener("click", setupCompanion);
-        ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); },
+        ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; startIdleWatcher(); refresh($("target").value); idleNote(); return loadCompanion(); },
                          function () { probeInfo = null; refresh($("target").value); });
     }
 
     global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
-                             companionWanted: companionWanted,
+                             companionWanted: companionWanted, listRows: listRows, setTimersOf: setTimersOf, timersFromMinutes: timersFromMinutes,
                              _state: function () { return ctl ? ctl.state() : null; } };
 })(window);

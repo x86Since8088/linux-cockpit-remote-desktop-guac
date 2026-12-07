@@ -140,6 +140,11 @@
         }
 
         function probe() { return rpc({ op: "probe" }, 15000); }
+        // The caller's desktops with their timers (administrators: everyone's), and a change of one's timers.
+        function list() { return rpc({ op: "list" }, 15000); }
+        function setTimersOf(publicHandle, timers) { return rpc({ op: "set-timers", public: publicHandle, timers: timers }, 15000); }
+        var startTimers = null;      // sent with the next `start` (seconds + keep), then forgotten
+        function setTimers(t) { startTimers = t || null; }
         // The companion account (the broker acts only on the caller's own): status, set up (a few seconds), turn off.
         function companionStatus() { return rpc({ op: "companion-status" }, 15000); }
         function companionEnable() { return rpc({ op: "companion-enable" }, 120000); }
@@ -149,7 +154,9 @@
         function begin() {
             superseded = false;
             setPhase("starting", "");
-            return rpc(mode === "companion" ? { op: "start", mode: "companion" } : { op: "start" }, 90000).then(function (r) {
+            var req = mode === "companion" ? { op: "start", mode: "companion" } : { op: "start" };
+            if (startTimers) { req.timers = startTimers; startTimers = null; }
+            return rpc(req, 90000).then(function (r) {
                 if (!r || !r.ok) {
                     var why = (r && r.reason) || (r && r.error) || "unavailable";
                     setPhase("error", why); throw new Error(why);
@@ -291,10 +298,75 @@
                 return true;
             }, function () { return false; });
         }
-        return { probe: probe, companionStatus: companionStatus, companionEnable: companionEnable,
+        return { probe: probe, list: list, setTimersOf: setTimersOf, setTimers: setTimers, companionStatus: companionStatus, companionEnable: companionEnable,
                  companionDisable: companionDisable, setMode: setMode, begin: begin, refresh: refresh, openStream: openStream,
                  release: release, end: end, state: state, takeBack: takeBack, sessionGone: sessionGone };
     }
+
+    // ---- cleanup warnings (one watcher per page) --------------------------------------------------
+    // Polls the broker's `probe` (modes.<mode>: idle_left / warn for the DISCONNECTED timer, input_left / input_warn for
+    // the NO-INPUT timer while connected, life_left / life_warn for the MAX LIFETIME; keep = Keep Running, which makes the
+    // broker report no idle or disconnected warnings) and tells the page, ONCE per desktop per warning period, through
+    // opts.toast(key, text, actionLabel|null, onAction) -> {update(text), close()}. Texts come from schema x-idle.
+    //   opts.probe()      -> Promise<probe answer>        opts.text   the schema's x-idle object
+    //   opts.reconnect(mode)  runs the page's Connect for that mode     opts.onPoll({keep: {mode: bool}})  optional
+    //   opts.setTimeout / clearTimeout  injectable
+    function createIdleWatcher(opts) {
+        var T = opts.text, setT = opts.setTimeout || function (f, ms) { return global.setTimeout(f, ms); };
+        var clrT = opts.clearTimeout || function (t) { return global.clearTimeout(t); };
+        var timer = null, stopped = true, toasts = {}, lastLeft = {};
+        function minutes(sec) { return Math.max(1, Math.ceil(sec / 60)); }
+        function fill(tpl, vars) { return String(tpl).replace(/\{(\w+)\}/g, function (m, k) { return vars[k] == null ? "" : String(vars[k]); }); }
+        function label(mode) { return (T.modes[mode] || {}).label || mode; }
+        function discText(mode, left) {
+            return fill(T.toast, { label: label(mode), minutes: minutes(left) }) + ((T.modes[mode] || {}).lostOnCleanup ? T.lost : "");
+        }
+        // one toast per key: open it, update it in place, close it when the warning ends
+        function show(key, on, text, action, run) {
+            if (on) { if (toasts[key]) toasts[key].update(text); else toasts[key] = opts.toast(key, text, action, run); }
+            else if (toasts[key]) { toasts[key].close(); delete toasts[key]; }
+        }
+        function apply(r) {
+            var warning = false, keep = {};
+            Object.keys(T.modes).forEach(function (m) {
+                var info = r && r.modes && r.modes[m], live = !!(r && r.sessions && r.sessions[m]);
+                if (!info || !live) { delete lastLeft[m]; show(m, false); show(m + ":input", false); show(m + ":life", false); return; }
+                keep[m] = !!info.keep;
+                var left = typeof info.idle_left === "number" ? info.idle_left : null;
+                if (left === null) delete lastLeft[m]; else lastLeft[m] = left;
+                var d = left !== null && info.warn, i = typeof info.input_left === "number" && info.input_warn,
+                    l = typeof info.life_left === "number" && info.life_warn;
+                show(m, d, d ? discText(m, left) : "", "Reconnect", function () { opts.reconnect(m); });
+                show(m + ":input", i, i ? fill(T.inputToast, { label: label(m), idle: Math.max(1, Math.floor((info.input_ttl - info.input_left) / 60)),
+                                                                 minutes: minutes(info.input_left) }) : "", null, null);
+                show(m + ":life", l, l ? fill(T.lifeToast, { label: label(m), minutes: minutes(info.life_left) }) : "", null, null);
+                if (d || i || l) warning = true;
+            });
+            if (opts.onPoll) { try { opts.onPoll({ keep: keep }); } catch (e) { /* UI callback */ } }
+            return warning;
+        }
+        function poll() {
+            return Promise.resolve().then(opts.probe).then(function (r) { return apply(r); }, function () { return false; });
+        }
+        function loop() {
+            if (stopped) return;
+            poll().then(function (warning) {
+                if (stopped) return;
+                timer = setT(loop, warning ? T.warnPollMs : T.pollMs);
+            });
+        }
+        return {
+            start: function () { if (!stopped) return; stopped = false; loop(); },
+            stop: function () { stopped = true; if (timer !== null) clrT(timer); timer = null; },
+            poll: poll,
+            // seconds the disconnected desktop of `mode` had left when last seen (null: not known); forgets it
+            takeLeft: function (mode) { var v = has(lastLeft, mode) ? lastLeft[mode] : null; delete lastLeft[mode]; return v; },
+            reconnectedText: function (left) { return fill(T.reconnected, { minutes: minutes(left) }); },
+            idleDuration: function (sec) { return minutes(sec) + " min"; },
+            minutes: minutes, fill: fill
+        };
+    }
+    function has(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 
     // ---- the MessagePort bridge to the SANDBOXED Selkies frame -------------------------------------
     // The frame is untrusted (it runs a third-party client under a relaxed CSP). It can ask for exactly
@@ -358,7 +430,7 @@
         return { close: function () { kill("closed by the page", true); }, streams: function () { return count; } };
     }
 
-    var api = { create: create, createPortBridge: createPortBridge, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
+    var api = { create: create, createIdleWatcher: createIdleWatcher, createPortBridge: createPortBridge, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
     if (typeof module !== "undefined" && module.exports) module.exports = api;
     else global.GuacSelkiesLib = api;
 })(typeof window !== "undefined" ? window : globalThis);
