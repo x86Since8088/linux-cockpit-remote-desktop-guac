@@ -52,25 +52,54 @@ html.monitor .panel { margin:0; padding:0; }
 /* Fit-scaling reads #display's clientWidth/Height (see applyScale), so sizing the
    container sizes the inner Guacamole div. Trim 10px off each axis so neither the
    viewport's scrollbar gutter (width:100vw) nor the exact-100vh total force a
-   scrollbar; the fixed #seatbar reserves the top strip via margin-top. */
+   scrollbar; the floating menu (#seathb) reserves nothing (--seatbar-h: 0px). */
 html.monitor #display { margin-top:var(--seatbar-h);
-  height:calc(100vh - 10px - var(--seatbar-h)); width:calc(100vw - 10px); }
+  height:calc(100vh - 10px - var(--seatbar-h)); width:calc(100vw - 10px); }   /* --seatbar-h is 0: the floating menu reserves nothing */
 html.monitor .status { display:none; }
 html.monitor .status.err { display:block; position:fixed; left:0; right:0; bottom:0; z-index:10; }
 
-/* Pop-out control bar (#seat and #monitor): a slim strip at the top holding the
-   window's controls (monitor picker / resolution / sound). The mirror sits BELOW
-   it (the #display margin-top above) so the pointer can reach the guest's top row. */
+/* Pop-out control bar (#seat and #monitor): NOT a reserved strip any more. The window's controls (monitor picker / resolution / sound,
+   and in an application pop-out the application bar) sit in #seatbar, a panel that hangs under a small round floating button (#seathb,
+   hamburger.js). Closed, the stream gets the whole window (--seatbar-h is 0); open, the panel overlays the stream. */
 #seatbar { display:none; }
-html.monitor { --seatbar-h: 2rem; }
-html.monitor #seatbar { display:flex; gap:.45rem; align-items:center;
-  position:fixed; top:0; left:0; right:0; z-index:20;
-  height:var(--seatbar-h); box-sizing:border-box; overflow-x:auto; overflow-y:hidden;
-  background:rgba(0,0,0,.6); color:#fff; padding:.1rem .6rem; font-size:.8rem; }
+#seathb { display:none; }
+html.monitor { --seatbar-h: 0px; }
+html.monitor #seathb { display:flex; align-items:center; justify-content:center; position:fixed; z-index:40;
+  width:2.5rem; height:2.5rem; padding:0; border-radius:50%; border:1px solid rgba(255,255,255,.55); cursor:grab;
+  background:rgba(0,0,0,.45); color:#fff; font-size:1.3rem; line-height:1; opacity:.55; touch-action:none; user-select:none; }
+html.monitor #seathb:hover, html.monitor #seathb:focus-visible, html.monitor.hb-open #seathb { opacity:1; background:rgba(0,0,0,.75); }
+html.monitor #seathb:active { cursor:grabbing; }
+/* fullscreen: the button hides and shows on hover/focus (like the fullscreen strip); it is still there, so the pointer finds it */
+html.monitor:fullscreen:not(.hb-open) #seathb:not(:hover):not(:focus-visible), html.monitor:-webkit-full-screen:not(.hb-open) #seathb:not(:hover):not(:focus-visible) { opacity:0; }
+html.monitor #seatbar { display:flex; flex-wrap:wrap; gap:.45rem; align-items:center; align-content:flex-start;
+  position:fixed; z-index:39; box-sizing:border-box; overflow:auto; width:min(34rem, calc(100vw - 16px));
+  background:rgba(0,0,0,.82); color:#fff; padding:.5rem .6rem; font-size:.8rem; border-radius:.5rem; box-shadow:0 4px 18px rgba(0,0,0,.5); }
+html.monitor #seatbar[hidden] { display:none; }
 html.monitor #seatbar .f { flex-direction:row; gap:.3rem; align-items:center; margin:0; }
 html.monitor #seatbar label { color:#fff; font-weight:400; font-size:.8rem; }
 html.monitor #seatbar select, html.monitor #seatbar input { font:inherit; padding:.05rem .3rem; }
 html.monitor #seatbar button { padding:.05rem .4rem; font-size:.8rem; white-space:nowrap; }
+
+/* The application bar (appbar.js, schema/apps-page.json "x-appbar"): inside the pop-out's panel, one row per group. */
+.appbar { display:flex; flex-direction:column; gap:.4rem; flex:1 1 100%; width:100%; }
+.appbar .appbar-group { display:flex; flex-wrap:wrap; gap:.35rem; align-items:center; padding-bottom:.35rem; border-bottom:1px solid rgba(255,255,255,.2); }
+.appbar .appbar-group[data-group="identity"] { font-weight:600; }
+.appbar .appbar-icon img, .appbar .appbar-icon svg { width:1.5rem; height:1.5rem; vertical-align:middle; }
+.appbar .appbar-text { max-width:14rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.appbar .appbar-countdown { color:#ddd; font-variant-numeric:tabular-nums; }
+.appbar button.on { outline:2px solid #6cf; }
+.appbar button[disabled] { opacity:.5; cursor:not-allowed; }
+.appbar .appbar-panel { flex:1 1 100%; background:rgba(255,255,255,.08); border-radius:.35rem; padding:.4rem; }
+.appbar .appbar-panel[hidden] { display:none; }
+.appbar .appbar-field { display:flex; gap:.4rem; align-items:center; margin:.15rem 0; }
+.appbar .appbar-log { max-height:12rem; overflow:auto; margin:0 0 .3rem; white-space:pre-wrap; font-size:.72rem; }
+.appbar .appbar-files { list-style:none; margin:.3rem 0; padding:0; max-height:12rem; overflow:auto; }
+.appbar .appbar-files button { width:100%; text-align:left; }
+.appbar .appbar-pathrow { display:flex; gap:.4rem; align-items:center; }
+.appbar .appbar-pathrow code { flex:1; overflow:hidden; text-overflow:ellipsis; }
+.appbar .appbar-note, .appbar .appbar-msg { min-height:1.1em; font-size:.75rem; }
+.appbar .err { color:#ff9c9c; }
+.appbar .appbar-group[data-note]::after { content:attr(data-note); flex-basis:100%; font-size:.7rem; color:#bbb; }
 
 /* "Session…" modal: the full connect controls in a native <dialog> (see
    buildSessionCard()/addSessionButton() -- this project has no modal

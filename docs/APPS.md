@@ -155,3 +155,75 @@ URL is `#seat&target=isolated&stream=selkies&app=<id>&appmode=<mode>&appname=<na
 reads the request the opener left in `localStorage` key `edy-rdp-app-launch-<id>`, valid one minute, removed when read) or re-attaches to the running one.
 It never shows the Session modal and a refresh reconnects to the same application. If the browser blocks the window, the Applications tab and a toast say so
 and offer **Open window** (a fresh click). Closing the window only disconnects; the application keeps running under its timers and Keep Running.
+
+
+## The application bar (1.19.0)
+
+An **application pop-out** (and only that: not the Applications tab, not a desktop pop-out) has a bar of app controls, declared in
+`schema/apps-page.json` under `x-appbar` and rendered by `appbar.js` (groups, items, the rules that disable an item and say why, the confirmation
+texts). It lives inside the pop-out's floating menu (see "The pop-out menu" below), in this order:
+
+| Group | Items |
+|---|---|
+| Application | icon, name, the account (This login / Separate account (name)), a "Keep running" badge |
+| Session | a live countdown to idle cleanup (from `list`: `input_left` while connected, `idle_left` while not, `life_left` as the limit), Keep Running, Edit timers... (the `set-timers` op by sid) |
+| App | **Close app**, **Force quit**, **Restart app**, **New copy** (disabled: "Multiple copies arrive in phase A1.5b") |
+| Windows | disabled: "Window list arrives in phase A1.5c" |
+| Clipboard and files | the clipboard buttons of the menu, **Upload...** into the working folder, **Download...** from it (a picker that lists only that folder and its subfolders) |
+| View | Fullscreen, Capture mouse, **Mute** (client-side: the sandboxed frame suspends its audio; the stream keeps running), **Fit to window** (the session's Resolution field: `window` or a fixed size; applies when you connect again) |
+| Settings and logs | **Edit app settings** (opens the editor in the opener's Applications tab, or here when the opener is closed), **Recent log** |
+
+A disabled item always says why (its tooltip, `data-reason`). Force quit and Restart ask first.
+
+### Control channel (broker -> launcher)
+
+The broker ops `app-close`, `app-kill`, `app-restart`, `app-log`, `app-ls`, `app-get` and `app-put` act on the caller's **own** application session,
+named by its sid (`public`). They are owner-only, uid-checked like `resume`: another user, an administrator and a companion account get the same
+answer as for a session that does not exist (a companion caller is refused before the dispatch). They reach the launcher through
+`<runtime dir of the run-as user>/edy-rdp-selkies-app-<id>.ctl`, a UNIX socket (mode 0600) that the launcher listens on and that **only root may use**
+(`SO_PEERCRED`; the application, which runs as the same user, is refused). Before sending a byte the broker checks that the socket is served by the
+run-as uid, as for the Selkies socket. One JSON line each way (`selkies/edy_rdp_appctl.py`); the command table is fixed, and the window tracker of
+design 9.10 adds its commands to the same table.
+
+- **Close app** sends `WM_DELETE_WINDOW` to the application's top-level windows on the session's display with **python3-xlib** (already a prerequisite,
+  for the bridge clipboard helper): no new host package, no `xdotool`/`wmctrl`. A window manager that reparents windows into frames is handled (the
+  frame's children are looked at). If no window accepts the request (or python-xlib or the display is not available) the application's process group
+  gets SIGTERM at once with the message "No window accepted a polite close (...)"; if windows were asked and the application is still there after 10 s
+  it gets SIGTERM then.
+- **Force quit** is SIGKILL to the application's process group (it is started in its own group).
+- **Restart app** stops the application's group (SIGTERM, SIGKILL after 5 s) and runs the command again **inside the same session**: same unit,
+  display, Selkies stream and sid, so the pop-out stays connected. A normal exit still ends the session; only a restart the owner asked for does not.
+  At most five restarts a minute.
+- **Files** are read and written **by the launcher, as the run-as user**, never as root. The folder is the profile's `cwd` (the home folder when empty).
+  Paths are walked with `openat` and `O_NOFOLLOW`; `..`, empty or `.` components, absolute names, NUL and symlinks are refused (a symlinked folder is not
+  entered; a symlinked file is not downloaded or replaced). Uploads go in 32 KiB chunks over the framed broker protocol into a hidden temporary file
+  that is renamed into place at the end; chunks must arrive in order; the total is capped by `EDY_RDP_SELKIES_MAX_UPLOAD` (bytes, default 512 MiB); a
+  name that exists is refused unless the page sends the explicit overwrite flag (the page asks first). Downloads are read-only, 256 KiB at a time, regular
+  files only. **Selkies' own file transfer was not used**: it is off in the session (`--file-transfers=none`), is served over HTTP routes that the broker's
+  WebSocket-only proxy does not carry, and writes to a folder of its own rather than the working folder.
+- **Recent log**: the launcher keeps the program's stdout and stderr in a ring (the last 2000 lines or 256 KiB) in memory and in
+  `<runtime dir>/edy-rdp-selkies-app-<id>.log` (mode 0600); it still passes every line to the unit's journal. `app-log` returns the last N lines to the
+  owner. Nothing but the program's own output goes in, and the program's environment has no session key or token (the launcher also drops any
+  `EDY_RDP_*`/`SELKIES_*` variable whose name says password, key, token or secret); `tests/apps_test.py` checks both.
+
+### The pop-out closes with its target (1.19.0)
+
+When the application session a pop-out shows ends - the application exited or was force-quit, a timer ran out, it was stopped from Active Sessions or
+another page, or the user logged off - the broker sends an explicit control frame on the pop-out's attach stream, before it closes it:
+`{"event":"target-closed","sid":<sid>,"target":{"sid":<sid>},"why":"app-exited|stopped|idle|lifetime|logoff"}`. It is **never inferred from a dropped
+connection**: a network drop reconnects as before, and a **restart does not end the session**, so it sends nothing. (When Selkies' stream of an
+application drops, the broker keeps the connection open for up to 6 s to learn whether the session ended, so the event arrives on that same stream.)
+The pop-out posts a short notice to its opener (`postMessage` with the opener's own origin as target; the opener accepts same-origin messages only) so the
+Applications tab can show "Remmina closed (app exited)" and refresh its cards, then calls `window.close()`. A browser that refuses (a window opened by
+hand) shows the ended view with **Launch again**. The event shape and the handler are generic (`target: {sid, win?}`): the per-window pop-outs of
+phase A1.5c close through the same path with `win=` when their X window is destroyed.
+
+## The pop-out menu (1.19.0)
+
+The control bar of every pop-out (desktop, virtual monitor, application) is no longer a strip along the top that takes space from the stream. A small
+round, semi-transparent **menu button** floats over the stream (top-left at first, `hamburger.js`); the stream gets the whole window. A click opens the
+bar's contents (all the old controls, plus the application bar in an application pop-out) as a panel under the button; Esc, a click outside, or a click
+into the stream closes it. A mouse press on the button does not focus it, so the stream keeps the keyboard; opening it from the keyboard moves focus into
+the panel and closing gives it back. Drag the button with the mouse, a pen or a finger: it stays inside the window, remembers its place per kind of window
+(`localStorage` `edy-rdp-hamburger-desktop` / `-app`) and is re-clamped when the window is resized; the click that ends a drag is ignored. Nothing done on
+the button or the panel is sent to the remote session. In fullscreen the button hides until the pointer reaches it.

@@ -543,7 +543,7 @@ the Selkies path); it says "press and hold Esc" only when the Escape keyboard lo
 `#selkies-fsbar` with Capture mouse, Exit fullscreen, Disconnect, End session. The strip is hidden above the screen edge except a 6 px hot zone
 (a frame swallows mouse events, so the page cannot detect "near the top" otherwise); hover or keyboard focus slides it down; it only displays under
 `:fullscreen` of the wrapper. Under pointer lock the mouse cannot reach it: release first (Esc). A pop-out fullscreens the whole page instead
-(its seat bar stays visible), so there the strip is never shown. Guacamole's Fullscreen button (pop-outs only) also fullscreens the whole page.
+(its menu button stays reachable: it fades out in fullscreen and shows on hover), so there the strip is never shown. Guacamole's Fullscreen button (pop-outs only) also fullscreens the whole page.
 
 **Esc and Keyboard Lock.** Chromium grants `navigator.keyboard.lock(["Escape"])` only to a primary top-level browsing context ("lock() must be
 called from a primary top-level browsing context" otherwise). Two cases:
@@ -565,3 +565,13 @@ hidden edge; a manual release is not undone until the cursor has shown and hidde
 overlay and the page shows "Click to capture the mouse for this app". It is a heuristic: an application that hides its cursor without grabbing
 (a video player) is captured too; Esc releases. No server flag exists for this and none is set. Not verified against a real game on cptest.
 Guacamole cannot see remote grabs: only the manual button.
+
+
+## Pop-out menu (1.19.0)
+
+The pop-out's control bar (`#seatbar`: Session..., Fullscreen, Capture mouse, special keys, clipboard, Logs, NumLock, Add monitor, the physical-monitor picker)
+is the panel of a floating, movable menu button `#seathb` (`hamburger.js`) in every pop-out (`#seat` and `#monitor`, desktop and application). Collapsed it
+reserves nothing (`--seatbar-h: 0px`): the display fills the window. Click opens, Esc / click outside / a click into the stream closes; the button is
+dragged with pointer events (mouse, pen, touch), clamped to the viewport and re-clamped on resize, remembered per window kind in `localStorage`; a drag is
+not a click; events on the button and the panel never reach the session; a mouse press does not take keyboard focus from the stream. All element ids the
+other code uses are unchanged. `tests/js/hamburger.test.js`.

@@ -69,6 +69,7 @@ import time
 import urllib.parse
 
 import edy_rdp_apps as AP
+import edy_rdp_appctl as CT
 import edy_rdp_shims as SH
 import edy_rdp_companion as C
 from edy_rdp_companion import (COMPANION_SUFFIX, COMPANION_FILE, COMPANION_DISABLED_FILE, COMPANION_NAME_RE,  # noqa: F401 -- re-exported
@@ -101,6 +102,7 @@ RELAY_USER = "edy-relay"
 # "private" / "personal" are the container desktops of a later phase: nothing uses them yet.
 IDLE_TTL_DEFAULTS = {"login": 900.0, "companion": 3600.0, "private": 900.0, "personal": 3600.0}
 TIMER_MAX = 604800                           # upper bound (7 days) of any per-session timer, seconds
+APP_OPS = ("app-close", "app-kill", "app-restart", "app-log", "app-ls", "app-get", "app-put")   # the application bar (act on the caller's own session by sid)
 MODES = ("login", "companion")              # desktop modes: the user's own login, or the separate companion account
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
 _PROTO_RE = re.compile(r"^[A-Za-z0-9_.=+/, -]{0,512}\Z")      # no CR, LF or other control bytes
@@ -189,6 +191,7 @@ class Config:
         self.max_input_idle = 0.0
         self.max_lifetime = 0.0
         self.allow_keep_running = True
+        self.max_upload = CT.DEFAULT_MAX_UPLOAD   # bytes one file upload to an application's working folder may have (EDY_RDP_SELKIES_MAX_UPLOAD)
         self.max_apps = DEFAULT_MAX_APPS    # one-application sessions per user (EDY_RDP_SELKIES_MAX_APPS); the normal desktops do not count
         self.audio_ok = True                # EDY_RDP_SELKIES_AUDIO is not "off": an application's own Sound setting can still turn it off
         self.app_wm = "selkies"             # the window manager of an application with none chosen (EDY_RDP_SELKIES_APP_WM)
@@ -307,7 +310,11 @@ class Config:
         except ValueError:
             max_apps = DEFAULT_MAX_APPS
         app_wm = AP.normalise_wm(str(env.get("EDY_RDP_SELKIES_APP_WM", "selkies")).strip()) or "selkies"
-        return cls(key_ttl=max(30.0, f("EDY_RDP_SELKIES_AUTH_TTL", 600)),
+        try:
+            max_upload = max(1024, min(8 * 1024 ** 3, int(str(env.get("EDY_RDP_SELKIES_MAX_UPLOAD", CT.DEFAULT_MAX_UPLOAD)).strip())))
+        except ValueError:
+            max_upload = CT.DEFAULT_MAX_UPLOAD
+        return cls(max_upload=max_upload, key_ttl=max(30.0, f("EDY_RDP_SELKIES_AUTH_TTL", 600)),
                    idle_ttl=max(60.0, f("EDY_RDP_SELKIES_IDLE_TTL", 900)),
                    input_ttls=inputs, max_lifes=lifes, allow_keep_running=keep, max_apps=max_apps, app_wm=app_wm or "selkies",
                    audio_ok=str(env.get("EDY_RDP_SELKIES_AUDIO", "on")).strip().lower() != "off",
@@ -714,6 +721,20 @@ def validate_timers(t):
     return out
 
 
+TARGET_WHY = {"stopped": "stopped", "logoff": "logoff", "idle": "idle", "input-idle": "idle", "lifetime": "lifetime",
+              "unit-gone": "app-exited", "disabled": "stopped"}
+
+
+def target_closed_event(sess, why):
+    """The explicit `target-closed` control frame (JSON bytes) for a pop-out whose target session ended. The shape is generic on purpose:
+    `target` names what closed ({sid}, and later {sid, win} when the window tracker of design 9.10 reports a destroyed X window), `why` is
+    one of app-exited | stopped | idle | lifetime | logoff. A restart of the application never sends it (the session survives)."""
+    w = TARGET_WHY.get(why)
+    if w is None:                                   # "restarted": a replacement start, not the end of the target
+        return None
+    return json.dumps({"event": "target-closed", "sid": sess.public, "target": {"sid": sess.public}, "why": w}).encode()
+
+
 class Session:
     """One running Selkies desktop (a unit invocation) of one owner and mode."""
     __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public", "mode", "run_uid",
@@ -749,7 +770,27 @@ class Stream:
         self.notifier = None            # callable that writes the `superseded` control frame to this stream's page
         self.wlock = threading.Lock()   # serialises writes to the page's connection (data frames vs the notice)
         self._notified = False
+        self.target_notifier = None     # callable(payload bytes) that writes the `target-closed` control frame to this stream's page
+        self.target_event = threading.Event()   # set once the page was told its target is gone (or the stream is being closed)
+        self.draining = False           # the upstream is gone: the page's frames are dropped while the broker finds out whether the session ended
         self._lock = threading.Lock()
+
+    def notify_target_closed(self, payload):
+        """Tell the page, once, that the session it shows has ended and why (explicit event; a dropped connection never sends it),
+        then close the stream. Runs on its own thread with a bound, so a page that does not read cannot hold the broker."""
+        def run():
+            n = self.target_notifier
+            try:
+                if n is not None and not self.target_event.is_set():
+                    self.target_event.set()
+                    n(payload)
+            except Exception:           # noqa: BLE001 -- the page may already be gone
+                pass
+            self.close()
+        threading.Thread(target=run, daemon=True).start()
+        t = threading.Timer(2.0, self.close)
+        t.daemon = True
+        t.start()
 
     def notify_superseded(self):
         """Tell the page, once, that it lost the desktop (best effort; the stream is closed right after)."""
@@ -1273,7 +1314,7 @@ class Broker:
         with self._start_locks[who]:
             with self._lock:
                 if self.sessions.get(sess.gen) is sess:
-                    self._end_locked(sess, "stopped")
+                    self._end_locked(sess, "logoff" if as_companion else "stopped")
             self._stop_unit(who, sess.app)
         self.audit("stop", uid, "ok", pub=sess.public)
         return {"ok": True}
@@ -1511,6 +1552,110 @@ class Broker:
                     rows[-1].update(rep_)
         return {"ok": True, "sessions": rows}
 
+    def is_app_stream(self, st):
+        with self._lock:
+            s = self.sessions.get(st.gen)
+            return bool(s and s.app)
+
+    def check_app_gone(self, st):
+        """The upstream of an application stream dropped: look at the unit now instead of waiting for the next sweep, and end the
+        session (which tells the page why) if the application is gone."""
+        with self._lock:
+            s = self.sessions.get(st.gen)
+        if s is not None:
+            try:
+                self._reap_if_gone(s)
+            except Exception:                                   # noqa: BLE001 -- the sweeper will do it
+                log.exception("app-gone check failed")
+
+    # -- the application bar's operations (docs/APPS.md): act on the caller's OWN application session, by its public id (sid) --------
+    # Owner only, uid-checked like `resume`: an administrator, another user and a companion account (refused earlier, in _dispatch)
+    # get the same answer as for a session that does not exist. They reach the launcher (edy-rdp-selkies-app-exec) through its control
+    # channel (edy_rdp_appctl): a UNIX socket in the RUN-AS user's runtime directory that only this root process may use.
+    def _own_app_session(self, uid, public, op):
+        if not self.cfg.uid_ok(uid):
+            return None, self._fail(uid, op, why="uid-policy")
+        if not isinstance(public, str) or not PUBLIC_RE.match(public):
+            return None, self._fail(uid, op, count=False, why="bad-request")
+        with self._lock:
+            if self._locked(uid):
+                return None, dict(DENIED)
+            s = self._session_by_public_locked(uid, public)
+            if s is None or not s.app:
+                self.audit(op, uid, "unavailable", pub=public[:16])
+                return None, {"ok": False, "error": "unavailable", "reason": "not-running"}
+            return (s.run_uid, s.app, s.public, s.gen), None
+
+    def _ctl(self, uid, op, public, req, timeout=15.0):
+        """One command to the launcher of the caller's own application session; the answer, or {"ok": false, ...}."""
+        info, err = self._own_app_session(uid, public, op)
+        if err is not None:
+            return err
+        run_uid, app, pub, _gen = info
+        try:
+            r = CT.request(CT.ctl_path(os.path.join(self.cfg.sock_dir, str(run_uid)), app), run_uid, req, timeout=timeout)
+        except CT.CtlError as e:
+            self.audit(op, uid, "failed", pub=pub, why=e.code)
+            return {"ok": False, "error": "unavailable", "reason": e.code, "message": e.msg}
+        self.audit(op, uid, "ok" if r.get("ok") else "refused", pub=pub, **({"why": str(r.get("error"))[:24]} if not r.get("ok") else {}))
+        if not r.get("ok"):                                             # the launcher's refusal, in the broker's usual shape
+            r = {"ok": False, "error": "refused", "reason": str(r.get("error") or "failed")[:32], "message": str(r.get("message") or "")[:200]}
+        return r
+
+    def app_control(self, uid, op, req):
+        """close | kill | restart | log | ls | put | get on the caller's own application session (`op` is the broker op name)."""
+        pub = req.get("public")
+        if op == "app-close":
+            g = req.get("grace")
+            return self._ctl(uid, op, pub, {"cmd": "close", **({"grace": g} if isinstance(g, int) and not isinstance(g, bool) and 1 <= g <= 120 else {})})
+        if op == "app-kill":
+            return self._ctl(uid, op, pub, {"cmd": "kill"})
+        if op == "app-restart":
+            return self._ctl(uid, op, pub, {"cmd": "restart"})
+        if op == "app-log":
+            n = req.get("lines")
+            n = n if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= CT.LOG_LINES else 200
+            r = self._ctl(uid, op, pub, {"cmd": "log", "lines": n})
+            if r.get("ok"):
+                r["lines"] = [str(x) for x in (r.get("lines") or [])][-n:]
+            return r
+        d, name = req.get("dir", ""), req.get("name")
+        try:
+            CT.split_rel(d)                                              # refused here too: `..`, absolute, NUL never reach the launcher
+            if op != "app-ls":
+                CT._check_component(name)
+        except CT.CtlError as e:
+            self.audit(op, uid, "refused", pub=str(pub)[:16], why=e.code)
+            return {"ok": False, "error": "invalid", "reason": e.code, "message": e.msg}
+        if op == "app-ls":
+            return self._ctl(uid, op, pub, {"cmd": "ls", "dir": d})
+        if op == "app-get":
+            off, ln = req.get("offset", 0), req.get("length", CT.CHUNK_DOWN)
+            if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (off, ln)) or ln < 1:
+                return {"ok": False, "error": "invalid", "reason": "bad-request"}
+            return self._ctl(uid, op, pub, {"cmd": "get", "dir": d, "name": name, "offset": off, "length": min(ln, CT.CHUNK_DOWN)}, timeout=30.0)
+        if op == "app-put":
+            off, uid_ = req.get("offset"), req.get("id")
+            data = req.get("data", "")
+            if req.get("abort"):
+                return self._ctl(uid, op, pub, {"cmd": "put", "dir": d, "name": name, "id": uid_, "offset": 0, "abort": True})
+            if not isinstance(off, int) or isinstance(off, bool) or off < 0 or not isinstance(data, str) or len(data) > 2 * CT.CHUNK_UP \
+                    or not isinstance(uid_, str) or not CT.UPLOAD_ID_RE.match(uid_):
+                return {"ok": False, "error": "invalid", "reason": "bad-request"}
+            try:
+                raw = len(CT.unb64(data, CT.CHUNK_UP * 2))
+            except CT.CtlError as e:
+                return {"ok": False, "error": "invalid", "reason": e.code}
+            if off + raw > self.cfg.max_upload:
+                self.audit(op, uid, "refused", pub=str(pub)[:16], why="too-large")
+                self._ctl(uid, op, pub, {"cmd": "put", "dir": d, "name": name, "id": uid_, "offset": 0, "abort": True})   # drop the partial file
+                return {"ok": False, "error": "invalid", "reason": "too-large",
+                        "message": "The file is larger than the upload limit (%d MiB)." % (self.cfg.max_upload // (1024 * 1024))}
+            return self._ctl(uid, op, pub, {"cmd": "put", "dir": d, "name": name, "id": uid_, "offset": off, "data": data,
+                                            "final": bool(req.get("final")), "overwrite": bool(req.get("overwrite")), "max": self.cfg.max_upload},
+                             timeout=30.0)
+        return dict(DENIED)
+
     def _drop_handle_locked(self, hh):
         self.handles.pop(hh, None)
         for kh in [k for k, v in self.keys.items() if v["hsh"] == hh]:
@@ -1527,9 +1672,13 @@ class Broker:
             self._drop_handle_locked(hh)
         for kh in [k for k, v in self.keys.items() if v["gen"] == sess.gen]:
             self.keys.pop(kh, None)
+        notice = target_closed_event(sess, why)
         for st in [s for s in self.streams if s.gen == sess.gen]:
-            st.close()
-        self.streams = [s for s in self.streams if not s.closed]
+            if notice is not None and st.target_notifier is not None and not st.closed:
+                st.notify_target_closed(notice)     # tells the page, then closes the stream
+            else:
+                st.close()
+        self.streams = [s for s in self.streams if not s.closed and not s.target_event.is_set()]
         self._persist_locked()
         self.audit("session-end", sess.uid, "ok", pub=sess.public, why=why)
 
@@ -1726,6 +1875,27 @@ class Broker:
             self.audit("detach", st.uid, "ok", bridge=st.bridge[0])
 
     # -- background upkeep ---------------------------------------------------
+    def _reap_if_gone(self, s):
+        """If the unit of session `s` is gone (or is another invocation), end the session and, for an application that exited, remove
+        its files. True when it was gone."""
+        active, inv = self._state(s.run_uid, s.app)
+        with self._lock:
+            if s.gen not in self.sessions:
+                return True
+            if not active or inv != s.invocation:
+                self._end_locked(s, "unit-gone")
+                gone = True
+            else:
+                gone = False
+        if gone:
+            if s.app and active is False:
+                # the application exited (its launcher stopped the unit): remove this instance's password/profile files and,
+                # if nothing else of the user runs, the linger we enabled. A desktop that went away is left as it always was.
+                with self._start_locks[s.run_uid]:
+                    if (s.uid, s.mode, s.app) not in self.by_app:
+                        self._stop_unit(s.run_uid, s.app)
+        return gone
+
     def sweep(self):
         """One pass: bridge-exit revocation, expired-key GC, unit-gone and idle reaping."""
         with self._lock:
@@ -1741,22 +1911,7 @@ class Broker:
             self.streams = [s for s in self.streams if not s.closed]
             sessions = list(self.sessions.values())
         for s in sessions:
-            active, inv = self._state(s.run_uid, s.app)
-            with self._lock:
-                if s.gen not in self.sessions:
-                    continue
-                if not active or inv != s.invocation:
-                    self._end_locked(s, "unit-gone")
-                    gone = True
-                else:
-                    gone = False
-            if gone:
-                if s.app and active is False:
-                    # the application exited (its launcher stopped the unit): remove this instance's password/profile files and,
-                    # if nothing else of the user runs, the linger we enabled. A desktop that went away is left as it always was.
-                    with self._start_locks[s.run_uid]:
-                        if (s.uid, s.mode, s.app) not in self.by_app:
-                            self._stop_unit(s.run_uid, s.app)
+            if self._reap_if_gone(s):
                 continue
             with self._lock:
                 if s.gen not in self.sessions:
@@ -1923,6 +2078,8 @@ def ws_read(sock):
 
 
 class Server:
+    DRAIN_WAIT = 6.0                         # seconds a dropped application stream waits to learn whether its session ended
+
     def __init__(self, broker, listener):
         self.b = broker
         self.listener = listener
@@ -2036,6 +2193,8 @@ class Server:
         if op == "set-timers":
             return b.set_timers(uid, req.get("timers"), session=req.get("session") if "session" in req else None,
                                 public=req.get("public"), admin=in_group(uid, b.cfg.admin_group) or uid == 0)
+        if op in APP_OPS:
+            return b.app_control(uid, op, req)
         if op == "issue":
             return b.issue(uid, bridge, req.get("session"), mode)
         if op == "renew":
@@ -2057,6 +2216,7 @@ class Server:
             ctrl(conn, denied)
             return
         st.notifier = lambda: self._write(st, conn, 0, json.dumps(SUPERSEDED).encode())
+        st.target_notifier = lambda payload: self._write(st, conn, 0, payload)
         self._retire_superseded(st)
         up = None
         try:
@@ -2151,6 +2311,8 @@ class Server:
                 if fr is None:
                     return
                 typ, p = fr
+                if st.draining:                                 # the upstream is gone: nothing to send it to
+                    continue
                 if typ in (1, 2):
                     if typ == 1 and is_input(p):
                         self.b.note_input(st)
@@ -2162,10 +2324,12 @@ class Server:
 
     def _down(self, up, conn, st):                              # selkies -> browser
         rd = WsReader(up)
+        upstream_gone = False
         try:
             while not st.closed:
                 m = rd.read()
                 if m is None:
+                    upstream_gone = True
                     break
                 op, p = m
                 if op in (1, 2):
@@ -2173,12 +2337,21 @@ class Server:
                 elif op == 9:
                     up.sendall(ws_frame(10, p))
                 elif op == 8:
+                    upstream_gone = True
                     break
         except Exception:                                       # noqa: BLE001 -- protocol error / reset: close cleanly
-            pass
+            upstream_gone = not st.closed
         finally:
             if st.superseded:                                   # Selkies dropped us first: still say why
                 st.notify_superseded()
+            elif upstream_gone and not st.closed and self.b.is_app_stream(st):
+                # An APPLICATION's Selkies stream dropped. Either the application ended (its launcher stops the unit and the
+                # sweeper ends the session within seconds, which sends the explicit target-closed event on THIS stream first) or
+                # the stream merely dropped (the page then reconnects). The connection is held open for a bounded time to learn
+                # which; nothing is inferred from the drop itself.
+                st.draining = True
+                self.b.check_app_gone(st)
+                st.target_event.wait(self.DRAIN_WAIT)
             st.close()
 
 

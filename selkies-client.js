@@ -82,6 +82,7 @@
         var app = null;              // see setApp
         var publicId = null;         // the public id of the session begin() reached (the pop-out's sid=)
         var superseded = false;      // the broker told us another page took the desktop: no attach until takeBack()
+        var targetEnded = null;      // the broker's explicit `target-closed` event ({sid, win?, why}); never inferred from a dropped connection
 
         // ---- the secrets: closure variables only --------------------------------
         var handle = null, key = null, expMs = 0, ttlMs = 0;
@@ -98,7 +99,7 @@
         function state() {
             return { phase: phase, haveKey: !!key, expInMs: key ? Math.max(0, expMs - now()) : 0,
                      ttlMs: ttlMs, renewals: renewals, reissues: reissues, error: lastError,
-                     streams: streams.length, superseded: superseded, sid: publicId };
+                     streams: streams.length, superseded: superseded, sid: publicId, target: targetEnded };
         }
 
         // ---- one request/response over a fresh short channel --------------------
@@ -161,6 +162,23 @@
         // validates it again), {catalog: <id>} from the administrator's catalog, {resume: <id>} re-attaches to one that is running.
         // null = the desktop. Set before begin(); begin() then asks for that one and everything after it is the same.
         function setApp(a) { app = a || null; }
+        // The application bar's operations (docs/APPS.md): act on THIS window's own application session, by its sid (the broker checks the
+        // owner). op is one of app-close | app-kill | app-restart | app-log | app-ls | app-get | app-put; the broker answers {ok, ...}.
+        var APP_OPS = { "app-close": 1, "app-kill": 1, "app-restart": 1, "app-log": 1, "app-ls": 1, "app-get": 1, "app-put": 1 };
+        function appOp(opName, extra, timeoutMs) {
+            if (!has(APP_OPS, opName)) return Promise.reject(new Error("unknown operation"));
+            if (!publicId) return Promise.reject(new Error("no session"));
+            return rpc(Object.assign({}, extra || {}, { op: opName, public: publicId }), timeoutMs || 30000);
+        }
+        // `target-closed` events are generic: target = {sid, win?}. The page that owns the target decides what closing means.
+        var TARGET_WHY = { "app-exited": 1, stopped: 1, idle: 1, lifetime: 1, logoff: 1 };
+        function targetOf(m) {
+            var t = m && typeof m.target === "object" && m.target ? m.target : null, sid = t && typeof t.sid === "string" ? t.sid : (m && typeof m.sid === "string" ? m.sid : null);
+            if (!sid || (publicId && sid !== publicId) || !has(TARGET_WHY, m.why)) return null;      // another session's event, or an unknown reason: ignored
+            var out = { sid: sid, why: m.why };
+            if (t && typeof t.win === "string") out.win = t.win;
+            return out;
+        }
 
         function begin() {
             superseded = false;
@@ -226,16 +244,20 @@
                 send: function (type, bytes) { if (ch && opened && !closed) ch.send(frame(type, bytes)); },
                 close: function () { fin(1000, ""); }
             };
-            function fin(code, reason) {
+            function fin(code, reason, target) {
                 if (closed) return;
                 closed = true; clrT(timer);
                 var i = streams.indexOf(self); if (i >= 0) streams.splice(i, 1);
                 try { if (ch) ch.close(); } catch (e) { /* already closed */ }
-                try { h.close({ code: opened ? code : 1006, reason: reason, wasClean: opened && code === 1000 }); } catch (e) { /* handler error */ }
+                try { h.close({ code: opened ? code : 1006, reason: reason, wasClean: opened && code === 1000, target: target || null }); } catch (e) { /* handler error */ }
             }
             streams.push(self);
             if (superseded) {            // never auto-reattach after losing the desktop (that is the ping-pong)
                 Promise.resolve().then(function () { fin(4001, "superseded"); });
+                return self;
+            }
+            if (targetEnded) {           // the target is gone (explicit event): nothing to reconnect to
+                Promise.resolve().then(function () { fin(4002, "target-closed", targetEnded); });
                 return self;
             }
             ensureKey().then(function (k) {
@@ -253,6 +275,10 @@
                             if (m && m.superseded === true && opened) {      // the broker's explicit signal
                                 superseded = true; setPhase("superseded", "superseded");
                                 fin(4001, "superseded"); return;
+                            }
+                            if (m && m.event === "target-closed" && opened) {     // the explicit signal: the session this stream shows has ended
+                                var tg = targetOf(m);
+                                if (tg) { targetEnded = tg; setPhase("ended", "target-closed"); fin(4002, "target-closed", tg); return; }
                             }
                             if (m && m.ok && !opened) { opened = true; clrT(timer); try { h.open(); } catch (e) { /* handler error */ } }
                             else if (!opened) { fin(1006, (m && m.error) || "refused"); }
@@ -281,7 +307,7 @@
         function dropSecrets(revoke) {
             if (revoke) revokeKey();
             clrT(renewTimer); renewTimer = null;
-            key = null; handle = null; expMs = 0; superseded = false;
+            key = null; handle = null; expMs = 0; superseded = false; targetEnded = null;
             streams.slice().forEach(function (s) { s.close(); });
         }
         // Disconnect: close the streams and forget the credentials; the desktop keeps running
@@ -314,7 +340,7 @@
                 return true;
             }, function () { return false; });
         }
-        return { probe: probe, list: list, shims: shims, shimsReport: shimsReport, stopPublic: stopPublic, setTimersOf: setTimersOf, setTimers: setTimers, companionStatus: companionStatus, companionEnable: companionEnable,
+        return { probe: probe, list: list, shims: shims, shimsReport: shimsReport, stopPublic: stopPublic, setTimersOf: setTimersOf, appOp: appOp, setTimers: setTimers, companionStatus: companionStatus, companionEnable: companionEnable,
                  companionDisable: companionDisable, setMode: setMode, setApp: setApp, begin: begin, refresh: refresh, openStream: openStream,
                  release: release, end: end, state: state, takeBack: takeBack, sessionGone: sessionGone };
     }

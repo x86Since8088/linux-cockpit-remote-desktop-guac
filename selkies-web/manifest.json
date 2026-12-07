@@ -1,5 +1,5 @@
 {
   "version": 0,
   "name": "guac-rdp-selkies",
-  "content-security-policy": "default-src 'none'; script-src 'sha256-6hxVOSnL67NfJAk1/OwHtJkRY9U7O6N1DB+wSWE+X/I=' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline' blob:; img-src blob: data:; media-src blob: data:; worker-src blob:; font-src data:; connect-src blob: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+  "content-security-policy": "default-src 'none'; script-src 'sha256-Hp4h67XpxPkpJwnypGo+Wc7ockF9AarRA5LcEAKkWro=' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline' blob:; img-src blob: data:; media-src blob: data:; worker-src blob:; font-src data:; connect-src blob: data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 }

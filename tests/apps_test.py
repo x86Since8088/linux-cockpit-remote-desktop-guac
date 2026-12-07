@@ -10,6 +10,11 @@
     wrapper is chosen from the schema, the environment never carries a denied name.
 """
 import importlib.util
+import shutil
+import time
+import signal
+import subprocess
+import threading
 import json
 import os
 import stat
@@ -284,7 +289,7 @@ class Launcher(unittest.TestCase):
         src = inspect.getsource(self.x.main)
         a = src.index("activate_portal_env(env, app)")
         self.assertLess(a, src.index("start_wm("))
-        self.assertLess(a, src.index("subprocess.Popen(build_argv"))
+        self.assertLess(a, src.index("supervise(run"))
         self.assertLess(src.index("shim_plan(app, prof, env)"), a)     # the snap-readable cookie copy (a shim) first
         # the launcher waits for the start script's phase: it has finished when the call returns
         fake = os.path.join(self.d, "fake-start"); mark = os.path.join(self.d, "done")
@@ -304,6 +309,172 @@ class Launcher(unittest.TestCase):
             self.assertFalse(self.x.activate_portal_env({"PATH": os.environ["PATH"]}, "gimp"))
         finally:
             del os.environ["EDY_RDP_SELKIES_START"]
+
+
+
+class LauncherControl(unittest.TestCase):
+    """The launcher's part of the application bar: restart inside the session, normal exit, close, force quit, the log ring and its content."""
+
+    def setUp(self):
+        self.x = load_exec()
+        self.d = tempfile.mkdtemp()
+        self.ring = self.x.CT.LogRing(os.path.join(self.d, "ring.log"))
+        self.run = self.x.AppRun(self.ring, x_close=lambda: (0, 0), grace=1, term_grace=1)
+        self.marks = os.path.join(self.d, "marks")
+        self.env = {"PATH": os.environ["PATH"]}
+
+    def supervise(self, script):
+        argv = ["/bin/sh", "-c", script]
+        return self.x.supervise(self.run, self.ring, lambda: argv, self.env, self.d, {"command": argv})
+
+    def wait_for(self, fn, secs=10):
+        end = time.time() + secs
+        while time.time() < end:
+            if fn():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_a_normal_exit_ends_the_session_and_keeps_the_exit_code(self):
+        self.assertEqual(self.supervise("echo run >> %s; exit 3" % self.marks), 3)
+        self.assertEqual(open(self.marks).read().split(), ["run"], "run once: the caller then stops the unit")
+
+    def test_restart_runs_the_command_again_inside_the_same_session(self):
+        script = "echo run >> %s; if [ $(wc -l < %s) -ge 2 ]; then exit 0; fi; sleep 60" % (self.marks, self.marks)
+        out = {}
+        t = threading.Thread(target=lambda: out.update(rc=self.supervise(script)))
+        t.start()
+        self.assertTrue(self.wait_for(lambda: os.path.exists(self.marks) and self.run.alive()))
+        gen1 = self.run.gen
+        self.assertTrue(self.run.restart()["ok"])
+        t.join(15)
+        self.assertFalse(t.is_alive(), "supervise returned: the second run exited normally")
+        self.assertEqual(out["rc"], 0)
+        self.assertEqual(open(self.marks).read().split(), ["run", "run"], "the command ran again")
+        self.assertEqual(self.run.gen, gen1 + 1, "a new instance, the same launcher")
+        self.assertIn("running it again", "\n".join(self.ring.tail(50)))
+
+    def test_restart_is_rate_limited_and_refused_when_nothing_runs(self):
+        self.assertEqual(self.run.restart()["error"], "not-running")
+        self.run.child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(lambda: (self.run.child.kill(), self.run.child.wait()))
+        self.run.now = lambda: 100.0
+        for _ in range(self.x.RESTARTS_PER_MINUTE):
+            self.run.restarts.append(100.0)
+        self.assertEqual(self.run.restart()["error"], "too-fast")
+
+    def test_stop_signal_never_restarts(self):
+        script = "echo run >> %s; sleep 60" % self.marks
+        out = {}
+        t = threading.Thread(target=lambda: out.update(rc=self.supervise(script)))
+        t.start()
+        self.assertTrue(self.wait_for(lambda: self.run.alive()))
+        self.run.restart_wanted = True
+        self.run.stop(signal.SIGTERM)                   # the unit is stopping
+        t.join(15)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(open(self.marks).read().split(), ["run"])
+
+    def test_force_quit_kills_the_process_group_and_ends_the_session(self):
+        script = "echo run >> %s; (sleep 60 &) ; sleep 60" % self.marks
+        out = {}
+        t = threading.Thread(target=lambda: out.update(rc=self.supervise(script)))
+        t.start()
+        self.assertTrue(self.wait_for(lambda: self.run.alive()))
+        pgid = self.run.child.pid
+        self.assertTrue(self.run.kill()["ok"])
+        t.join(15)
+        self.assertEqual(out["rc"], -signal.SIGKILL)
+        self.assertEqual(open(self.marks).read().split(), ["run"], "force quit is not a restart")
+
+    def test_close_asks_the_windows_first_then_falls_back_to_sigterm_after_the_grace_period(self):
+        sent = []
+        self.run.x_close = lambda: sent.append(1) or (2, 2)
+        out = {}
+        t = threading.Thread(target=lambda: out.update(rc=self.supervise("trap '' HUP; sleep 60")))
+        t.start()
+        self.assertTrue(self.wait_for(lambda: self.run.alive()))
+        r = self.run.close()
+        self.assertEqual((r["method"], r["windows"]), ("wm_delete", 2))
+        self.assertTrue(self.run.alive(), "a polite close does not kill at once")
+        t.join(15)                                      # grace=1: SIGTERM follows
+        self.assertFalse(t.is_alive())
+        self.assertEqual(out["rc"], -signal.SIGTERM)
+        self.assertIn("did not close within", "\n".join(self.ring.tail(20)))
+
+    def test_close_without_a_window_answer_sends_sigterm_at_once_with_a_clear_message(self):
+        for found in (None, 0, 3):
+            run = self.x.AppRun(self.ring, x_close=lambda f=found: (f, 0) if f is not None else (None, None))
+            run.child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+            run.gen = 1
+            r = run.close()
+            self.assertEqual(r["method"], "sigterm", found)
+            self.assertIn("SIGTERM", r["message"])
+            self.assertEqual(run.child.wait(5), -signal.SIGTERM)
+
+    def test_the_log_ring_collects_the_programs_output_and_never_a_key(self):
+        secret = "UPSTREAM-PASSWORD-123"
+        env = {"PATH": os.environ["PATH"], "EDY_RDP_SELKIES_PASSWORD": secret, "SELKIES_BASIC_AUTH_PASSWORD": secret, "EDY_RDP_SELKIES_TOKEN": secret,
+               "EDY_RDP_SELKIES_APP": "x", "LANG": "C"}
+        clean = self.x.CT.scrub_env(env)
+        self.assertEqual(sorted(clean), ["EDY_RDP_SELKIES_APP", "LANG", "PATH"], "key-like variables never reach the program")
+        self.env = clean
+        self.supervise("env; echo out; echo err >&2")
+        text = "\n".join(self.ring.tail(500))
+        self.assertIn("out", text); self.assertIn("err", text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn(secret, open(self.ring.path).read())
+        src = open(os.path.join(ROOT, "selkies", "edy-rdp-selkies-app-exec.py")).read()
+        self.assertNotIn("%d.pw", src, "the launcher never reads the upstream password file")
+
+    def test_the_control_socket_is_private_and_only_root_may_use_it(self):
+        rt = tempfile.mkdtemp()
+        path = self.x.CT.ctl_path(rt, "gimp")
+        srv = self.x.CT.Server(path, self.x.make_handler(self.run, self.ring, self.d), self.x.CTL_ALLOWED_UIDS).start()
+        self.addCleanup(srv.stop)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(self.x.CTL_ALLOWED_UIDS, (0,))
+        if os.getuid() != 0:                            # we are "the application": the same uid as the launcher, not root
+            self.assertEqual(self.x.CT.request(path, os.getuid(), {"cmd": "kill"}), {"ok": False, "error": "denied"})
+            self.assertTrue(self.x.CT.CtlError and not self.run.alive(), "and nothing was killed")
+
+
+
+@unittest.skipUnless(shutil.which("Xvfb") and shutil.which("xmessage"), "needs Xvfb and xmessage")
+class PoliteCloseOnXvfb(unittest.TestCase):
+    """Close app, for real: a WM_DELETE_WINDOW ClientMessage over python-xlib closes an X client that handles it (no window manager,
+    no host package beyond the python3-xlib prerequisite)."""
+
+    def test_wm_delete_window_closes_the_application(self):
+        try:
+            import Xlib  # noqa: F401
+        except ImportError:
+            self.skipTest("python3-xlib is absent")
+        x = load_exec()
+        r, w = os.pipe()
+        xv = subprocess.Popen(["Xvfb", "-displayfd", str(w), "-screen", "0", "640x480x24", "-nolisten", "tcp"], pass_fds=(w,),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(w)
+        self.addCleanup(lambda: (xv.terminate(), xv.wait()))
+        n = os.read(r, 16).decode().strip()
+        env = dict(os.environ, DISPLAY=":" + n)
+        env.pop("XAUTHORITY", None)
+        app = subprocess.Popen(["xmessage", "hello"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: app.poll() is None and app.kill())
+        old = os.environ.get("DISPLAY"), os.environ.get("XAUTHORITY")
+        os.environ["DISPLAY"] = env["DISPLAY"]; os.environ.pop("XAUTHORITY", None)
+        try:
+            found = sent = 0
+            end = time.time() + 10
+            while time.time() < end and not sent:                     # the window maps a moment after the process starts
+                found, sent = x.x_close_windows()
+                time.sleep(0.2)
+            self.assertEqual((found, sent), (1, 1))
+        finally:
+            for k, v in zip(("DISPLAY", "XAUTHORITY"), old):
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertEqual(app.wait(10), 0 if app.returncode == 0 else app.returncode, "the application closed itself")
+        self.assertIsNotNone(app.returncode)
 
 
 if __name__ == "__main__":

@@ -13,8 +13,14 @@
 #     itself (Firefox: its own profile), the snap-readable X cookie copy, the companion's activation environment;
 #   * when the profile asks for a window manager other than Selkies' own, starts it (openbox maximising every normal
 #     window, matchbox) before the app and stops it after;
-#   * runs the program (an argument list: no shell), waits for it, and then STOPS THE UNIT: Selkies restarts an exited
-#     session command, so the application exiting must end the session from here.
+#   * runs the program (an argument list: no shell) in its OWN process group, waits for it, and then STOPS THE UNIT: Selkies restarts
+#     an exited session command, so the application exiting must end the session from here. EXCEPT when the owner asked for a
+#     RESTART (below): the program is then run again inside this same session (same unit, display, Selkies stream and session id);
+#   * serves the session's CONTROL CHANNEL (edy_rdp_appctl: a UNIX socket in this user's runtime directory that only the root broker may
+#     use): close (WM_DELETE_WINDOW to the application's windows, SIGTERM of its process group after a grace period if none
+#     answers), force quit (SIGKILL of the group), restart, the recent log, and file upload/download confined to the working folder;
+#   * keeps the program's stdout/stderr in a per-session ring (last 2000 lines or 256 KiB, 0600, in the runtime directory) and still
+#     passes every line on to the unit's journal.
 # Nothing here reads a file from the user's home as root; it runs as the user and only reads the one file addressed to it.
 # edy-rdp:schema app-profile
 import os
@@ -23,15 +29,21 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import edy_rdp_apps as A  # noqa: E402
+import edy_rdp_appctl as CT  # noqa: E402
 import edy_rdp_shims as SH  # noqa: E402
 import edy_rdp_shim_run as SR  # noqa: E402
 
 LIBEXEC = os.environ.get("EDY_RDP_SELKIES_LIBEXEC") or os.path.dirname(os.path.abspath(__file__))
 SECRET_DIR = os.environ.get("EDY_RDP_SELKIES_SECRET_DIR", "/run/edy-rdp-selkies-secret")
+CTL_ALLOWED_UIDS = (0,)                  # who may use the control socket: the root broker, nobody else (not even the application)
+CLOSE_GRACE = 10                         # seconds a polite close may take before the program's group gets SIGTERM
+TERM_GRACE = 5                           # seconds a restart waits after SIGTERM before SIGKILL
+RESTARTS_PER_MINUTE = 5
 OPENBOX_RC = """<?xml version="1.0" encoding="UTF-8"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc"><applications>
 <application type="normal"><maximized>yes</maximized><decor>no</decor></application>
@@ -138,6 +150,236 @@ def stop_unit(app):
         pass
 
 
+def x_close_windows():
+    """Ask every top-level window of the session's display to close (ICCCM WM_DELETE_WINDOW ClientMessage), the polite close that lets
+    the application ask to save. Uses python3-xlib (already a prerequisite: the bridge clipboard helper) over the session's DISPLAY and
+    XAUTHORITY. Returns (windows found, close requests sent), or (None, None) when python-xlib or the display is unavailable. Selkies' own
+    window manager may reparent a window into a frame, so a frame's children are looked at too."""
+    try:
+        from Xlib import X, Xatom, display, protocol
+    except ImportError:
+        return None, None
+    try:
+        d = display.Display()
+    except Exception:                                   # noqa: BLE001 -- no display: the caller falls back to SIGTERM
+        return None, None
+    try:
+        wm_protocols, wm_delete = d.intern_atom("WM_PROTOCOLS"), d.intern_atom("WM_DELETE_WINDOW")
+        marks = {d.intern_atom(n) for n in ("WM_CLASS", "WM_NAME", "_NET_WM_NAME", "WM_PROTOCOLS", "WM_STATE", "_NET_WM_PID")}
+
+        def client(w):
+            try:
+                a = w.get_attributes()
+                if a.override_redirect or a.map_state != X.IsViewable:
+                    return False
+                return bool(marks.intersection(w.list_properties()))
+            except Exception:                           # noqa: BLE001 -- a window that went away
+                return False
+        wins = []
+        for c in d.screen().root.query_tree().children:
+            if client(c):
+                wins.append(c)
+                continue
+            try:
+                wins.extend(g for g in c.query_tree().children if client(g))
+            except Exception:                           # noqa: BLE001
+                pass
+        sent = 0
+        for w in wins:
+            try:
+                p = w.get_full_property(wm_protocols, Xatom.ATOM)
+                if p is None or wm_delete not in list(p.value):
+                    continue
+                w.send_event(protocol.event.ClientMessage(window=w, client_type=wm_protocols, data=(32, [wm_delete, X.CurrentTime, 0, 0, 0])),
+                             event_mask=X.NoEventMask)
+                sent += 1
+            except Exception:                           # noqa: BLE001
+                pass
+        d.flush()
+        return len(wins), sent
+    finally:
+        try:
+            d.close()
+        except Exception:                               # noqa: BLE001
+            pass
+
+
+class AppRun:
+    """The running application of this session: its process group and the commands that act on it (close, force quit, restart).
+    A command acts on the instance that is running when it is given: a delayed step (the SIGTERM after a polite close, the SIGKILL
+    after a restart) checks the generation first, so it never touches the instance a restart started in between."""
+
+    def __init__(self, ring, x_close=x_close_windows, grace=CLOSE_GRACE, term_grace=TERM_GRACE, now=time.monotonic):
+        self.ring, self.x_close, self.grace, self.term_grace, self.now = ring, x_close, grace, term_grace, now
+        self.child, self.gen = None, 0
+        self.restart_wanted = False
+        self.stopping = False
+        self.restarts = []
+        self.lock = threading.Lock()
+
+    def log(self, text):
+        self.ring.add("[edy-rdp] " + text)
+        print("edy-rdp-selkies-app-exec: " + text, file=sys.stderr)
+
+    def set_child(self, child):
+        with self.lock:
+            self.child = child
+            self.gen += 1
+            return self.gen
+
+    def alive(self, gen=None):
+        with self.lock:
+            c = self.child
+            return c is not None and c.poll() is None and (gen is None or gen == self.gen)
+
+    def _signal_group(self, sig, gen=None):
+        with self.lock:
+            c = self.child
+            if c is None or (gen is not None and gen != self.gen):
+                return False
+            pgid = c.pid                                    # started with start_new_session: the group id is the pid
+        try:
+            os.killpg(pgid, sig)
+            return True
+        except OSError:
+            return False
+
+    def _later(self, seconds, fn):
+        t = threading.Timer(seconds, fn)
+        t.daemon = True
+        t.start()
+        return t
+
+    def close(self, grace=None):
+        grace = self.grace if grace is None else max(1, min(int(grace), 120))
+        gen = self.gen
+        found, sent = self.x_close()
+        if not sent:
+            why = "python3-xlib or the display is not available" if found is None else (
+                "no window answers a close request" if found else "the application has no window yet")
+            self.log("close: %s; sent SIGTERM to the application" % why)
+            self._signal_group(signal.SIGTERM, gen)
+            return {"ok": True, "method": "sigterm", "windows": found or 0,
+                    "message": "No window accepted a polite close (%s): the application was sent SIGTERM." % why}
+
+        def fallback():
+            if self.alive(gen):
+                self.log("close: the application did not close within %d s; sent SIGTERM" % grace)
+                self._signal_group(signal.SIGTERM, gen)
+        self._later(grace, fallback)
+        self.log("close: asked %d window(s) to close" % sent)
+        return {"ok": True, "method": "wm_delete", "windows": sent, "grace": grace,
+                "message": "Asked %d window(s) to close. If the application does not close in %d s it is sent SIGTERM." % (sent, grace)}
+
+    def kill(self):
+        self.log("force quit: SIGKILL to the application's process group")
+        ok = self._signal_group(signal.SIGKILL)
+        return {"ok": ok, "method": "sigkill", "message": "The application was killed." if ok else "The application is not running."}
+
+    def restart(self):
+        with self.lock:
+            t = self.now()
+            self.restarts = [x for x in self.restarts if t - x < 60]
+            if len(self.restarts) >= RESTARTS_PER_MINUTE:
+                return {"ok": False, "error": "too-fast", "message": "The application was restarted too often; wait a minute."}
+            if self.child is None or self.child.poll() is not None:
+                return {"ok": False, "error": "not-running", "message": "The application is not running."}
+            self.restarts.append(t)
+            self.restart_wanted = True
+            gen = self.gen
+        self.log("restart: stopping the application, then running it again in this session")
+        self._signal_group(signal.SIGTERM, gen)
+
+        def force():
+            if self.alive(gen):
+                self.log("restart: the application ignored SIGTERM for %d s; sent SIGKILL" % self.term_grace)
+                self._signal_group(signal.SIGKILL, gen)
+        self._later(self.term_grace, force)
+        return {"ok": True, "message": "Restarting the application."}
+
+    def take_restart(self):
+        """Called after the program exited: True once if a restart was asked (and the session is not being stopped)."""
+        with self.lock:
+            r, self.restart_wanted = self.restart_wanted and not self.stopping, False
+            return r
+
+    def stop(self, sig):
+        """The unit is stopping (SIGTERM/INT/HUP to this launcher): pass the signal on and never restart."""
+        with self.lock:
+            self.stopping = True
+        self._signal_group(sig)
+
+
+def make_handler(run, ring, root, max_upload=CT.DEFAULT_MAX_UPLOAD):
+    """The control channel's command table. `root` is the working folder every file operation is confined to."""
+    def handle(req):
+        cmd = req.get("cmd")
+        if cmd == "ping":
+            return {"ok": True, "gen": run.gen, "restarts": len(run.restarts), "running": run.alive()}
+        if cmd == "close":
+            return run.close(req.get("grace"))
+        if cmd == "kill":
+            return run.kill()
+        if cmd == "restart":
+            return run.restart()
+        if cmd == "log":
+            return {"ok": True, "lines": ring.tail(req.get("lines") or 200)}
+        if cmd == "ls":
+            entries, more = CT.list_dir(root, req.get("dir") or "")
+            return {"ok": True, "entries": entries, "truncated": more, "dir": req.get("dir") or ""}
+        cap = req.get("max")
+        cap = max_upload if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1 else min(cap, 8 * 1024 ** 3)
+        if cmd == "put":
+            data = b"" if req.get("abort") else CT.unb64(req.get("data", ""), CT.CHUNK_UP * 2)
+            r = CT.put_chunk(root, req.get("dir") or "", req.get("name"), req.get("id"), req.get("offset"), data, bool(req.get("final")),
+                             bool(req.get("overwrite")), cap, abort=bool(req.get("abort")))
+            r["ok"] = True
+            return r
+        if cmd == "get":
+            data, total, eof = CT.get_chunk(root, req.get("dir") or "", req.get("name"), req.get("offset", 0), req.get("length", CT.CHUNK_DOWN))
+            return {"ok": True, "data": CT.b64(data), "size": total, "eof": eof}
+        raise CT.CtlError("bad-command", "unknown command")
+    return handle
+
+
+def pump(stream, ring):
+    """Copy the program's output into the ring and on to this launcher's own stderr (the unit's journal)."""
+    for raw in iter(stream.readline, b""):
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        ring.add(line)
+        try:
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+
+
+def supervise(run, ring, argv_fn, env, cwd, prof):
+    """Run the program, wait for it; when the owner asked for a RESTART run it again (same unit, display, stream and session id),
+    otherwise return its exit code (the caller then stops the unit: a normal exit ends the session)."""
+    rc = 0
+    while True:
+        try:
+            child = subprocess.Popen(argv_fn(), env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+        except OSError as e:
+            print("edy-rdp-selkies-app-exec: cannot run %s: %s" % (prof["command"][0], e), file=sys.stderr)
+            return 127
+        run.set_child(child)
+        t = threading.Thread(target=pump, args=(child.stdout, ring), daemon=True)
+        t.start()
+        rc = child.wait()
+        t.join(timeout=2)
+        if run.take_restart():
+            try:
+                os.killpg(child.pid, signal.SIGKILL)           # what the old instance left behind
+            except OSError:
+                pass
+            ring.add("[edy-rdp] the application exited (%d); running it again" % rc)
+            continue
+        return rc
+
+
 def main(argv):
     if len(argv) != 2:
         print("usage: edy-rdp-selkies-app-exec <app-id>", file=sys.stderr)
@@ -150,22 +392,30 @@ def main(argv):
         print("edy-rdp-selkies-app-exec: %s" % e, file=sys.stderr)
         stop_unit(app) if A.APP_ID_RE.match(app) else None
         return 3
-    env = build_env(prof, schemas, os.environ)
+    env = CT.scrub_env(build_env(prof, schemas, os.environ))
     plan = shim_plan(app, prof, env)                       # the shims: snap-readable cookie copy (XAUTHORITY of the program and the wm), wrapper
     activate_portal_env(env, app)                          # companion: synchronous, before the window manager and the program
     wm, wmdir = start_wm(os.environ.get("EDY_RDP_SELKIES_APP_WM", "selkies"), env)
     if wm is not None:
         time.sleep(0.5)                                    # the window manager owns the screen before the first window maps
-    child = None
+    runtime = env.get("XDG_RUNTIME_DIR") or ""
+    cwd = workdir(prof)
+    ring = CT.LogRing(CT.log_path(runtime, app) if runtime else None)
+    run = AppRun(ring)
+    server = None
+    if runtime:
+        try:
+            server = CT.Server(CT.ctl_path(runtime, app), make_handler(run, ring, os.path.realpath(cwd)), CTL_ALLOWED_UIDS).start()
+        except OSError as e:
+            print("edy-rdp-selkies-app-exec: control channel not available (%s); continuing" % e, file=sys.stderr)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda s, f: run.stop(s))
     try:
-        child = subprocess.Popen(build_argv(prof, schemas, LIBEXEC, plan), env=env, cwd=workdir(prof), stdin=subprocess.DEVNULL)
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, lambda s, f: child.send_signal(s))
-        rc = child.wait()
-    except OSError as e:
-        print("edy-rdp-selkies-app-exec: cannot run %s: %s" % (prof["command"][0], e), file=sys.stderr)
-        rc = 127
+        rc = supervise(run, ring, lambda: build_argv(prof, schemas, LIBEXEC, plan), env, cwd, prof)
     finally:
+        if server is not None:
+            server.stop()
+        ring.close()
         if wm is not None:
             wm.terminate()
         if wmdir:
