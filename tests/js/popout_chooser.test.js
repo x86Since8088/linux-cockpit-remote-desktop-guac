@@ -68,7 +68,7 @@ test('wiring: fresh pop-out opens the Session modal without connecting; Connect 
     const seat = SRC.slice(SRC.indexOf('function enterSeatMode()'), SRC.indexOf('// ---- the main Connect panel'));
     assert.ok(/if \(auto\) \{ startPopoutMedia\(\); seatMediaStarted = true; connect\(fp\.target\); return; \}[\s\S]*card\.showModal\(\);/.test(seat));
     assert.ok(!/\n\s*connect\(fp\.target\);/.test(seat.replace(/if \(auto\)[^\n]*\n/, '')), 'no other unconditional connect');
-    assert.ok(/seatShouldAutoConnect\(hashParam\("go"\), raw\)/.test(seat));
+    assert.ok(/seatShouldAutoConnect\(hashParam\("go"\), raw, !!POPOUT_APP\)/.test(seat));
     assert.ok(/writeHash\(withoutGoFlag\(location\.hash\)\)/.test(seat));
     assert.ok(/if \(SEAT_MODE\) \{ try \{ history\.replaceState\(history\.state, "", withGoFlag\(location\.hash\)\)/.test(SRC));
     assert.ok(/\$\("go"\)\.addEventListener\("click", function \(\) \{\s*unlockMediaFromGesture\(\);/.test(SRC));
@@ -87,4 +87,21 @@ test('hint: checking until the probe settles; a null/failed/timed-out probe sett
     assert.strictEqual(ctx.sessionSourceHint(a, true), a.text);
     assert.ok(/seatAdvice = localLoginAdvice\(r\);\s*seatAdviceSettled = true;/.test(SRC));
     assert.ok(/h\.textContent = sessionSourceHint\(seatAdvice, seatAdviceSettled\)/.test(SRC));
+});
+
+test('application pop-outs skip the Session modal (also after a refresh); desktop pop-outs still ask first', () => {
+    assert.strictEqual(ctx.seatShouldAutoConnect(null, null, true), true, 'an application window connects at once, no go flag and no stored choice needed');
+    assert.strictEqual(ctx.seatShouldAutoConnect(null, null, false), false, 'a desktop pop-out with nothing chosen still opens the Session modal');
+    assert.strictEqual(ctx.seatShouldAutoConnect(null, null), false);
+    const seat = SRC.slice(SRC.indexOf('function enterSeatMode()'), SRC.indexOf('// ---- the main Connect panel'));
+    assert.ok(/seatShouldAutoConnect\(hashParam\("go"\), raw, !!POPOUT_APP\)/.test(seat), 'only a window carrying app=<id> counts as an application');
+    assert.ok(/POPOUT_APP \? \(POPOUT_APP\.name \|\| POPOUT_APP\.app\) \+ " \\u2014 Remote Desktop" : "Physical Monitor/.test(seat), 'title "<App> - Remote Desktop"');
+});
+
+test('desktop Connect: "Open in: Pop-out window" opens the existing desktop pop-out from the click; the default and the pop-out itself connect in the page', () => {
+    assert.ok(/function wantsDesktopPopout\(\) \{\s*return \$\("target"\)\.value === "isolated" && \$\("streaming"\) && \$\("streaming"\)\.value === "selkies" && \$\("opt-openin"\) && \$\("opt-openin"\)\.value === "popout";/.test(SRC));
+    assert.ok(/function desktopPopoutClick\(\) \{[^]*?if \(SEAT_MODE \|\| !wantsDesktopPopout\(\)\) return false;[^]*?openSeatWindow\(\);\s*return true;/.test(SRC), 'never from inside a pop-out');
+    assert.ok(/\$\("go"\)\.addEventListener\("click", function \(\) \{\s*unlockMediaFromGesture\(\);[^]*?if \(desktopPopoutClick\(\)\) return;/.test(SRC), 'decided synchronously in the click handler');
+    const html = fs.readFileSync(path.join(__dirname, '..', '..', 'index.html'), 'utf8');
+    assert.ok(/<select id="opt-openin"><option value="page">This page<\/option><option value="popout">Pop-out window<\/option><\/select>/.test(html), 'the first option (the default) is This page');
 });

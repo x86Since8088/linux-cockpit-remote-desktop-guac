@@ -79,6 +79,11 @@
           <input id="t-life" type="text" inputmode="numeric" size="5" autocomplete="off" placeholder="default"></label>
         <span class="hint" id="timersnote" role="status" aria-live="polite"></span>
       </div>
+      <!-- Where a Selkies desktop opens (schema "open_in"; guac-rdp.js Connect): in this page, or in a pop-out window. -->
+      <div class="f" id="openinwrap" hidden>
+        <label for="opt-openin" title="Where the Selkies desktop is shown when you press Connect: in this page, or in a window of its own (the same window as the Pop-out button).">Open in</label>
+        <select id="opt-openin"><option value="page">This page</option><option value="popout">Pop-out window</option></select>
+      </div>
       <div class="f" id="hostwrap" hidden>
         <label for="host">Remote host</label>
         <input id="host" type="text" name="rdp-remote-host" placeholder="192.0.2.20"

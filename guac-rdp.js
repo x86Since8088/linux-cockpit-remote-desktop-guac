@@ -1488,8 +1488,10 @@
     // A pop-out opened for an application (#seat&...&app=<id>&appmode=<login|companion>): it re-attaches to that RUNNING application
     // (selkies-ui.js connect -> env.popoutApp) instead of the desktop. Ids are validated here; the broker validates again.
     var POPOUT_APP = (function () {
-        var a = (location.hash.match(/[#&]app=([a-z0-9][a-z0-9-]{0,47})(?=&|$)/) || [])[1], m = (location.hash.match(/[#&]appmode=(login|companion)(?=&|$)/) || [])[1];
-        return a ? { app: a, mode: m || "login" } : null;
+        var a = (location.hash.match(/[#&]app=([a-z0-9][a-z0-9-]{0,47})(?=&|$)/) || [])[1], m = (location.hash.match(/[#&]appmode=(login|companion)(?=&|$)/) || [])[1],
+            n = (location.hash.match(/[#&]appname=([^&]{1,200})(?=&|$)/) || [])[1], nm = null;
+        try { nm = n ? decodeURIComponent(n).slice(0, 64) : null; } catch (e) { nm = null; }
+        return a ? { app: a, mode: m || "login", name: nm } : null;
     })();
     // edy-rdp:schema apps-page -- the profile's session fields (the same ones the Session window has) applied to that window's fields when an application is launched.
     function applyAppSession(sess) {
@@ -1500,6 +1502,15 @@
             if (f[2] === "checked") e.checked = !!sess[f[1]]; else e.value = sess[f[1]];
             e.dispatchEvent(new Event("change"));
         });
+    }
+    function wantsDesktopPopout() {
+        return $("target").value === "isolated" && $("streaming") && $("streaming").value === "selkies" && $("opt-openin") && $("opt-openin").value === "popout";
+    }
+    function desktopPopoutClick() {         // true when it opened the pop-out (window.open, synchronously in the click) instead of connecting here
+        if (SEAT_MODE || !wantsDesktopPopout()) return false;
+        var dlg = $("sessioncard"); if (dlg && dlg.open) dlg.close();
+        openSeatWindow();
+        return true;
     }
     function openSeatWindow() {
         var suf = controlHashSuffix();   // inherit the current toggle/selector choices
@@ -1625,7 +1636,7 @@
     }
     function enterSeatMode() {
         document.documentElement.classList.add("monitor", "seat");
-        document.title = "Physical Monitor — " + location.hostname;
+        document.title = POPOUT_APP ? (POPOUT_APP.name || POPOUT_APP.app) + " \u2014 Remote Desktop" : "Physical Monitor — " + location.hostname;
         window.addEventListener("pagehide", seatTeardown);
         window.addEventListener("beforeunload", seatTeardown);
         // a slim bar over the mirror; the source choice (Session, Streaming, sign-in, Connect) and the
@@ -1676,7 +1687,7 @@
             var mo = document.createElement("option"); mo.value = chosen.monitor; mo.textContent = chosen.monitor; sel.appendChild(mo); sel.value = chosen.monitor;
         }
         // Auto-connect (no Session modal) when this window already chose (reload) or Reconnect set go=1.
-        var auto = seatShouldAutoConnect(hashParam("go"), raw);
+        var auto = seatShouldAutoConnect(hashParam("go"), raw, !!POPOUT_APP);
         if (hashParam("go") !== null) writeHash(withoutGoFlag(location.hash));   // consumed
         syncSessionHint();
         refreshSeatAdvice();
@@ -2281,7 +2292,8 @@
     // A brand-new pop-out opens the Session modal and connects only on its Connect click. A window that already
     // chose (its sessionStorage "edy-seat-chosen" is set, so a refresh does not ask again) or that the I88
     // Reconnect button reloaded with go=1 in its hash connects at once, without the modal.
-    function seatShouldAutoConnect(goParam, chosenRaw) { return goParam === "1" || !!chosenRaw; }
+    // An application's pop-out (#...&app=<id>) has no source to choose: it always connects at once, also after a refresh.
+    function seatShouldAutoConnect(goParam, chosenRaw, isApp) { return goParam === "1" || !!chosenRaw || !!isApp; }
     function _hashSegsWithoutGo(hash) {
         return String(hash || "").replace(/^#/, "").split("&").filter(function (x) { return x && x !== "go" && x.indexOf("go=") !== 0; });
     }
@@ -3346,8 +3358,9 @@
                 var cb = document.createElement("button"), sb = document.createElement("button");
                 cb.type = sb.type = "button"; cb.className = "sec"; sb.className = "sec danger"; cb.textContent = "Connect"; sb.textContent = "Stop";
                 cb.addEventListener("click", function () {
-                    selectTab("tab-connect");
-                    sel.connectApp({ resume: x.app, mode: x.mode }, { id: x.app, name: x.appName || x.app, mode: x.mode }).catch(function () { /* reported in the status line */ });
+                    var oi = window.GuacAppsUI && window.GuacAppsUI.openInFor ? window.GuacAppsUI.openInFor(x.app) : "popout";
+                    if (oi !== "popout") selectTab("tab-connect");     // a pop-out is opened (window.open) right here, in the click
+                    sel.openApp({ resume: x.app, mode: x.mode }, { id: x.app, name: x.appName || x.app, mode: x.mode }, oi).catch(function () { /* reported in the status line */ });
                 });
                 sb.addEventListener("click", function () { sb.disabled = true; sel.stopSession(x.public).then(function () { renderSessions(); }, function () { sb.disabled = false; }); });
                 act.appendChild(cb); act.appendChild(sb);
@@ -4061,7 +4074,8 @@
         { key: "clip",   id: "opt-clipboard", kind: "check"  },
         { key: "audio",  id: "opt-audio",     kind: "check"  },
         { key: "xmouse", id: "opt-xmouse",    kind: "check"  },
-        { key: "trace",  id: "opt-trace",     kind: "check"  }
+        { key: "trace",  id: "opt-trace",     kind: "check"  },
+        { key: "openin", id: "opt-openin",    kind: "select" }
     ];
     var CONTROLS_LS_KEY = "edy-rdp-controls";
     // history.replaceState() changes location.hash but does NOT fire a
@@ -4194,11 +4208,14 @@
         trackClipboardPermission();
         $("go").addEventListener("click", function () {
             unlockMediaFromGesture();
+            // Session field "Open in: Pop-out window" for a Selkies desktop: Connect opens the desktop pop-out (the existing one: it
+            // asks for the session first) instead of connecting in this page. window.open runs here, inside the click.
+            if (desktopPopoutClick()) return;
             if (SEAT_MODE) {
                 var dlg = $("sessioncard");
                 seatFresh = false;
                 if (!seatMediaStarted) { seatMediaStarted = true; startPopoutMedia(); }
-                document.title = "Physical Monitor \u2014 " + location.hostname;
+                if (!POPOUT_APP) document.title = "Physical Monitor \u2014 " + location.hostname;
                 if (seatSwitchPending()) { switchSeatSource(currentSeatSource()); if (dlg && dlg.open) dlg.close(); return; }
                 rememberSeatChoice();
                 if (dlg && dlg.open) dlg.close();
@@ -4293,7 +4310,13 @@
             capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
             idleToast: showActionToast,
-            popoutApp: function () { return POPOUT_APP; }
+            popoutApp: function () { return POPOUT_APP; },
+            applySession: applyAppSession,
+            appOpenIn: function (id) { return window.GuacAppsUI && window.GuacAppsUI.openInFor ? window.GuacAppsUI.openInFor(id) : "popout"; },
+            appBlocked: function (text, retry) {                // the pop-up blocker refused the window: say so, with a button that is a fresh gesture
+                setStatus(text, "err");
+                var t = showActionToast("app-blocked", text, "Open window", function () { t.close(); retry(); });
+            }
         });
         if (window.GuacAppsUI) window.GuacAppsUI.init({
             showConnect: function () { selectTab("tab-connect"); },

@@ -143,6 +143,11 @@
           "$ref": "edy-rdp:schema:session-types#/properties/clipboard",
           "default": true
         },
+        "open_in": {
+          "$ref": "edy-rdp:schema:session-types#/properties/open_in",
+          "default": "popout",
+          "description": "Where this application opens: a pop-out window of its own (default; a profile saved without the field means this) or the Connect tab."
+        },
         "keep": {
           "$ref": "edy-rdp:schema:session-types#/properties/keep"
         },

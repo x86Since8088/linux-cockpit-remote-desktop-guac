@@ -16,7 +16,7 @@
       "additionalProperties": false,
       "properties": {"noteId": {"type": "string"}, "note": {"type": "string"}, "toast": {"type": "string"}, "lost": {"type": "string"},
         "reconnected": {"type": "string"}, "countdown": {"type": "string"},
-        "inputToast": {"type": "string"}, "lifeToast": {"type": "string"}, "keepBadge": {"type": "string"}, "stateConnected": {"type": "string"},
+        "inputToast": {"type": "string"}, "appToast": {"type": "string"}, "appInputToast": {"type": "string"}, "appLifeToast": {"type": "string"}, "lifeToast": {"type": "string"}, "keepBadge": {"type": "string"}, "stateConnected": {"type": "string"},
         "stateDisconnected": {"type": "string"}, "stateKeep": {"type": "string"}, "inputCountdown": {"type": "string"},
         "lifeCountdown": {"type": "string"}, "timersLine": {"type": "string"}, "off": {"type": "string"}, "edit": {"type": "string"},
         "save": {"type": "string"}, "cancel": {"type": "string"}, "clamped": {"type": "string"}, "saved": {"type": "string"},

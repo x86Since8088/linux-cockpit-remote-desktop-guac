@@ -212,7 +212,7 @@ test('editor: the Id is fixed once saved; an administrator entry is read-only; a
 });
 test('editor: profile <-> form values round-trips, one command argument per line, NAME=value environment lines', () => {
   const prof = { id: 'gimp', name: 'GIMP', command: ['/usr/bin/gimp', '--new-instance', 'a b.png'], runs_in: 'login', cwd: '~/pics', icon: 'gimp', wm: 'openbox',
-                 env: { LANG: 'C', X: 'a=b' }, session: { resolution: '1920x1080', scale: 'fit', audio: false, clipboard: true, keep: true, tdisc: '30', tinput: '', tlife: '480' } };
+                 env: { LANG: 'C', X: 'a=b' }, session: { resolution: '1920x1080', scale: 'fit', audio: false, clipboard: true, open_in: 'page', keep: true, tdisc: '30', tinput: '', tlife: '480' } };
   const vals = form.valuesFromProfile(PAGE_RESOLVED(), prof);
   assert.strictEqual(vals.command, '/usr/bin/gimp\n--new-instance\na b.png');
   assert.strictEqual(vals.env, 'LANG=C\nX=a=b');
@@ -293,4 +293,132 @@ test('selkies-ui wording: an application session names the application, the desk
   assert.strictEqual(a.superseded, 'This Text Editor was opened in another window or tab');
   assert.match(d.click, /desktop/);
   for (const k of Object.keys(a)) assert.ok(!/desktop/i.test(a[k]), k + ' still says desktop: ' + a[k]);
+});
+
+// ---- open_in: pop-out windows for applications (1.17.1) -----------------------------------------------------------------------
+test('schema: app sessions default to a pop-out, the desktop to this page; a legacy profile (no field) validates and means pop-out', () => {
+  assert.strictEqual(PROFILE.properties.session.properties.open_in.default, 'popout');
+  assert.strictEqual(TYPES.properties.open_in.default, 'page');
+  assert.strictEqual(PROFILE.properties.session.properties.open_in.$ref, 'edy-rdp:schema:session-types#/properties/open_in');
+  assert.strictEqual(PAGE['x-fields'].open_in.path, 'session.open_in');
+  assert.ok(PAGE['x-order'].includes('open_in') && PAGE['x-sections'].find((s) => s.id === 'session').fields.includes('open_in'));
+  const legacy = { id: 'gimp', name: 'GIMP', command: ['/usr/bin/gimp'], runs_in: 'login', session: { audio: true } };
+  assert.deepStrictEqual(form.validateProfile(PROFILE, REG, legacy), []);
+  assert.notDeepStrictEqual(form.validateProfile(PROFILE, REG, Object.assign({}, legacy, { session: { open_in: 'window' } })), [], 'only page | popout');
+  const vals = form.valuesFromProfile(form.resolve(PAGE, REG), legacy);
+  assert.strictEqual(vals.open_in, 'popout', 'the editor shows a profile saved before the field as Pop-out window');
+});
+
+// A page-less harness for selkies-ui.js / apps-ui.js: window.open, localStorage and the status line are recorded.
+function harness(over) {
+  const h = { opens: [], status: [], blocked: [], store: {}, order: [], popout: null, openResult: undefined };
+  global.window = global;
+  global.location = { href: 'https://host:9090/cockpit/guac/index.html#tab=apps' };
+  global.document = { title: '', getElementById: () => null, addEventListener() {} };
+  global.localStorage = { getItem: (k) => (k in h.store ? h.store[k] : null), setItem: (k, v) => { h.store[k] = String(v); }, removeItem: (k) => { delete h.store[k]; } };
+  global.open = (url, name, feat) => { h.order.push('open'); h.opens.push({ url, name, feat }); return h.openResult === undefined ? { closed: false, focus() { h.focused = (h.focused || 0) + 1; } } : h.openResult; };
+  delete require.cache[require.resolve('../../selkies-ui.js')];
+  delete global.GuacSelkiesUI;
+  require('../../selkies-ui.js');
+  global.GuacSelkiesUI.init(Object.assign({ setStatus: (t, k) => h.status.push([t, k]), popoutApp: () => h.popout,
+    appBlocked: (text, retry) => h.blocked.push({ text, retry }) }, over || {}));
+  return h;
+}
+const GIMP = { id: 'gimp', name: 'GIMP', mode: 'login' };
+
+test('open_in: a pop-out application is opened synchronously with a per-app window name, before anything is awaited', () => {
+  const h = harness();
+  const p = global.GuacSelkiesUI.openApp({ app: { id: 'gimp' }, mode: 'login' }, GIMP, 'popout');
+  assert.strictEqual(h.opens.length, 1, 'window.open ran inside the call (the click), not in a later tick');
+  assert.strictEqual(h.opens[0].name, 'edy-rdp-app-gimp');
+  assert.match(h.opens[0].url, /^https:\/\/host:9090\/cockpit\/guac\/index\.html#seat&target=isolated&stream=selkies&app=gimp&appmode=login&appname=GIMP&go=1$/);
+  assert.ok(p && typeof p.then === 'function');
+  assert.ok(h.store['edy-rdp-app-launch-gimp'], 'a launch leaves the request for the new window');
+  assert.deepStrictEqual(JSON.parse(h.store['edy-rdp-app-launch-gimp']).req, { app: { id: 'gimp' }, mode: 'login' });
+  assert.ok(!/gimp/.test(h.opens[0].url.replace(/app=gimp|appname=GIMP/g, '')), 'the profile is never in the URL');
+});
+test('open_in: a second Launch/Connect focuses the open window; a re-attach leaves no launch request; a closed window is opened again', async () => {
+  const h = harness();
+  await global.GuacSelkiesUI.openApp({ resume: 'gimp', mode: 'login' }, GIMP, 'popout');
+  assert.strictEqual(h.store['edy-rdp-app-launch-gimp'], undefined);
+  await global.GuacSelkiesUI.openApp({ resume: 'gimp', mode: 'login' }, GIMP, 'popout');
+  assert.strictEqual(h.opens.length, 1, 'one window per application');
+  assert.strictEqual(h.focused >= 2, true);
+  await global.GuacSelkiesUI.openApp({ resume: 'calc', mode: 'login' }, { id: 'calc', name: 'Calc', mode: 'login' }, 'popout');
+  assert.deepStrictEqual(h.opens.map((o) => o.name), ['edy-rdp-app-gimp', 'edy-rdp-app-calc']);
+});
+test('open_in: a blocked pop-up says so, names the application, offers Open window as a fresh gesture, and leaves no stale request', async () => {
+  const h = harness(); h.openResult = null;
+  const r = await global.GuacSelkiesUI.openApp({ app: { id: 'gimp' }, mode: 'login' }, GIMP, 'popout');
+  assert.deepStrictEqual(r, { blocked: true });
+  assert.strictEqual(h.blocked.length, 1);
+  assert.strictEqual(h.blocked[0].text, 'Your browser blocked the window for GIMP. Allow pop-ups for this site, or click Open window.');
+  assert.strictEqual(h.store['edy-rdp-app-launch-gimp'], undefined);
+  h.openResult = undefined;
+  h.blocked[0].retry();                                          // the button's click
+  assert.strictEqual(h.opens.length, 2);
+  assert.ok(h.store['edy-rdp-app-launch-gimp']);
+});
+test('open_in: "page" (and any call from inside a pop-out) never opens a window', async () => {
+  let h = harness();
+  await assert.rejects(global.GuacSelkiesUI.openApp({ resume: 'gimp', mode: 'login' }, GIMP, 'page'));   // goes to connectApp (no controller in this harness)
+  assert.strictEqual(h.opens.length, 0);
+  h = harness({ popoutApp: () => ({ app: 'gimp', mode: 'login', name: 'GIMP' }) });
+  await assert.rejects(global.GuacSelkiesUI.openApp({ resume: 'gimp', mode: 'login' }, GIMP, 'popout'));
+  assert.strictEqual(h.opens.length, 0, 'the pop-out itself connects embedded');
+});
+test('open_in: an application profile decides; no field or an unknown value means pop-out, "page" embeds', () => {
+  harness();
+  const f = global.GuacSelkiesUI.appOpenIn;
+  assert.strictEqual(f({ session: { open_in: 'page' } }), 'page');
+  assert.strictEqual(f({ session: { open_in: 'popout' } }), 'popout');
+  assert.strictEqual(f({ session: {} }), 'popout');
+  assert.strictEqual(f({}), 'popout');
+  assert.strictEqual(f(null), 'popout');
+  assert.strictEqual(f({ session: { open_in: 'junk' } }), 'popout');
+});
+test('open_in: the launch request is handed over once and expires', () => {
+  const h = harness();
+  global.GuacSelkiesUI.openApp({ app: { id: 'gimp' }, mode: 'login' }, Object.assign({ session: { audio: true } }, GIMP), 'popout');
+  const t = global.GuacSelkiesUI._takeHandoff('gimp');
+  assert.deepStrictEqual(t.session, { audio: true });
+  assert.strictEqual(global.GuacSelkiesUI._takeHandoff('gimp'), null, 'read once');
+  h.store['edy-rdp-app-launch-gimp'] = JSON.stringify({ req: { resume: 'gimp' }, ts: Date.now() - 61000 });
+  assert.strictEqual(global.GuacSelkiesUI._takeHandoff('gimp'), null, 'a minute later it is stale');
+});
+test('apps page: Launch and "Running - Connect" call window.open synchronously for pop-out applications; "page" embeds as in 1.17.0', async () => {
+  const h = harness();
+  const sel = global.GuacSelkiesUI, calls = [];
+  const realOpen = sel.openApp;
+  global.GuacSelkiesUI = Object.assign({}, sel, { usable: () => true, reprobe: () => Promise.resolve(), runningApps: () => [], openApp: (req, info, how) => { calls.push(['openApp', how, req, info]); return realOpen(req, info, how); },
+                                                  connectApp: (req, info) => { calls.push(['connectApp', req, info]); return Promise.resolve(); } });
+  delete require.cache[require.resolve('../../apps-ui.js')];
+  const A = require('../../apps-ui.js');
+  const shown = [];
+  const mk = (session) => ({ source: 'user', profile: { id: 'gimp', name: 'GIMP', runs_in: 'login', command: ['/usr/bin/gimp'], session } });
+  A._seed({ T: { 'x-texts': { launching: 'Launching {name}', connecting: 'Connecting {name}', needSelkies: 'no' } }, items: [mk({}), mk({ open_in: 'page' })], running: {},
+            env: { showConnect: () => shown.push('showConnect'), applySession: () => shown.push('applySession') } });
+  const p1 = A.launch(mk({}));                                                  // legacy profile: pop-out
+  assert.strictEqual(h.opens.length, 1, 'window.open happened before the promise settled');
+  assert.strictEqual(h.opens[0].name, 'edy-rdp-app-gimp');
+  assert.deepStrictEqual(shown, [], 'a pop-out does not switch this page to the Connect tab');
+  await p1;
+  const p2 = A.launch(mk({ open_in: 'page' }));
+  await p2;
+  assert.strictEqual(h.opens.length, 1, 'no new window for a "page" application');
+  assert.deepStrictEqual(shown, ['showConnect', 'applySession']);
+  assert.strictEqual(calls[calls.length - 1][0], 'connectApp');
+  A._seed({ running: { gimp: { app: 'gimp', mode: 'login' } } });               // running: Connect re-attaches (resume), still a window
+  h.opens.length = 0; delete require.cache[require.resolve('../../selkies-ui.js')];
+  A.launch(mk({}));
+  assert.deepStrictEqual(calls.filter((c) => c[0] === 'openApp').pop().slice(0, 3), ['openApp', 'popout', { resume: 'gimp', mode: 'login' }]);
+  assert.strictEqual(A.openInFor('gimp'), 'popout', 'Active Sessions and the idle toast ask the profile');
+  A._seed({ items: [mk({ open_in: 'page' })] });
+  assert.strictEqual(A.openInFor('gimp'), 'page');
+  assert.strictEqual(A.openInFor('unknown'), 'popout', 'an application without a profile here (another user, an admin entry) is a pop-out');
+});
+test('desktop paths are unchanged: no open_in wording on the desktop connect, and the desktop pop-out is still the Pop-out button', () => {
+  const ui = read('selkies-ui.js');
+  assert.ok(/curApp = null; ctl\.setApp\(null\);\s*var tgt = \$\("target"\)\.value;/.test(ui), 'connect() of the desktop is untouched');
+  assert.ok(/\$\("popout"\)\.addEventListener\("click", openSeatWindow\)/.test(read('guac-rdp.js')));
 });
