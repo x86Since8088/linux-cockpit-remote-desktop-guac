@@ -13,7 +13,16 @@ match:
 requires:
   - shim_unavailable: steam-companion-profile
 lock:
-  process: {uid: either, exe_glob: "*/Steam/ubuntu12_32/steam"}
+  # Two signals. `hold`: for as long as this shim's root apply is active (mount made / copy taken, cleanup not yet run) the root unit keeps a
+  # root-only record, and the owner's own login launch (steam-owner-lock) is refused. `process`: the same check on running processes, which
+  # also sees the Steam BOOTSTRAP (steam.sh, the runtime, the updater) before ubuntu12_32/steam exists: its cgroup is snap.steam.* and its
+  # command line names the snap. /proc/<pid>/exe is unreadable for the other account without ptrace rights, so it is not relied on.
+  hold: steam
+  process:
+    uid: either
+    exe_glob: "*/Steam/ubuntu12_32/steam"
+    cmdline_globs: ["*/snap/steam/*", "snap run steam*"]
+    cgroup_globs: ["*snap.steam.*"]
   message: "Steam is running (in your own login or in the Separate account); close it there first. One Steam per profile at a time."
 steps:
   - sync:

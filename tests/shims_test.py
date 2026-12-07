@@ -37,7 +37,7 @@ except ImportError:                                    # pragma: no cover
 SCHEMA_DIR = os.path.join(ROOT, "schema")
 SHIPPED = os.path.join(ROOT, "shims")
 SHIPPED_IDS = ["x11-env", "no-portals-login", "snap-xauth", "companion-activation-env", "firefox-selkies-profile", "hide-gnome-settings",
-               "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library"]
+               "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library", "steam-owner-lock"]
 ME = os.getuid()
 
 
@@ -154,10 +154,14 @@ class FakeOps:
     def names(self):
         return [c[0] for c in self.calls]
 
+    def is_mounted(self, path):                    # the mount table the cleanup consults, not the return code of detach
+        return path in self.mounted
+
 
 class FakeProbe(S.Probe):
-    def __init__(self, kernel=(6, 8), fs="ext4", connected=True, procs=(), installed=True):
+    def __init__(self, kernel=(6, 8), fs="ext4", connected=True, procs=(), installed=True, holds=()):
         self._k, self._fs, self._c, self._p, self._i = kernel, fs, connected, list(procs), installed
+        self._h = list(holds)
 
     def kernel(self):
         return self._k
@@ -175,7 +179,16 @@ class FakeProbe(S.Probe):
         return "/usr/bin/" + cmd
 
     def processes(self):
-        return list(self._p)
+        return [(p[0], p[1]) for p in self._p]
+
+    def process_info(self):
+        out = []
+        for p in self._p:
+            out.append({"uid": p[0], "exe": p[1], "cmdline": p[2] if len(p) > 2 else "", "cgroup": p[3] if len(p) > 3 else ""})
+        return out
+
+    def holds(self, name, owner_uid):
+        return [h for h in getattr(self, "_h", []) if h["name"] == name and h["owner_uid"] == owner_uid]
 
 
 STEAM_EXE = "/home/alice/snap/steam/common/.local/share/Steam/ubuntu12_32/steam"
@@ -505,6 +518,298 @@ class LockBehaviour(unittest.TestCase):
         self.assertEqual(rc, 3); self.assertEqual(res["reason"], "locked"); self.assertEqual(res["shim"], "steam-companion-profile")
         self.assertEqual(ops.calls, [])
         self.assertFalse(os.path.exists(os.path.join(self.w.secret, "shim-state", "1102-app-steam.json")) and ops.mounted)
+
+
+# ===================================================================================================================
+class SteamLockBothWays(unittest.TestCase):
+    """The lock in both directions: the Separate account's Steam HOLDS lock `steam` while its mount is active (a root-only record), and the
+    owner's own login launch is refused while it is held; the process check also sees the Steam bootstrap."""
+    TAG = "1102-app-steam"
+    MSG = "Steam is running in your Separate account; close it there first."
+
+    def setUp(self):
+        self.w = World(self)
+        self.shims = shipped().shims
+        os.makedirs(os.path.join(self.w.owner_home, "snap/steam/common/.local/share/Steam"))
+        self.ops = FakeOps()
+        self.holds = os.path.join(self.w.secret, "shim-holds")
+        self.procs = tempfile.mkdtemp(prefix="edy-shims-proc-")
+        self.addCleanup(subprocess.run, ["rm", "-rf", self.procs])
+
+    def probe(self):
+        class P(S.Probe):                                   # real /proc and holds readers, a host where the shim requirements are met
+            def kernel(self): return (6, 8)
+            def fstype(self, path): return "ext4"
+            def snap_connected(self, snap, plug): return True
+        return P(proc_root=self.procs, holds_dir=self.holds, trusted_uid=ME)
+
+    def apply(self):
+        self.w.plan(self.TAG, ["steam-companion-profile"])
+        return R.apply_root(self.TAG, self.w.secret, self.shims, self.w.mapping, self.ops, FakeProbe(), self.w.getpwuid, self.w.shared,
+                            runtime_root=self.w.rt, plan_owner=ME)
+
+    def cleanup(self):
+        return R.cleanup_root(self.TAG, self.w.secret, self.shims, self.w.mapping, self.ops, self.w.getpwuid, self.w.shared, runtime_root=self.w.rt)
+
+    def login_state(self, **kw):
+        ents = S.select(self.shims, self.w.ctx(runs_in="login", **kw), {}, self.probe())
+        return {e["id"]: e for e in ents}
+
+    def fake_proc(self, pid, cmdline, cgroup="0::/user.slice/user-1000.slice/session-1.scope\n", uid_ok=True):
+        d = os.path.join(self.procs, str(pid))
+        os.makedirs(d)
+        open(os.path.join(d, "cmdline"), "wb").write("\0".join(cmdline).encode() + b"\0")
+        open(os.path.join(d, "cgroup"), "w").write(cgroup)
+
+    # -- the shipped lock-only shim ----------------------------------------------------------------------------------------------
+    def test_the_owner_lock_is_a_shipped_lock_only_shim_for_a_login_steam_that_the_user_cannot_toggle(self):
+        sh = self.shims["steam-owner-lock"]
+        self.assertEqual(sh["match"], {"app": {"snap": "steam"}, "runs_in": ["login"]})
+        self.assertEqual(sh["steps"], [])
+        self.assertFalse(sh["user_toggle"])
+        self.assertEqual(sh["lock"], {"held_by": "steam", "message": self.MSG})
+        self.assertEqual(self.shims["steam-companion-profile"]["lock"]["hold"], "steam")
+        self.assertEqual(self.shims["steam-companion-profile-sync"]["lock"]["hold"], "steam")
+
+    def test_a_login_steam_launch_is_refused_while_the_companion_mount_lock_is_held(self):
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "on")
+        rc, res = self.apply()
+        self.assertEqual(rc, 0, res)
+        ent = self.login_state()["steam-owner-lock"]
+        self.assertEqual((ent["state"], ent["reason"]), ("locked", self.MSG))
+        self.assertEqual(stat.S_IMODE(os.stat(self.holds).st_mode), 0o700)
+        (name,) = os.listdir(self.holds)
+        self.assertEqual(name, "steam.%d.%s.hold" % (self.w.owner_uid, self.TAG))
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.holds, name)).st_mode), 0o600)
+
+    def test_the_lock_is_held_without_any_process_and_freed_by_cleanup(self):
+        self.apply()
+        self.assertEqual(os.listdir(self.procs), [], "no Steam process exists at all (it is still bootstrapping)")
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "locked")
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(os.listdir(self.holds), [])
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "on", "allowed after cleanup")
+
+    # -- the hold outlives a mount that is still there --------------------------------------------------------------------------
+    def dst(self):
+        return os.path.join(self.w.run_home, "snap/steam/common/.local/share/Steam")
+
+    def test_a_failed_unmount_keeps_the_hold_the_state_and_fails_the_stop_loudly(self):
+        self.assertEqual(self.apply()[0], 0)
+        real = self.ops.detach
+        def boom(fd):
+            raise OSError(16, "Device or resource busy")
+        self.ops.detach = boom
+        with self.assertLogs(R.log, "ERROR") as cm:
+            self.assertEqual(self.cleanup(), 1)
+        self.assertTrue(any(self.dst() in l for l in cm.output), cm.output)
+        self.assertEqual(len(os.listdir(self.holds)), 1, "the hold stays")
+        self.assertTrue(os.path.exists(os.path.join(self.w.secret, "shim-state", self.TAG + ".json")), "so does the record of what to undo")
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "locked")
+        self.ops.detach = real
+
+    def test_still_mounted_keeps_the_hold_even_when_umount_returned_success(self):
+        self.apply()
+        self.ops.detach = lambda fd: None               # reports success, the mount table still lists the path
+        self.assertIn(self.dst(), self.ops.mounted)
+        with self.assertLogs(R.log, "ERROR"):
+            self.assertEqual(self.cleanup(), 1)
+        self.assertEqual(len(os.listdir(self.holds)), 1)
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "locked")
+
+    def test_a_later_successful_cleanup_releases_the_hold(self):
+        self.apply()
+        real = self.ops.detach
+        self.ops.detach = lambda fd: None
+        with self.assertLogs(R.log, "ERROR"):
+            self.cleanup()
+        self.ops.detach = real                           # the busy file is closed; the next stop works
+        self.assertEqual(self.cleanup(), 0)
+        self.assertEqual(os.listdir(self.holds), [])
+        self.assertNotIn(self.dst(), self.ops.mounted)
+        self.assertFalse(os.path.exists(os.path.join(self.w.secret, "shim-state", self.TAG + ".json")))
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "on")
+
+    def test_the_next_start_retries_an_unfinished_cleanup_and_is_refused_while_it_fails(self):
+        self.apply()
+        real = self.ops.detach
+        self.ops.detach = lambda fd: None
+        with self.assertLogs(R.log, "ERROR"):
+            self.cleanup()
+        with self.assertLogs(R.log, "ERROR"):
+            rc, res = self.apply()
+        self.assertEqual((rc, res["reason"], res["shim"]), (1, "failed", "cleanup-retry"))
+        self.assertEqual(len(os.listdir(self.holds)), 1)
+        self.ops.detach = real
+        rc, res = self.apply()                           # retried cleanup succeeds, then the new apply holds the lock again
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(len(os.listdir(self.holds)), 1)
+        self.assertEqual(self.login_state()["steam-owner-lock"]["state"], "locked")
+
+    def test_the_mount_table_check_reads_mountinfo_not_a_return_code(self):
+        mi = os.path.join(self.w.t, "mountinfo")
+        open(mi, "w").write("36 28 0:30 / /home/a\\040b/Steam rw - ext4 /dev/x rw\n37 28 0:31 / /other rw - tmpfs t rw\n")
+        self.assertTrue(R.mountinfo_has("/home/a b/Steam", mi))
+        self.assertFalse(R.mountinfo_has("/home/a b/Steam2", mi))
+        self.assertTrue(R.mountinfo_has("/x", os.path.join(self.w.t, "unreadable")), "an unreadable table counts as mounted")
+
+    def test_a_failed_apply_does_not_leave_the_lock_behind(self):
+        self.w.plan(self.TAG, ["steam-companion-profile"])
+        ops = FakeOps()
+        ops.attach = lambda *a: (_ for _ in ()).throw(OSError("boom"))
+        rc, res = R.apply_root(self.TAG, self.w.secret, self.shims, self.w.mapping, ops, FakeProbe(), self.w.getpwuid, self.w.shared,
+                               runtime_root=self.w.rt, plan_owner=ME)
+        self.assertEqual(rc, 1, res)
+        self.assertEqual(os.listdir(self.holds), [])
+
+    def test_a_refused_apply_takes_no_lock(self):
+        self.w.plan(self.TAG, ["steam-companion-profile"])
+        rc, _ = R.apply_root(self.TAG, self.w.secret, self.shims, self.w.mapping, self.ops, FakeProbe(procs=[(self.w.owner_uid, STEAM_EXE)]),
+                             self.w.getpwuid, self.w.shared, runtime_root=self.w.rt, plan_owner=ME)
+        self.assertEqual(rc, 3)
+        self.assertFalse(os.path.exists(self.holds) and os.listdir(self.holds))
+
+    def test_the_lock_is_per_owner(self):
+        self.apply()
+        p = self.probe()
+        self.assertTrue(p.holds("steam", self.w.owner_uid))
+        self.assertEqual(p.holds("steam", 4242), [])
+        self.assertEqual(p.holds("other", self.w.owner_uid), [])
+
+    # -- a user cannot forge or hide it -------------------------------------------------------------------------------------------
+    def test_a_record_the_user_wrote_does_not_count_and_an_untrusted_folder_is_ignored(self):
+        os.makedirs(self.holds, mode=0o700)
+        good = {"v": 1, "name": "steam", "owner_uid": self.w.owner_uid}
+        name = "steam.%d.x.hold" % self.w.owner_uid
+        path = os.path.join(self.holds, name)
+
+        def write(doc, mode=0o600):
+            with open(path, "w") as fh:
+                json.dump(doc, fh)
+            os.chmod(path, mode)
+
+        write(good)
+        self.assertEqual(len(self.probe().holds("steam", self.w.owner_uid)), 1, "control: a well-formed root-owned record counts")
+        # not the trusted owner (stands for: written by the user)
+        forged = S.Probe(holds_dir=self.holds, trusted_uid=ME + 1)
+        self.assertEqual(forged.holds("steam", self.w.owner_uid), [])
+        write(good, 0o644)                                                      # readable by others: not a root-only file
+        self.assertEqual(self.probe().holds("steam", self.w.owner_uid), [])
+        write(good, 0o606)
+        self.assertEqual(self.probe().holds("steam", self.w.owner_uid), [])
+        write(dict(good, owner_uid=4242))                                       # content names another owner
+        self.assertEqual(self.probe().holds("steam", self.w.owner_uid), [])
+        write(dict(good, name="other"))
+        self.assertEqual(self.probe().holds("steam", self.w.owner_uid), [])
+        with open(path, "w") as fh:
+            fh.write("{not json")
+        os.chmod(path, 0o600)
+        self.assertEqual(self.probe().holds("steam", self.w.owner_uid), [])
+        os.unlink(path)
+        os.symlink(os.path.join(self.w.t, "elsewhere"), path)                    # a symlink is never followed
+        open(os.path.join(self.w.t, "elsewhere"), "w").write(json.dumps(good)); os.chmod(os.path.join(self.w.t, "elsewhere"), 0o600)
+        self.assertEqual(self.probe().holds("steam", self.w.owner_uid), [])
+        os.unlink(path)
+        write(good)
+        os.chmod(self.holds, 0o755)                                              # a folder others can write to or list is not trusted
+        self.assertEqual(self.probe().holds("steam", self.w.owner_uid), [])
+        os.chmod(self.holds, 0o700)
+        holds_link = os.path.join(self.w.t, "link")
+        os.symlink(self.holds, holds_link)
+        self.assertEqual(S.Probe(holds_dir=holds_link, trusted_uid=ME).holds("steam", self.w.owner_uid), [])
+        self.assertEqual(S.Probe(holds_dir=os.path.join(self.w.t, "none"), trusted_uid=ME).holds("steam", self.w.owner_uid), [])
+
+    def test_the_broker_side_defaults_trust_only_root_and_the_secret_folder(self):
+        p = S.Probe()
+        self.assertEqual((p.trusted_uid, p.holds_dir), (0, "/run/edy-rdp-selkies-secret/shim-holds"))
+
+    # -- the process check sees the bootstrap -------------------------------------------------------------------------------------
+    def test_a_companion_launch_is_refused_while_the_owners_steam_is_only_bootstrapping(self):
+        sh = self.shims["steam-companion-profile"]
+        ctx = self.w.ctx()
+        self.w.owner_uid = ME                                  # fake /proc entries belong to the test's own uid
+        ctx = self.w.ctx()
+        self.assertIsNone(S.check_lock(sh, ctx, self.probe()))
+        # steam.sh of the snap (the first thing a start runs; no ubuntu12_32/steam yet, /proc/<pid>/exe unreadable)
+        self.fake_proc(100, ["/bin/bash", "/home/alice/snap/steam/common/.local/share/Steam/steam.sh"])
+        self.assertEqual(S.check_lock(sh, ctx, self.probe()), sh["lock"]["message"])
+
+    def test_the_bootstrap_is_seen_by_its_command_line_and_by_its_cgroup_alone(self):
+        sh = self.shims["steam-companion-profile"]
+        self.w.owner_uid = ME
+        ctx = self.w.ctx()
+        for i, (cmd, cg) in enumerate((
+                (["/snap/steam/200/usr/lib/steam-runtime-tools/pv-adverb", "--x"], "0::/user.slice\n"),
+                (["snap", "run", "steam"], "0::/user.slice\n"),
+                (["/usr/bin/python3", "/opt/updater.py"], "0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.steam.steam-ab12.scope\n"))):
+            d = tempfile.mkdtemp(dir=self.procs)
+            self.fake_proc("%d" % (500 + i), cmd, cg)
+            self.assertEqual(S.check_lock(sh, ctx, self.probe()), sh["lock"]["message"], cmd)
+            subprocess.run(["rm", "-rf", os.path.join(self.procs, "%d" % (500 + i)), d])
+
+    def test_unrelated_processes_and_other_accounts_do_not_lock_a_companion_launch(self):
+        sh = self.shims["steam-companion-profile"]
+        self.w.owner_uid = ME
+        ctx = self.w.ctx()
+        self.fake_proc(300, ["/usr/bin/firefox", "--new-window"], "0::/user.slice/app-firefox.scope\n")
+        self.fake_proc(301, ["/bin/bash", "-c", "ls ~/snap/steam"], "0::/user.slice\n")      # only the first three words count
+        self.assertIsNone(S.check_lock(sh, ctx, self.probe()))
+        other = self.w.ctx()
+        other.owner_uid, other.run_uid = 4242, 4243                       # a Steam of some third account is not ours to wait for
+        self.fake_proc(302, ["snap", "run", "steam"])
+        self.assertIsNone(S.check_lock(sh, other, self.probe()))
+
+    def test_the_same_process_check_guards_the_sync_fallback(self):
+        sh = self.shims["steam-companion-profile-sync"]
+        self.w.owner_uid = ME
+        self.fake_proc(400, ["/bin/bash", "/home/alice/snap/steam/common/.local/share/Steam/steam.sh"])
+        self.assertEqual(S.check_lock(sh, self.w.ctx(), self.probe()), sh["lock"]["message"])
+
+    # -- nothing else changes ----------------------------------------------------------------------------------------------------
+    def test_non_steam_apps_and_the_companion_are_not_touched_by_a_held_lock(self):
+        self.apply()
+        ents = self.login_state(app={"exec": "gimp", "snap": None, "desktop_id": None, "profile_id": "gimp"})
+        self.assertNotIn("steam-owner-lock", ents)
+        self.assertNotIn("locked", [e["state"] for e in ents.values()])
+        ents = {e["id"]: e for e in S.select(self.shims, self.w.ctx(runs_in="companion"), {}, self.probe())}
+        self.assertNotIn("steam-owner-lock", ents, "the companion's own launch is not an owner launch")
+        self.assertEqual(ents["steam-companion-profile"]["state"], "on", "its own hold does not lock itself")
+        d = S.select(self.shims, self.w.ctx(session="desktop", runs_in="login"), {}, self.probe())
+        self.assertNotIn("steam-owner-lock", [e["id"] for e in d])
+
+    # -- schema -------------------------------------------------------------------------------------------------------------------
+    def check(self, doc):
+        return S.validate_shim(doc, schemas(), shipped=False)
+
+    def test_the_schema_accepts_a_lock_only_shim_and_refuses_the_malformed_ones(self):
+        base = {"id": "x-lock", "title": "t", "match": {"runs_in": ["login"]}, "lock": {"held_by": "steam", "message": "m"}}
+        sh, why = self.check(base)
+        self.assertIsNone(why); self.assertEqual(sh["steps"], [])
+        for bad in (dict(base, lock={"message": "m"}),                                       # a lock that checks nothing
+                    dict(base, lock={"held_by": "steam"}),                                   # no message
+                    dict(base, lock={"held_by": "Bad Id", "message": "m"}),
+                    dict(base, lock={"hold": "steam", "message": "m"}),                      # hold alone checks nothing
+                    dict(base, lock={"process": {"uid": "either"}, "message": "m"}),         # a process without any glob
+                    dict(base, lock={"process": {"uid": "either", "cgroup_globs": [""]}, "message": "m"}),
+                    dict(base, lock={"process": {"uid": "everyone", "cgroup_globs": ["*"]}, "message": "m"}),
+                    dict(base, lock={"held_by": "steam", "message": "m", "extra": 1}),
+                    {k: v for k, v in base.items() if k != "lock"},                          # no steps and no lock
+                    dict(base, steps=[])):
+            self.assertIsNotNone(self.check(bad)[1], bad.get("lock"))
+        ok = dict(base, lock={"hold": "steam", "process": {"uid": "owner", "cgroup_globs": ["*snap.steam.*"]}, "message": "m"})
+        self.assertIsNone(self.check(ok)[1])
+
+    @unittest.skipIf(jsonschema is None, "python3-jsonschema not installed")
+    def test_jsonschema_and_the_in_repo_checker_agree_on_the_lock_fields(self):
+        sch = schemas()
+        v = jsonschema.Draft202012Validator(sch.doc)
+        base = {"id": "x-lock", "title": "t", "lock": {"held_by": "steam", "message": "m"}}
+        for doc, ok in ((base, True), (dict(base, lock={"held_by": "steam"}), False), (dict(base, steps=[]), False),
+                        (dict(base, lock={"hold": "a", "message": "m", "process": {"uid": "owner", "cmdline_globs": ["x"]}}), True),
+                        (dict(base, lock={"hold": "A b", "message": "m"}), False),
+                        (dict(base, lock={"message": "m", "process": {"uid": "owner", "cgroup_globs": "x"}}), False)):
+            self.assertEqual(not list(v.iter_errors(doc)), ok, doc)
+            self.assertEqual(not A.check(sch.doc, doc, sch), ok, doc)
 
 
 # ===================================================================================================================
