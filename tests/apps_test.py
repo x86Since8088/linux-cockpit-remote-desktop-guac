@@ -319,7 +319,7 @@ class LauncherControl(unittest.TestCase):
         self.x = load_exec()
         self.d = tempfile.mkdtemp()
         self.ring = self.x.CT.LogRing(os.path.join(self.d, "ring.log"))
-        self.run = self.x.AppRun(self.ring, x_close=lambda: (0, 0), grace=1, term_grace=1)
+        self.run = self.x.AppRun(self.ring, x_close=lambda *a: (0, 0), grace=1, term_grace=1)
         self.marks = os.path.join(self.d, "marks")
         self.env = {"PATH": os.environ["PATH"]}
 
@@ -389,7 +389,7 @@ class LauncherControl(unittest.TestCase):
 
     def test_close_asks_the_windows_first_then_falls_back_to_sigterm_after_the_grace_period(self):
         sent = []
-        self.run.x_close = lambda: sent.append(1) or (2, 2)
+        self.run.x_close = lambda *a: sent.append(1) or (2, 2)
         out = {}
         t = threading.Thread(target=lambda: out.update(rc=self.supervise("trap '' HUP; sleep 60")))
         t.start()
@@ -404,7 +404,7 @@ class LauncherControl(unittest.TestCase):
 
     def test_close_without_a_window_answer_sends_sigterm_at_once_with_a_clear_message(self):
         for found in (None, 0, 3):
-            run = self.x.AppRun(self.ring, x_close=lambda f=found: (f, 0) if f is not None else (None, None))
+            run = self.x.AppRun(self.ring, x_close=lambda *a, f=found: (f, 0) if f is not None else (None, None))
             run.child = subprocess.Popen(["sleep", "30"], start_new_session=True)
             run.gen = 1
             r = run.close()
@@ -440,6 +440,59 @@ class LauncherControl(unittest.TestCase):
 
 
 
+class XCloseUsesTheAppEnv(unittest.TestCase):
+    """x_close_windows opens the display with the application's DISPLAY/XAUTHORITY, not the launcher's own os.environ."""
+
+    def fake_xlib(self, seen, boom=None):
+        import types
+        disp = types.ModuleType("Xlib.display")
+
+        class Display:
+            def __init__(self, name=None):
+                seen.append((name, os.environ.get("DISPLAY"), os.environ.get("XAUTHORITY")))
+                if boom:
+                    raise boom
+                raise RuntimeError("stop after the connect")
+        disp.Display = Display
+        pkg = types.ModuleType("Xlib")
+        pkg.X, pkg.Xatom, pkg.protocol, pkg.display = types.ModuleType("X"), types.ModuleType("Xatom"), types.ModuleType("protocol"), disp
+        return {"Xlib": pkg, "Xlib.X": pkg.X, "Xlib.Xatom": pkg.Xatom, "Xlib.protocol": pkg.protocol, "Xlib.display": disp}
+
+    def test_uses_app_env_and_restores_os_environ(self):
+        from unittest import mock
+        x, seen, why = load_exec(), [], []
+        with mock.patch.dict(sys.modules, self.fake_xlib(seen)), mock.patch.dict(os.environ, {"DISPLAY": ":0", "XAUTHORITY": "/run/user/1005/Xauthority"}):
+            r = x.x_close_windows({"DISPLAY": ":7", "XAUTHORITY": "/run/user/1005/app.xauth"}, why)
+            self.assertEqual(os.environ["XAUTHORITY"], "/run/user/1005/Xauthority")
+            self.assertEqual(os.environ["DISPLAY"], ":0")
+        self.assertEqual(r, (None, None))
+        self.assertEqual(seen, [(":7", ":7", "/run/user/1005/app.xauth")])
+        self.assertIn("display refused", why[0])
+        self.assertIn("RuntimeError", why[0])
+
+    def test_close_passes_the_run_env_and_reports_the_reason(self):
+        got = []
+        x = load_exec()
+
+        def xc(env, why):
+            got.append(env)
+            why.append("the display refused the connection (X: nope)")
+            return None, None
+        ring = x.CT.LogRing(None)
+        run = x.AppRun(ring, x_close=xc, grace=1, term_grace=1, env={"DISPLAY": ":7"})
+        r = run.close()
+        self.assertEqual(got, [{"DISPLAY": ":7"}])
+        self.assertIn("display refused", r["message"])
+        self.assertNotIn("python3-xlib", r["message"])
+
+    def test_missing_xlib_is_told_apart(self):
+        from unittest import mock
+        x, why = load_exec(), []
+        with mock.patch.dict(sys.modules, {"Xlib": None}):
+            self.assertEqual(x.x_close_windows({"DISPLAY": ":7"}, why), (None, None))
+        self.assertIn("not installed", why[0])
+
+
 @unittest.skipUnless(shutil.which("Xvfb") and shutil.which("xmessage"), "needs Xvfb and xmessage")
 class PoliteCloseOnXvfb(unittest.TestCase):
     """Close app, for real: a WM_DELETE_WINDOW ClientMessage over python-xlib closes an X client that handles it (no window manager,
@@ -467,7 +520,7 @@ class PoliteCloseOnXvfb(unittest.TestCase):
             found = sent = 0
             end = time.time() + 10
             while time.time() < end and not sent:                     # the window maps a moment after the process starts
-                found, sent = x.x_close_windows()
+                found, sent = x.x_close_windows({"DISPLAY": env["DISPLAY"]})
                 time.sleep(0.2)
             self.assertEqual((found, sent), (1, 1))
         finally:

@@ -150,18 +150,50 @@ def stop_unit(app):
         pass
 
 
-def x_close_windows():
+_XENV_LOCK = threading.Lock()
+
+
+def _open_display(display, env):
+    """Open the display with the application's own DISPLAY and XAUTHORITY (python-xlib reads the cookie path from os.environ only, so
+    it is set for the duration of the call). The launcher's own environment can hold another session's cookie file."""
+    if not env:
+        return display.Display()
+    with _XENV_LOCK:
+        old = {k: os.environ.get(k) for k in ("DISPLAY", "XAUTHORITY")}
+        try:
+            for k in old:
+                if env.get(k):
+                    os.environ[k] = env[k]
+                else:
+                    os.environ.pop(k, None)
+            return display.Display(env.get("DISPLAY") or None)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+def x_close_windows(env=None, why=None):
     """Ask every top-level window of the session's display to close (ICCCM WM_DELETE_WINDOW ClientMessage), the polite close that lets
     the application ask to save. Uses python3-xlib (already a prerequisite: the bridge clipboard helper) over the session's DISPLAY and
-    XAUTHORITY. Returns (windows found, close requests sent), or (None, None) when python-xlib or the display is unavailable. Selkies' own
+    XAUTHORITY: `env` is the environment the application gets (default: this process's). Returns (windows found, close requests sent), or
+    (None, None) when python-xlib or the display is unavailable, with the reason appended to the list `why`. Selkies' own
     window manager may reparent a window into a frame, so a frame's children are looked at too."""
     try:
         from Xlib import X, Xatom, display, protocol
     except ImportError:
+        if why is not None:
+            why.append("python3-xlib is not installed")
         return None, None
     try:
-        d = display.Display()
-    except Exception:                                   # noqa: BLE001 -- no display: the caller falls back to SIGTERM
+        d = _open_display(display, env)
+    except Exception as e:                              # noqa: BLE001 -- no display: the caller falls back to SIGTERM
+        msg = "%s: %s" % (type(e).__name__, e)
+        print("edy-rdp-selkies-app-exec: cannot open the display (%s)" % msg, file=sys.stderr)
+        if why is not None:
+            why.append("the display refused the connection (%s)" % msg)
         return None, None
     try:
         wm_protocols, wm_delete = d.intern_atom("WM_PROTOCOLS"), d.intern_atom("WM_DELETE_WINDOW")
@@ -209,8 +241,9 @@ class AppRun:
     A command acts on the instance that is running when it is given: a delayed step (the SIGTERM after a polite close, the SIGKILL
     after a restart) checks the generation first, so it never touches the instance a restart started in between."""
 
-    def __init__(self, ring, x_close=x_close_windows, grace=CLOSE_GRACE, term_grace=TERM_GRACE, now=time.monotonic):
+    def __init__(self, ring, x_close=x_close_windows, grace=CLOSE_GRACE, term_grace=TERM_GRACE, now=time.monotonic, env=None):
         self.ring, self.x_close, self.grace, self.term_grace, self.now = ring, x_close, grace, term_grace, now
+        self.env = env                                      # the application's environment (DISPLAY, XAUTHORITY) for the polite close
         self.child, self.gen = None, 0
         self.restart_wanted = False
         self.stopping = False
@@ -253,9 +286,10 @@ class AppRun:
     def close(self, grace=None):
         grace = self.grace if grace is None else max(1, min(int(grace), 120))
         gen = self.gen
-        found, sent = self.x_close()
+        reason = []
+        found, sent = self.x_close(self.env, reason)
         if not sent:
-            why = "python3-xlib or the display is not available" if found is None else (
+            why = (reason[0] if reason else "python3-xlib or the display is not available") if found is None else (
                 "no window answers a close request" if found else "the application has no window yet")
             self.log("close: %s; sent SIGTERM to the application" % why)
             self._signal_group(signal.SIGTERM, gen)
@@ -401,7 +435,7 @@ def main(argv):
     runtime = env.get("XDG_RUNTIME_DIR") or ""
     cwd = workdir(prof)
     ring = CT.LogRing(CT.log_path(runtime, app) if runtime else None)
-    run = AppRun(ring)
+    run = AppRun(ring, env=env)
     server = None
     if runtime:
         try:

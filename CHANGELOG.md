@@ -1,3 +1,7 @@
+## 1.19.1.20261207 - 2026-12-07
+
+- **Fix: Close app always fell back to SIGTERM.** The polite close opened the X display with the launcher's own environment, whose `XAUTHORITY` (the shared per-user file) did not always hold the session's cookie ("Authorization required"). It now opens the display with the same `DISPLAY` and `XAUTHORITY` the application gets (`AppRun(env=...)`; the process environment is restored afterwards). The real exception class and message go to the launcher's stderr (no secrets), and the reply tells "python3-xlib is not installed" apart from "the display refused the connection (...)". Also: the control client reads a refusal even when the server closed before the request was written (a flaky test). Tests: `XCloseUsesTheAppEnv` in `tests/apps_test.py`.
+
 ## 1.19.0.20261207 - 2026-12-07
 
 - **The application pop-out bar (design 9.11).** An application pop-out has a bar declared in `schema/apps-page.json` (`x-appbar`) and rendered by `appbar.js`: identity (icon, name, account, Keep running badge), session (live countdown to idle cleanup, Keep Running, Edit timers by sid), **Close app**, **Force quit**, **Restart app**, New copy (disabled: "Multiple copies arrive in phase A1.5b"), Windows (disabled: "Window list arrives in phase A1.5c"), **Upload** to and **Download** from the application's working folder, Fullscreen, Capture mouse, **Mute**, **Fit to window**, **Edit app settings**, **Recent log**. A disabled item says why; Force quit and Restart ask first.
