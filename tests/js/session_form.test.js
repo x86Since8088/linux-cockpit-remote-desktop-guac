@@ -56,11 +56,11 @@ test('drift: every field id, wrapper and note id in the schema exists in index.h
   assert.ok(ids.has(SCHEMA['x-hint'].id));
   assert.deepStrictEqual(SCHEMA['x-order'].slice().sort(), Object.keys(SCHEMA['x-fields']).sort());
   const props = Object.keys(SCHEMA.properties).filter((p) => p !== 'target' || true);
-  Object.keys(SCHEMA['x-fields']).filter((n) => n !== 'companionsetup').forEach((n) => assert.ok(props.includes(n), n + ' has no property'));
+  Object.keys(SCHEMA['x-fields']).filter((n) => n !== 'companionsetup' && n !== 'timers').forEach((n) => assert.ok(props.includes(n), n + ' has no property'));
 });
 test('drift: every form control in index.html Session window is a field of the schema', () => {
   const have = new Set(Object.values(SCHEMA['x-fields']).map((f) => f.id));
-  ['target', 'streaming', 'opt-companion', 'host', 'port', 'authmode', 'user', 'pass', 'resolution', 'scale',
+  ['target', 'streaming', 'opt-companion', 'opt-keep', 't-disc', 't-input', 't-life', 'host', 'port', 'authmode', 'user', 'pass', 'resolution', 'scale',
    'opt-clipboard', 'opt-audio', 'opt-xmouse', 'opt-trace'].forEach((i) => {
     assert.ok(new RegExp('<(input|select)\\b[^>]*\\bid="' + i + '"').test(HTML), i + ' not in index.html');
     assert.ok(have.has(i), i + ' not in the schema');

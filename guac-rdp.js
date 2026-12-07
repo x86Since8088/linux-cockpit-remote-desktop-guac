@@ -1128,7 +1128,7 @@
             sh.textContent = sessionSourceHint(seatAdvice, seatAdviceSettled);
             card.appendChild(sh);
         }
-        [ "streamwrap", "companionwrap", "companionsetup", "hostwrap", "portwrap", "authwrap", "credwrap", "passwrap",
+        [ "streamwrap", "companionwrap", "companionsetup", "timersgroup", "hostwrap", "portwrap", "authwrap", "credwrap", "passwrap",
           "resolution", "scale", "opt-clipboard", "opt-audio", "opt-xmouse", "opt-trace" ].forEach(function (id) {
             moveField(card, id);
         });
@@ -1898,6 +1898,31 @@
             // accessibility tree indefinitely; aria-hidden actually removes it.
             el.setAttribute("aria-hidden", "true");
         }, TOAST_MS);
+    }
+
+    // A persistent toast with a button, for the idle-cleanup warning (selkies-ui.js): one per key, stays until close(),
+    // text updated in place. Lives in #idle-toasts (a role=status region), so it is announced and never stacks twice.
+    function showActionToast(key, text, actionLabel, onAction) {
+        var box = $("idle-toasts");
+        if (!box) {
+            box = document.createElement("div"); box.id = "idle-toasts";
+            box.setAttribute("role", "status"); box.setAttribute("aria-live", "polite");
+            document.body.appendChild(box);
+        }
+        var el = document.createElement("div"), msg = document.createElement("span"), b = document.createElement("button");
+        el.className = "idle-toast"; el.setAttribute("data-key", key);
+        msg.textContent = text;
+        el.appendChild(msg);
+        if (actionLabel) {
+            b.type = "button"; b.className = "sec"; b.textContent = actionLabel;
+            b.addEventListener("click", function () { onAction(); });
+            el.appendChild(b);
+        }
+        box.appendChild(el);
+        return {
+            update: function (t) { if (msg.textContent !== t) msg.textContent = t; },
+            close: function () { if (el.parentNode) el.parentNode.removeChild(el); }
+        };
     }
 
     // Unlocking the seat is the ONLY way to resume the session the user left.
@@ -3282,15 +3307,60 @@
         });
     }
 
+    // The user's Selkies desktops (selkies-ui.js listRows: state, countdowns, effective timers) with an edit action.
+    function selkiesRows(rows) {
+        var out = [];
+        rows.forEach(function (x) {
+            var tr = document.createElement("tr"), sel = window.GuacSelkiesUI;
+            tr.setAttribute("data-selkies-idle", x.mode);
+            [["Selkies"], ["Isolated (Selkies, " + x.label + ")"], [x.text + (x.keep ? " (Keep running)" : "")],
+             [x.connected ? "yes" : "no", x.connected ? "live-yes" : "live-no"], [String(x.uid)], [fmtAge(x.since)]].forEach(function (c) {
+                var e = document.createElement("td"); e.textContent = c[0]; if (c[1]) e.className = c[1]; tr.appendChild(e);
+            });
+            var act = document.createElement("td"), eb = document.createElement("button");
+            eb.type = "button"; eb.className = "sec"; eb.textContent = x.labels.edit;
+            act.appendChild(eb); tr.appendChild(act); out.push(tr);
+            var ed = document.createElement("tr"); ed.hidden = true; ed.className = "selkies-timers-edit";
+            var cell = document.createElement("td"); cell.colSpan = 7; ed.appendChild(cell);
+            var note = document.createElement("div"); note.className = "hint"; note.textContent = x.timersLine; cell.appendChild(note);
+            var inputs = {};
+            [["disconnected", "Disconnected (min)"], ["input", "No input (min)"], ["lifetime", "Maximum lifetime (min)"]].forEach(function (f) {
+                var l = document.createElement("label"), i = document.createElement("input");
+                i.type = "text"; i.size = 5; i.inputMode = "numeric"; i.placeholder = "default";
+                i.value = x.overrides[f[0]] ? String(Math.round(x.overrides[f[0]] / 60)) : "";
+                l.appendChild(document.createTextNode(f[1] + " ")); l.appendChild(i); l.style.marginRight = "1rem"; cell.appendChild(l); inputs[f[0]] = i;
+            });
+            var kl = document.createElement("label"), kc = document.createElement("input");
+            kc.type = "checkbox"; kc.checked = !!x.overrides.keep; kl.appendChild(kc); kl.appendChild(document.createTextNode(" Keep Running")); cell.appendChild(kl);
+            var save = document.createElement("button"), cancel = document.createElement("button"), msg = document.createElement("span");
+            save.type = cancel.type = "button"; save.className = cancel.className = "sec"; save.textContent = x.labels.save; cancel.textContent = x.labels.cancel;
+            msg.className = "hint"; msg.setAttribute("role", "status");
+            [save, cancel, msg].forEach(function (e) { e.style.marginLeft = ".75rem"; cell.appendChild(e); });
+            eb.addEventListener("click", function () { ed.hidden = !ed.hidden; });
+            cancel.addEventListener("click", function () { ed.hidden = true; });
+            save.addEventListener("click", function () {
+                var r = sel.timersFromMinutes({ disconnected: inputs.disconnected.value, input: inputs.input.value, lifetime: inputs.lifetime.value, keep: kc.checked });
+                if (r.error) { msg.textContent = r.error; return; }
+                save.disabled = true;
+                sel.setTimersOf(x.public, r.timers).then(function (res) { msg.textContent = res.text; renderSessions(); },
+                    function (e) { save.disabled = false; msg.textContent = "Could not save: " + (e && e.message ? e.message : e); });
+            });
+            out.push(ed);
+        });
+        return out;
+    }
     function renderSessions() {
         var body = $("sessions-body");
         body.innerHTML = '<tr><td colspan="7" class="muted">Loading…</td></tr>';
-        controlRequest({ op: "list" }).then(function (r) {
+        var sk = window.GuacSelkiesUI && window.GuacSelkiesUI.listRows ? window.GuacSelkiesUI.listRows() : Promise.resolve([]);
+        Promise.all([controlRequest({ op: "list" }), sk.catch(function () { return []; })]).then(function (both) {
+            var r = both[0];
             if (!r || !r.ok) { body.innerHTML = '<tr><td colspan="7" class="muted">Could not list sessions.</td></tr>'; return; }
             $("sessions-note").textContent = r.admin ? "Administrator view: all users' sessions." : "Your sessions.";
-            var rows = r.sessions || [];
-            if (!rows.length) { body.innerHTML = '<tr><td colspan="7" class="muted">No active sessions.</td></tr>'; return; }
+            var rows = r.sessions || [], extra = selkiesRows(both[1]);
+            if (!rows.length && !extra.length) { body.innerHTML = '<tr><td colspan="7" class="muted">No active sessions.</td></tr>'; return; }
             body.innerHTML = "";
+            extra.forEach(function (tr) { body.appendChild(tr); });
             rows.forEach(function (sn) {
                 var tr = document.createElement("tr");
                 function td(txt, cls) { var e = document.createElement("td"); e.textContent = txt; if (cls) e.className = cls; return e; }
@@ -4185,7 +4255,8 @@
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
             $: $, setStatus: setStatus, form: sessionForm,
             capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
-            setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); }
+            setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
+            idleToast: showActionToast
         });
         installCaptureListeners();
         refreshUi();

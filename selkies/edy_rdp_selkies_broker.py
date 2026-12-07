@@ -52,6 +52,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import pwd
 import re
@@ -86,6 +87,10 @@ USER_UNIT = "edy-rdp-selkies.service"       # a USER unit, run in the user's own
 DEFAULT_TASKS_MAX = "16384"
 BASIC_USER = "edy"
 RELAY_USER = "edy-relay"
+# Idle timer defaults per desktop type when neither its own setting nor EDY_RDP_SELKIES_IDLE_TTL is set.
+# "private" / "personal" are the container desktops of a later phase: nothing uses them yet.
+IDLE_TTL_DEFAULTS = {"login": 900.0, "companion": 3600.0, "private": 900.0, "personal": 3600.0}
+TIMER_MAX = 604800                           # upper bound (7 days) of any per-session timer, seconds
 MODES = ("login", "companion")              # desktop modes: the user's own login, or the separate companion account
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
 _PROTO_RE = re.compile(r"^[A-Za-z0-9_.=+/, -]{0,512}\Z")      # no CR, LF or other control bytes
@@ -161,7 +166,20 @@ def parse_limits(env):
 class Config:
     def __init__(self, **kw):
         self.key_ttl = 600.0            # seconds a key can START a stream
-        self.idle_ttl = 900.0           # seconds a session with no stream and no key activity lives
+        self.idle_ttl = 900.0           # seconds a session with no stream and no key activity lives (the fallback)
+        self.idle_ttls = {}             # mode -> seconds; a mode not listed uses idle_ttl (from_env fills it per mode)
+        self.idle_warn = 300.0          # seconds before cleanup the page is told to warn (clamped to half a mode's timer)
+        # Three timers per session. idle_ttls above is the DISCONNECTED timer (no stream attached). The other two default
+        # to off (0): INPUT-IDLE (a stream is attached but no keyboard/mouse/gamepad input) and MAX LIFETIME (since start).
+        self.input_ttls = {}            # mode -> seconds, 0/absent = off
+        self.max_lifes = {}             # mode -> seconds, 0/absent = off
+        # Server-side caps on what a session may ask for (0 = no cap). A placeholder for per-user/group policies:
+        # Broker.limits_for(uid, mode) is the ONE place that would look a policy up instead (a later phase).
+        self.max_disconnected = 0.0
+        self.max_input_idle = 0.0
+        self.max_lifetime = 0.0
+        self.allow_keep_running = True
+        self.sessions_file = None       # timer settings of running sessions (no keys, no handles); main() sets the real one
         self.start_timeout = 45.0
         self.fail_max = 8               # denied attempts per uid ...
         self.fail_window = 60.0         # ... in this window ...
@@ -210,6 +228,20 @@ class Config:
         self.forbidden_groups = COMPANION_FORBIDDEN_GROUPS
         self.__dict__.update(kw)
 
+    def ttl_for(self, mode):
+        """The idle timer of a desktop mode."""
+        return self.idle_ttls.get(mode) or self.idle_ttl
+
+    def input_ttl_for(self, mode):
+        return self.input_ttls.get(mode) or 0.0
+
+    def life_for(self, mode):
+        return self.max_lifes.get(mode) or 0.0
+
+    def warn_for(self, mode, ttl=None):
+        """Seconds before cleanup at which the warning starts; always below the timer (at most half of it)."""
+        return min(self.idle_warn, (ttl or self.ttl_for(mode)) / 2.0)
+
     def uid_ok(self, uid):
         return uid_ok(uid, self.uid_min, self.uid_max, self.relay_uid, self.getpwuid)
 
@@ -221,9 +253,41 @@ class Config:
                 return v if v > 0 else float(default)
             except ValueError:
                 return float(default)
+        def opt(name):
+            """A positive number, or None when unset / not a usable number (then the fallback applies)."""
+            try:
+                v = float(env.get(name, ""))
+                return v if v > 0 else None
+            except ValueError:
+                return None
+        def opt0(name):
+            """A number >= 0 (0 = off), or None when unset / unusable. Non-zero values are at least 60 s."""
+            try:
+                v = float(env.get(name, ""))
+            except ValueError:
+                return None
+            return None if v < 0 else (0.0 if v == 0 else min(max(60.0, v), float(TIMER_MAX)))
         cpu, mem, tasks, err = parse_limits(env)
+        generic = opt("EDY_RDP_SELKIES_IDLE_TTL")
+        ttls = {}
+        # An unset per-type timer falls back to EDY_RDP_SELKIES_IDLE_TTL when that is set, else to the type's default.
+        # PRIVATE and PERSONAL are the container desktops of a later phase: parsed now, no effect yet (no such mode).
+        for name, default in IDLE_TTL_DEFAULTS.items():
+            v = opt("EDY_RDP_SELKIES_IDLE_TTL_" + name.upper())
+            ttls[name] = max(60.0, v if v is not None else (generic if generic is not None else default))
+        inputs, lifes = {}, {}
+        for name in IDLE_TTL_DEFAULTS:
+            inputs[name] = opt0("EDY_RDP_SELKIES_INPUT_IDLE_TTL_" + name.upper()) or 0.0
+            lifes[name] = opt0("EDY_RDP_SELKIES_MAX_LIFETIME_" + name.upper()) or 0.0
+        keep = str(env.get("EDY_RDP_SELKIES_ALLOW_KEEP_RUNNING", "1")).strip().lower() not in ("0", "off", "no", "false")
         return cls(key_ttl=max(30.0, f("EDY_RDP_SELKIES_AUTH_TTL", 600)),
                    idle_ttl=max(60.0, f("EDY_RDP_SELKIES_IDLE_TTL", 900)),
+                   input_ttls=inputs, max_lifes=lifes, allow_keep_running=keep,
+                   max_disconnected=opt0("EDY_RDP_SELKIES_MAX_DISCONNECTED") or 0.0,
+                   max_input_idle=opt0("EDY_RDP_SELKIES_MAX_INPUT_IDLE") or 0.0,
+                   max_lifetime=opt0("EDY_RDP_SELKIES_MAX_LIFETIME") or 0.0,
+                   sessions_file="/run/edy-rdp/selkies-sessions.json",
+                   idle_ttls=ttls, idle_warn=max(30.0, f("EDY_RDP_SELKIES_IDLE_WARN", 300)),
                    selkies_bin=env.get("EDY_RDP_SELKIES_BIN") or "/opt/selkies/bin/selkies",
                    web_dir=env.get("EDY_RDP_SELKIES_WEB") or None,
                    cpu_quota=cpu, memory_max=mem, tasks_max=tasks, limits_error=err,
@@ -466,9 +530,34 @@ class Systemd:
             pass
 
 
+TIMER_KEYS = ("disconnected", "input", "lifetime")
+
+
+def validate_timers(t):
+    """The per-session timer request of a page: a dict of {disconnected, input, lifetime: whole seconds, 0 or
+    60..TIMER_MAX (0 = use the default)} and {keep: bool}. Returns the cleaned dict, or None when anything is
+    unknown or malformed. Never trust the page."""
+    if not isinstance(t, dict):
+        return None
+    out = {}
+    for k, v in t.items():
+        if k == "keep":
+            if not isinstance(v, bool):
+                return None
+            out[k] = v
+        elif k in TIMER_KEYS:
+            if isinstance(v, bool) or not isinstance(v, int) or not (v == 0 or 60 <= v <= TIMER_MAX):
+                return None
+            out[k] = v
+        else:
+            return None
+    return out
+
+
 class Session:
     """One running Selkies desktop (a unit invocation) of one owner and mode."""
-    __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public", "mode", "run_uid")
+    __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public", "mode", "run_uid",
+                 "last_input", "o_disc", "o_input", "o_life", "keep")
 
     def __init__(self, uid, gen, invocation, now, public, mode="login", run_uid=None):
         # uid = the OWNER (the real user who asked); run_uid = the account the desktop runs as
@@ -476,8 +565,10 @@ class Session:
         self.uid, self.gen, self.invocation = uid, gen, invocation
         self.mode = mode
         self.run_uid = uid if run_uid is None else run_uid
-        self.started = self.last_active = now
+        self.started = self.last_active = self.last_input = now
         self.public = public
+        self.o_disc = self.o_input = self.o_life = 0     # per-session overrides, seconds; 0 = the mode's default
+        self.keep = False                                # Keep Running: idle and disconnected timers do not end it
 
 
 class Stream:
@@ -650,20 +741,31 @@ class Broker:
             reason = "bad-limit-settings"
         with self._lock:
             lives = {m: bool(self.by_uid.get((uid, m)) in self.sessions) for m in MODES}
+            now = self.now()
+            idle = {}
+            for m in MODES:
+                s = self.sessions.get(self.by_uid.get((uid, m)))
+                idle[m] = dict(self._idle_locked(s, now), allow_keep=self.limits_for(uid, m)["allow_keep"]) if s \
+                    else self._idle_defaults(uid, m)
         comp = self.companions.active_for(uid)
         return {"ok": True, "installed": ver is not None, "version": ver, "client": cver,
                 "pinned": PINNED_VERSION, "usable": reason is None, "reason": reason,
                 "ttl": int(self.cfg.key_ttl), "session": lives["login"], "sessions": lives,
-                "modes": {"login": {"available": True, "reason": None},
-                          "companion": {"available": comp is not None,
-                                        "reason": None if comp else "no-companion"}}}
+                "modes": {"login": dict({"available": True, "reason": None}, **idle["login"]),
+                          "companion": dict({"available": comp is not None,
+                                             "reason": None if comp else "no-companion"}, **idle["companion"])}}
 
     # -- session lifecycle ---------------------------------------------------
-    def start(self, uid, mode="login"):
+    def start(self, uid, mode="login", timers=None):
         """Start (idempotently) the caller's own Selkies unit and mint a session handle. mode "login" runs it as
         the caller; "companion" runs it as the caller's mapped companion account (one desktop per user and mode)."""
         if mode not in MODES:
             return self._fail(uid, "start", why="mode")
+        req_timers = None
+        if timers is not None:
+            req_timers = validate_timers(timers)
+            if req_timers is None:
+                return {"ok": False, "error": "invalid", "reason": "bad-timers"}
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "start", why="uid-policy")
         run_uid = uid
@@ -716,8 +818,12 @@ class Broker:
                 for h in mine[:-self.cfg.max_handles_per_uid]:
                     self._drop_handle_locked(h)
                 sess.last_active = self.now()
+                clamped = self._apply_timers_locked(sess, req_timers) if req_timers is not None else []
+                self._persist_locked()
+                view = self._idle_locked(sess, self.now())
             self.audit("start", uid, "ok", pub=sess.public, mode=mode)
-            return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode}
+            return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode,
+                    "timers": view, "clamped": clamped}
 
     def _wait_ready(self, uid):
         path = sock_path(self.cfg, uid)
@@ -782,16 +888,203 @@ class Broker:
         self.audit("revoke", uid, "ok", pub=sess.public, bridge=bridge[0])
         return {"ok": True}
 
+    # -- per-session timers ---------------------------------------------------
+    def limits_for(self, uid, mode):
+        """What this user may ask for in this mode: {max_disconnected, max_input_idle, max_lifetime, allow_keep}
+        (0 = no cap). Today the same env caps for everybody; a later per-user/group policy replaces THIS function only."""
+        c = self.cfg
+        return {"max_disconnected": c.max_disconnected, "max_input_idle": c.max_input_idle,
+                "max_lifetime": c.max_lifetime, "allow_keep": bool(c.allow_keep_running)}
+
+    @staticmethod
+    def _cap(v, cap):
+        """v seconds under a cap (0 = none); a 0 (off) value under a cap becomes the cap."""
+        if cap and cap > 0:
+            return min(v, cap) if v else cap
+        return v
+
+    def _effective(self, s):
+        """(disconnected, input_idle, lifetime, keep) in effect for a session: its overrides over the mode's defaults,
+        under the caps. input_idle / lifetime 0 = off."""
+        lim = self.limits_for(s.uid, s.mode)
+        disc = self._cap(s.o_disc or self.cfg.ttl_for(s.mode), lim["max_disconnected"])
+        inp = self._cap(s.o_input or self.cfg.input_ttl_for(s.mode), lim["max_input_idle"])
+        life = self._cap(s.o_life or self.cfg.life_for(s.mode), lim["max_lifetime"])
+        return disc, inp, life, bool(s.keep and lim["allow_keep"])
+
+    def _attached_locked(self, s):
+        return any(x.gen == s.gen and not x.closed for x in self.streams)
+
+    def _due(self, s, now, attached):
+        """Why the reaper ends this session now ("lifetime", "input-idle", "idle"), or None."""
+        disc, inp, life, keep = self._effective(s)
+        if life and now - s.started >= life:
+            return "lifetime"                       # the hard limit: Keep Running and a connected browser do not stop it
+        if keep:
+            return None
+        if attached:
+            return "input-idle" if inp and now - s.last_input >= inp else None
+        return "idle" if now - s.last_active >= disc else None
+
+    def _idle_locked(self, s, now):
+        """The timer report of a session (a stream attached = the disconnected timer is not counting down).
+        *_left are whole seconds, never negative, None when that timer does not count now."""
+        disc, inp, life, keep = self._effective(s)
+        attached = self._attached_locked(s)
+        left = lambda ttl, since: max(0, int(math.ceil(ttl - (now - since))))
+        idle_left = None if keep or attached else left(disc, s.last_active)
+        input_left = None if keep or not attached or not inp else left(inp, s.last_input)
+        life_left = left(life, s.started) if life else None
+        w = lambda ttl, v: v is not None and v <= self.cfg.warn_for(s.mode, ttl)
+        return {"idle_ttl": int(disc), "idle_left": idle_left, "warn": w(disc, idle_left),
+                "keep": keep, "input_ttl": int(inp), "input_left": input_left, "input_warn": w(inp, input_left),
+                "life_ttl": int(life), "life_left": life_left, "life_warn": w(life, life_left),
+                "overrides": {"disconnected": s.o_disc, "input": s.o_input, "lifetime": s.o_life, "keep": bool(s.keep)}}
+
+    def _idle_defaults(self, uid, mode):
+        """The same report for a mode with no desktop running: what a new one would get."""
+        tmp = Session(uid, "", None, 0, "", mode)
+        disc, inp, life, _ = self._effective(tmp)
+        return {"idle_ttl": int(disc), "idle_left": None, "warn": False, "keep": False,
+                "input_ttl": int(inp), "input_left": None, "input_warn": False,
+                "life_ttl": int(life), "life_left": None, "life_warn": False,
+                "overrides": {"disconnected": 0, "input": 0, "lifetime": 0, "keep": False},
+                "allow_keep": self.limits_for(uid, mode)["allow_keep"]}
+
+    def _apply_timers_locked(self, s, t):
+        """Store the validated request `t` on the session, clamped to the caps. Returns the names that were clamped."""
+        lim = self.limits_for(s.uid, s.mode)
+        clamped = []
+        for key, attr, cap in (("disconnected", "o_disc", lim["max_disconnected"]), ("input", "o_input", lim["max_input_idle"]),
+                               ("lifetime", "o_life", lim["max_lifetime"])):
+            if key in t:
+                v = t[key]
+                if cap and v > cap:
+                    v = int(cap); clamped.append(key)
+                setattr(s, attr, v)
+        if "keep" in t:
+            if t["keep"] and not lim["allow_keep"]:
+                clamped.append("keep")
+            s.keep = bool(t["keep"]) and lim["allow_keep"]
+        return clamped
+
+    def set_timers(self, uid, timers, session=None, public=None, admin=False):
+        """Change the timers of a RUNNING session: by its secret handle (the owner) or its public handle (the owner or
+        an administrator). A companion account calling is refused before it gets here (_dispatch)."""
+        t = validate_timers(timers)
+        if t is None:
+            return {"ok": False, "error": "invalid", "reason": "bad-timers"}
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+            sess = None
+            if isinstance(session, str):
+                rec = self.handles.get(self.H(session))
+                if rec and rec["uid"] == uid:
+                    sess = self.sessions.get(rec["gen"])
+            elif session is None and isinstance(public, str):
+                for x in self.sessions.values():
+                    if _ct_eq(x.public, public) and (admin or x.uid == uid):
+                        sess = x
+            if sess is None:
+                return self._fail(uid, "set-timers", count=False)
+            clamped = self._apply_timers_locked(sess, t)
+            sess.last_active = sess.last_input = self.now()      # an edit is activity: it never makes a warning worse
+            self._persist_locked()
+            view = self._idle_locked(sess, self.now())
+        self.audit("set-timers", uid, "ok", pub=sess.public, clamped=",".join(clamped) or "-")
+        return {"ok": True, "timers": view, "clamped": clamped}
+
+    def note_input(self, st):
+        """A client->server frame of stream `st` that is REAL input (see is_input): the input-idle clock restarts."""
+        sess = self.sessions.get(st.gen)
+        if sess is not None:
+            sess.last_input = self.now()
+
+    # -- persistence of the timer settings (not keys, not handles) across a broker restart ----------------
+    def _persist_locked(self):
+        path = self.cfg.sessions_file
+        if not path:
+            return
+        recs = [{"gen": x.gen, "uid": x.uid, "mode": x.mode, "run_uid": x.run_uid, "invocation": x.invocation,
+                 "started": x.started, "disconnected": x.o_disc, "input": x.o_input, "lifetime": x.o_life, "keep": bool(x.keep)}
+                for x in self.sessions.values()]
+        tmp = path + ".tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump({"v": 1, "sessions": recs}, fh)
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.warning("could not save the session timers: %s", type(exc).__name__)
+
+    def restore(self):
+        """At broker start: re-adopt the desktops whose unit is still running (the broker restarting does not stop
+        them) with their timer settings. Handles and keys are NOT restored: the page reconnects with Connect, which
+        starts a fresh handle on the same desktop. The disconnected/input clocks restart now."""
+        path = self.cfg.sessions_file
+        if not path:
+            return 0
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > 1 << 20:
+                return 0
+            with open(path) as fh:
+                doc = json.load(fh)
+            recs = doc["sessions"]
+            if not isinstance(recs, list):
+                return 0
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0
+        n = 0
+        for r in recs:
+            try:
+                uid, run_uid, mode, gen, inv = r["uid"], r["run_uid"], r["mode"], r["gen"], r["invocation"]
+                t = validate_timers({k: r[k] for k in ("disconnected", "input", "lifetime", "keep")})
+                started = float(r["started"])
+                if not (isinstance(uid, int) and isinstance(run_uid, int) and mode in MODES and isinstance(gen, str)
+                        and re.match(r"^[A-Za-z0-9_-]{16}\Z", gen) and isinstance(inv, str) and t is not None
+                        and self.cfg.uid_ok(uid)):
+                    continue
+                if mode == "companion":
+                    comp = self.companions.active_for(uid)
+                    if comp is None or comp[0] != run_uid:
+                        continue
+                elif run_uid != uid:
+                    continue
+                with self._start_locks[run_uid]:
+                    active, cur = self.sysd.state(run_uid)
+                    if not active or cur != inv:
+                        continue                                # the desktop is gone or was replaced: nothing to keep
+                    with self._lock:
+                        if (uid, mode) in self.by_uid or gen in self.sessions:
+                            continue
+                        sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid)
+                        sess.started = min(started, self.now())
+                        self.sessions[gen] = sess
+                        self.by_uid[(uid, mode)] = gen
+                        sess.o_disc, sess.o_input, sess.o_life, sess.keep = t["disconnected"], t["input"], t["lifetime"], t["keep"]
+                        n += 1
+            except (KeyError, TypeError, ValueError):
+                continue
+        with self._lock:
+            self._persist_locked()
+        if n:
+            log.info("restored %d running desktop(s) with their timer settings", n)
+        return n
+
     def list(self, uid, admin, companion=False):
         with self._lock:
             now = self.now()
             rows = []
             for s in self.sessions.values():
                 if admin or s.uid == uid or (companion and s.run_uid == uid and s.mode == "companion"):
+                    rep_ = self._idle_locked(s, now)
                     rows.append({"public": s.public, "uid": s.uid, "run_uid": s.run_uid, "mode": s.mode,
                                  "since": int(s.started),
                                  "streams": sum(1 for x in self.streams if x.gen == s.gen and x.active and not x.closed),
                                  "idle": int(now - s.last_active)})
+                    rows[-1].update(rep_)
         return {"ok": True, "sessions": rows}
 
     def _drop_handle_locked(self, hh):
@@ -811,6 +1104,7 @@ class Broker:
         for st in [s for s in self.streams if s.gen == sess.gen]:
             st.close()
         self.streams = [s for s in self.streams if not s.closed]
+        self._persist_locked()
         self.audit("session-end", sess.uid, "ok", pub=sess.public, why=why)
 
     # -- companion account (owner-keyed by SO_PEERCRED; a user can only act on their OWN companion) -----------
@@ -980,6 +1274,7 @@ class Broker:
                 self._release_locked(st)
                 return False
             st.active = True
+            sess.last_input = self.now()                        # a (re)attach starts the input-idle clock
         self.audit("attach", st.uid, "ok", pub=sess.public, bridge=st.bridge[0])
         return True
 
@@ -1024,20 +1319,21 @@ class Broker:
                 if not active or inv != s.invocation:
                     self._end_locked(s, "unit-gone")
                     continue
-                if any(x.gen == s.gen and not x.closed for x in self.streams):
+                attached = self._attached_locked(s)
+                if attached:
                     s.last_active = self.now()
+                why = self._due(s, self.now(), attached)
+                if why is None:
                     continue
-                if self.now() - s.last_active < self.cfg.idle_ttl:
-                    continue
-            # idle: stop it UNDER the uid's start lock and re-check, so a start() that mints a new handle
+            # due: stop it UNDER the uid's start lock and re-check, so a start() that mints a new handle
             # between the check above and the stop below cannot have its unit killed from under it
             with self._start_locks[s.run_uid]:
                 with self._lock:
                     cur = self.sessions.get(s.gen)
-                    if cur is not s or any(x.gen == s.gen and not x.closed for x in self.streams) \
-                       or self.now() - s.last_active < self.cfg.idle_ttl:
+                    why = self._due(s, self.now(), self._attached_locked(s)) if cur is s else None
+                    if why is None:
                         continue
-                    self._end_locked(s, "idle")
+                    self._end_locked(s, why)
                 self.sysd.stop(s.run_uid)
 
 
@@ -1286,7 +1582,10 @@ class Server:
         if op == "companion-disable":
             return b.companion_disable(uid)
         if op == "start":
-            return b.start(uid, mode or "login")
+            return b.start(uid, mode or "login", req.get("timers"))
+        if op == "set-timers":
+            return b.set_timers(uid, req.get("timers"), session=req.get("session") if "session" in req else None,
+                                public=req.get("public"), admin=in_group(uid, b.cfg.admin_group) or uid == 0)
         if op == "issue":
             return b.issue(uid, bridge, req.get("session"), mode)
         if op == "renew":
@@ -1403,6 +1702,8 @@ class Server:
                     return
                 typ, p = fr
                 if typ in (1, 2):
+                    if typ == 1 and is_input(p):
+                        self.b.note_input(st)
                     up.sendall(ws_frame(typ, p))
         except Exception:                                       # noqa: BLE001 -- a bad frame closes the stream, nothing more
             return
@@ -1429,6 +1730,17 @@ class Server:
             if st.superseded:                                   # Selkies dropped us first: still say why
                 st.notify_superseded()
             st.close()
+
+
+# Client->server Selkies messages that are REAL user input: mouse (m, m2), key down/up (kd, ku), gamepad button/axis
+# (js,b / js,a). Touch arrives as mouse messages. NOT input, so never counted: kr (key reset), kh (key heartbeat),
+# js,h (gamepad heartbeat), js,c / js,d (connect), p (pointer-lock), _f / _l / _stats* / pong (stats and pings),
+# r / vb / ab / cw / cws / co (resize, bitrate, clipboard, settings).
+_INPUT_PREFIXES = (b"m,", b"m2,", b"kd,", b"ku,", b"js,b,", b"js,a,")
+
+
+def is_input(payload):
+    return payload.startswith(_INPUT_PREFIXES)
 
 
 def _read_secret(path, owner_uid):
@@ -1471,12 +1783,21 @@ def main(argv=None):
     log.info("selkies broker up: key ttl %ds, idle ttl %ds, uid range %d-%d, relay uid %s, selkies %s",
              cfg.key_ttl, cfg.idle_ttl, cfg.uid_min, cfg.uid_max, cfg.relay_uid,
              broker.sysd.installed_version() or "not installed")
+    log.info("idle timers: login %ds, companion %ds (private %ds, personal %ds: parsed, no effect until the container desktops), "
+             "warning %ds before cleanup (clamped to half a timer)",
+             cfg.ttl_for("login"), cfg.ttl_for("companion"), cfg.ttl_for("private"), cfg.ttl_for("personal"), cfg.idle_warn)
+    log.info("timers: input-idle login %ds companion %ds, max lifetime login %ds companion %ds (0 = off); caps: disconnected %ds, "
+             "input-idle %ds, lifetime %ds (0 = none); Keep Running %s; sessions file %s",
+             cfg.input_ttl_for("login"), cfg.input_ttl_for("companion"), cfg.life_for("login"), cfg.life_for("companion"),
+             cfg.max_disconnected, cfg.max_input_idle, cfg.max_lifetime, "allowed" if cfg.allow_keep_running else "NOT allowed",
+             cfg.sessions_file)
     if cfg.limits_error:
         log.error("REFUSING to start desktops until this is fixed: %s", cfg.limits_error)
     else:
         log.info("limits: CPUQuota=%s MemoryMax=%s TasksMax=%s", cfg.cpu_quota or "(none)", cfg.memory_max, cfg.tasks_max)
     try:
         broker.sysd.reconcile()
+        broker.restore()
     except Exception:                                           # noqa: BLE001
         log.exception("reconcile failed")
     Server(broker, _listener(a.socket)).serve_forever()

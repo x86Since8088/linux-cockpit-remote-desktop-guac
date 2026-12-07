@@ -1935,6 +1935,201 @@ class CompanionAuthAndDisable(unittest.TestCase):
         self.assertNotIn(pw, json.dumps([c[0] for c in self.h.calls]))
 
 
+class IdleTimers(unittest.TestCase):
+    """Per-mode idle timers: parsing, fallbacks, clamps, the reaper, and the idle_left / warn reports."""
+    def test_defaults_and_fallbacks(self):
+        c = B.Config.from_env({})
+        self.assertEqual((c.ttl_for("login"), c.ttl_for("companion")), (900.0, 3600.0))
+        self.assertEqual((c.ttl_for("private"), c.ttl_for("personal")), (900.0, 3600.0))   # parsed now, no effect yet
+        self.assertEqual(c.idle_warn, 300.0)
+        c = B.Config.from_env({"EDY_RDP_SELKIES_IDLE_TTL": "1200"})                        # the generic setting is the fallback of every mode
+        self.assertEqual([c.ttl_for(m) for m in ("login", "companion", "private", "personal")], [1200.0] * 4)
+        c = B.Config.from_env({"EDY_RDP_SELKIES_IDLE_TTL": "1200", "EDY_RDP_SELKIES_IDLE_TTL_COMPANION": "7200",
+                               "EDY_RDP_SELKIES_IDLE_TTL_PERSONAL": "100"})
+        self.assertEqual((c.ttl_for("login"), c.ttl_for("companion"), c.ttl_for("personal")), (1200.0, 7200.0, 100.0))
+
+    def test_clamps_and_garbage(self):
+        c = B.Config.from_env({"EDY_RDP_SELKIES_IDLE_TTL_LOGIN": "5", "EDY_RDP_SELKIES_IDLE_TTL_COMPANION": "x",
+                               "EDY_RDP_SELKIES_IDLE_TTL": "-3", "EDY_RDP_SELKIES_IDLE_WARN": "1"})
+        self.assertEqual(c.ttl_for("login"), 60.0)                                         # minimum 60
+        self.assertEqual(c.ttl_for("companion"), 3600.0)                                   # unusable value: the default
+        self.assertEqual(c.idle_warn, 30.0)                                                # minimum 30
+        c = B.Config.from_env({"EDY_RDP_SELKIES_IDLE_TTL_LOGIN": "60", "EDY_RDP_SELKIES_IDLE_WARN": "900"})
+        self.assertEqual(c.warn_for("login"), 30.0)                                        # at most half the timer: below it
+        self.assertEqual(c.warn_for("companion"), 900.0)
+        self.assertEqual(B.Config(idle_ttl=900.0).ttl_for("companion"), 900.0)             # a hand-built Config keeps the single timer
+
+    def test_reaper_uses_each_modes_own_timer(self):
+        b2, sysd2, clock2, _, alive2, host2, tmp = companion_broker()
+        b2.cfg.idle_ttls = {"login": 900.0, "companion": 3600.0}
+        host2.users["bob"] = _Ent("bob", ME + 1, 5001, os.path.join(tmp, "home", "bob")); os.makedirs(host2.users["bob"].pw_dir)
+        host2.groups["bob"] = 5001
+        self.assertTrue(b2.companion_enable(ME)["ok"])
+        alive2.add(BR1)
+        self.assertTrue(b2.start(ME, "companion")["ok"]); self.assertTrue(b2.start(ME, "login")["ok"])
+        modes = lambda: sorted(s.mode for s in b2.sessions.values())
+        clock2.t += 901; b2.sweep()
+        self.assertEqual(modes(), ["companion"])                                           # login reaped at 900, companion still there
+        clock2.t += 2698; b2.sweep()                                                       # 3599 s in
+        self.assertEqual(modes(), ["companion"])
+        clock2.t += 2; b2.sweep()
+        self.assertEqual(modes(), [])
+
+    def test_list_and_probe_report_idle_left_and_warn(self):
+        b, sysd, clock, _, alive = make(idle_ttl=900.0, idle_ttls={"login": 900.0}, idle_warn=300.0)
+        h = started(b, alive)
+        r = b.list(ME, False)["sessions"][0]
+        self.assertEqual((r["idle_ttl"], r["idle_left"], r["warn"]), (900, 900, False))
+        self.assertEqual(r["idle"], 0)                                                     # the old field is unchanged
+        clock.t += 599
+        r = b.list(ME, False)["sessions"][0]; self.assertEqual((r["idle_left"], r["warn"]), (301, False))
+        clock.t += 1
+        r = b.list(ME, False)["sessions"][0]; self.assertEqual((r["idle_left"], r["warn"]), (300, True))
+        p = b.probe(ME)["modes"]["login"]
+        self.assertEqual((p["idle_ttl"], p["idle_left"], p["warn"]), (900, 300, True))
+        self.assertEqual(b.probe(ME)["sessions"], {"login": True, "companion": False})     # unchanged shape
+        self.assertEqual(b.probe(ME)["modes"]["companion"]["idle_left"], None)             # no such desktop
+        clock.t += 5000
+        self.assertEqual(b.list(ME, False)["sessions"][0]["idle_left"], 0)                 # never negative
+        # attached: not counting down
+        key = b.issue(ME, BR1, h)["key"]
+        attach(b, ME, BR1, key, "/api/websockets", "")
+        live(b, lambda: None)
+        r = b.list(ME, False)["sessions"][0]; self.assertEqual((r["idle_left"], r["warn"], r["streams"]), (None, False, 1))
+        p = b.probe(ME)["modes"]["login"]; self.assertEqual((p["idle_left"], p["warn"]), (None, False))
+
+
+class SessionTimers(unittest.TestCase):
+    """Three timers per session (disconnected / input-idle / max lifetime), Keep Running, set-timers, caps, restart."""
+    def mk(self, **kw):
+        kw.setdefault("idle_ttls", {"login": 900.0}); kw.setdefault("idle_warn", 300.0)
+        return make(**kw)
+
+    def test_parse_and_caps_from_env(self):
+        c = B.Config.from_env({"EDY_RDP_SELKIES_INPUT_IDLE_TTL_LOGIN": "1800", "EDY_RDP_SELKIES_MAX_LIFETIME_COMPANION": "10",
+                               "EDY_RDP_SELKIES_MAX_DISCONNECTED": "7200", "EDY_RDP_SELKIES_MAX_INPUT_IDLE": "x",
+                               "EDY_RDP_SELKIES_MAX_LIFETIME": "99999999", "EDY_RDP_SELKIES_ALLOW_KEEP_RUNNING": "off"})
+        self.assertEqual((c.input_ttl_for("login"), c.input_ttl_for("companion")), (1800.0, 0.0))   # off by default
+        self.assertEqual(c.life_for("companion"), 60.0)                                           # min 60
+        self.assertEqual((c.max_disconnected, c.max_input_idle, c.max_lifetime), (7200.0, 0.0, 604800.0))
+        self.assertFalse(c.allow_keep_running)
+        self.assertTrue(B.Config.from_env({}).allow_keep_running)
+        self.assertIsNone(B.validate_timers({"input": 5}))                                        # 1..59 s refused
+        self.assertIsNone(B.validate_timers({"input": 60.0}))
+        self.assertIsNone(B.validate_timers({"keep": 1}))
+        self.assertIsNone(B.validate_timers({"x": 60}))
+        self.assertIsNone(B.validate_timers({"lifetime": 604801}))
+        self.assertEqual(B.validate_timers({"input": 0, "keep": True}), {"input": 0, "keep": True})
+
+    def test_start_applies_timers_and_clamps_to_caps(self):
+        b, sysd, clock, _, alive = self.mk(max_disconnected=1800.0, max_lifetime=3600.0)
+        alive.add(BR1)
+        r = b.start(ME, "login", {"disconnected": 7200, "lifetime": 0, "input": 600})
+        self.assertTrue(r["ok"]); self.assertEqual(sorted(r["clamped"]), ["disconnected"])
+        t = r["timers"]
+        self.assertEqual((t["idle_ttl"], t["input_ttl"], t["life_ttl"]), (1800, 600, 3600))      # lifetime 0 under a cap = the cap
+        self.assertEqual(b.start(ME, "login", {"input": 7})["reason"], "bad-timers")
+        r = b.start(ME, "login", {"keep": True}); self.assertTrue(r["timers"]["keep"])
+        b.cfg.allow_keep_running = False
+        r = b.set_timers(ME, {"keep": True}, session=r["session"]); self.assertEqual(r["clamped"], ["keep"]); self.assertFalse(r["timers"]["keep"])
+
+    def test_keep_running_suppresses_idle_reaping_but_not_lifetime(self):
+        b, sysd, clock, _, alive = self.mk()
+        alive.add(BR1)
+        h = b.start(ME, "login", {"keep": True, "lifetime": 7200})["session"]
+        sess = list(b.sessions.values())[0]
+        clock.t += 5000; b.sweep()
+        self.assertIn(sess.gen, b.sessions)                                  # far past the 900 s disconnected timer
+        row = b.list(ME, False)["sessions"][0]
+        self.assertEqual((row["keep"], row["idle_left"], row["warn"]), (True, None, False))   # no warnings under Keep Running
+        self.assertEqual(row["life_left"], 2200)
+        clock.t += 2200; b.sweep()
+        self.assertNotIn(sess.gen, b.sessions); self.assertEqual(sysd.stopped, [ME])
+        # a new session without Keep Running is reaped at its disconnected timer again
+        b.start(ME, "login"); clock.t += 901; b.sweep(); self.assertFalse(b.sessions)
+
+    def test_lifetime_ends_an_attached_session_too(self):
+        b, sysd, clock, _, alive = self.mk()
+        h = started(b, alive)
+        b.set_timers(ME, {"lifetime": 600}, session=h)
+        key = b.issue(ME, BR1, h)["key"]
+        attach(b, ME, BR1, key, "/api/websockets", ""); closed = []
+        live(b, lambda: closed.append(1))
+        clock.t += 599; b.sweep(); self.assertTrue(b.sessions)
+        clock.t += 1; b.sweep(); self.assertFalse(b.sessions); self.assertEqual(closed, [1])
+
+    def test_input_idle_counts_real_input_only(self):
+        b, sysd, clock, _, alive = self.mk()
+        h = started(b, alive)
+        b.set_timers(ME, {"input": 600}, session=h)
+        key = b.issue(ME, BR1, h)["key"]
+        sess, _ = attach(b, ME, BR1, key, "/api/websockets", "")
+        st = live(b, lambda: None)
+        for payload in (b"kh,65", b"_f,60", b"_l,12", b"pong,1", b"js,h", b"kr", b"p,1", b"cw,abc", b"_stats,1", b"m"):
+            self.assertFalse(B.is_input(payload), payload)
+        for payload in (b"m,10,20,0,0", b"m2,1,1,0,0", b"kd,65", b"ku,65", b"js,b,0,1,1", b"js,a,0,0,0.5"):
+            self.assertTrue(B.is_input(payload), payload)
+        clock.t += 500
+        row = b.list(ME, False)["sessions"][0]; self.assertEqual((row["input_left"], row["input_warn"], row["idle_left"]), (100, True, None))
+        b.note_input(st)                                                      # real input restarts the clock
+        clock.t += 599; b.sweep(); self.assertIn(sess.gen, b.sessions)
+        clock.t += 1; b.sweep()                                               # keepalives and stats were all it saw since
+        self.assertNotIn(sess.gen, b.sessions)
+        # Keep Running: an attached session with no input is not reaped
+        h = started(b, alive); b.set_timers(ME, {"input": 600, "keep": True}, session=h)
+        key = b.issue(ME, BR1, h)["key"]; attach(b, ME, BR1, key, "/api/websockets", ""); live(b, lambda: None)
+        clock.t += 5000; b.sweep(); self.assertTrue(b.sessions)
+
+    def test_set_timers_authz(self):
+        b, sysd, clock, lines, alive, hst, tmp = companion_broker()
+        hst.users["bob"] = _Ent("bob", ME + 1, 5001, os.path.join(tmp, "home", "bob")); os.makedirs(hst.users["bob"].pw_dir)
+        hst.groups["bob"] = 5001
+        self.assertTrue(b.companion_enable(ME)["ok"]); cuid = b.companions.active_for(ME)[0]
+        alive.add(BR1)
+        h = b.start(ME, "login")["session"]; pub = list(b.sessions.values())[0].public
+        T = {"disconnected": 1200}
+        self.assertTrue(b.set_timers(ME, T, session=h)["ok"])                                    # owner, secret handle
+        self.assertTrue(b.set_timers(ME, {"keep": True}, public=pub)["ok"])                      # owner, public handle
+        self.assertEqual(b.set_timers(ME + 1, T, session=h), B.DENIED)                           # another uid, owner's handle
+        self.assertEqual(b.set_timers(ME + 1, T, public=pub), B.DENIED)                          # another uid, public handle
+        self.assertTrue(b.set_timers(ME + 1, T, public=pub, admin=True)["ok"])                   # administrator
+        self.assertEqual(b.set_timers(ME, {"disconnected": 5}, session=h)["reason"], "bad-timers")
+        self.assertEqual(b.set_timers(ME, "x", session=h)["reason"], "bad-timers")
+        srv = B.Server(b, None)
+        self.assertEqual(srv._dispatch("set-timers", cuid, (9, "1"), {"public": pub, "timers": T}), B.DENIED)   # companion caller
+        self.assertEqual(srv._dispatch("set-timers", cuid, (9, "1"), {"session": h, "timers": T}), B.DENIED)
+        self.assertTrue(srv._dispatch("set-timers", ME, (9, "1"), {"session": h, "timers": {"input": 600}})["ok"])
+        self.assertEqual(list(b.sessions.values())[0].o_input, 600)
+
+    def test_settings_survive_a_broker_restart_without_keys_or_handles(self):
+        d = tempfile.mkdtemp(); path = os.path.join(d, "sessions.json")
+        b, sysd, clock, _, alive = self.mk(sessions_file=path)
+        h = started(b, alive)
+        b.set_timers(ME, {"keep": True, "lifetime": 7200, "input": 600}, session=h)
+        blob = open(path).read()
+        self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+        for secret in (h, b.issue(ME, BR1, h)["key"]):
+            self.assertNotIn(secret, blob)                                                      # no handle, no key on disk
+        gen = list(b.sessions)[0]
+        # the broker restarts (a deploy): a new Broker over the same unit state and the same file
+        c = B.Config(**dict(b.cfg.__dict__))
+        b2 = B.Broker(c, sysd=sysd, now=clock, secret=b"t" * 32, alive=lambda br: tuple(br) in alive, audit_fn=lambda l: None)
+        b2._wait_ready = lambda uid: True
+        self.assertEqual(b2.restore(), 1)
+        s2 = b2.sessions[gen]
+        self.assertEqual((s2.keep, s2.o_life, s2.o_input, s2.started), (True, 7200, 600, 1000.0))
+        self.assertEqual(b2.issue(ME, BR1, h), B.DENIED)                                          # the old handle is gone ...
+        r = b2.start(ME, "login")                                                                 # ... Connect gets a new one on the SAME desktop
+        self.assertTrue(r["ok"]); self.assertEqual(len(b2.sessions), 1); self.assertTrue(r["timers"]["keep"])
+        clock.t += 5000; b2.sweep(); self.assertTrue(b2.sessions)                                 # still Keep Running
+        # a desktop whose unit is gone or replaced is not restored; so is a tampered file
+        sysd.inv[ME] = "inv-other"
+        b3 = B.Broker(c, sysd=sysd, now=clock, secret=b"t" * 32, audit_fn=lambda l: None)
+        self.assertEqual(b3.restore(), 0)
+        open(path, "w").write("{not json"); self.assertEqual(b3.restore(), 0)
+        os.unlink(path); self.assertEqual(b3.restore(), 0)
+
+
 class CompanionHelperAndUnits(unittest.TestCase):
     """The one-shot helper trusts nothing but a decimal uid; the broker starts it for its CALLER only and its own sandbox is unchanged."""
     here = os.path.dirname(os.path.abspath(__file__))

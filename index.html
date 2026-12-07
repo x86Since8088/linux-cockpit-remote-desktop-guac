@@ -58,11 +58,24 @@
         <label for="opt-companion" title="Run the Selkies desktop as a separate account of its own (a real, isolated login session: its own sound, notifications, single-instance apps and Log Out) instead of inside your own login. The account is created from here, once, with a random password nobody sees; you reach it with your own Cockpit login.">
           <input type="checkbox" id="opt-companion"> Use companion account</label>
         <span class="hint" id="companionnote"></span>
+        <span class="hint" id="idlenote"></span>
       </div>
       <div class="f" id="companionsetup" hidden role="group" aria-label="Set up the separate account">
         <p class="hint" id="companionexplain"></p>
         <button id="companion-setup" class="sec" type="button">Set up separate account</button>
         <span class="hint" id="companionprogress" role="status" aria-live="polite"></span>
+      </div>
+      <!-- Per-session timers of the Selkies desktop (schema "timers" group; selkies-ui.js). Minutes; empty = the default. -->
+      <div class="f" id="timersgroup" hidden role="group" aria-label="Selkies session timers">
+        <label for="opt-keep" title="While on, neither the disconnected nor the no-input timer ends this desktop (a long-running job keeps going and you can reconnect). The maximum lifetime, if set, still applies.">
+          <input type="checkbox" id="opt-keep"> Keep Running</label>
+        <label for="t-disc" title="Minutes after the browser disconnects before the desktop is removed. Empty = the default.">Disconnected (min)
+          <input id="t-disc" type="text" inputmode="numeric" size="5" autocomplete="off" placeholder="default"></label>
+        <label for="t-input" title="Minutes without keyboard, mouse or gamepad input, while connected, before the desktop is removed. Empty = the default (off unless the administrator set one).">No input (min)
+          <input id="t-input" type="text" inputmode="numeric" size="5" autocomplete="off" placeholder="default"></label>
+        <label for="t-life" title="Maximum minutes the desktop may run in total, whatever the activity. Empty = the default (off unless the administrator set one).">Maximum lifetime (min)
+          <input id="t-life" type="text" inputmode="numeric" size="5" autocomplete="off" placeholder="default"></label>
+        <span class="hint" id="timersnote" role="status" aria-live="polite"></span>
       </div>
       <div class="f" id="hostwrap" hidden>
         <label for="host">Remote host</label>
@@ -142,6 +155,7 @@
          selkies-client.js memory only; this bar shows when it renews, never what it is. -->
     <div class="bar" id="selkies-bar" hidden>
       <span id="selkies-state" class="muted" role="status" aria-live="polite"></span>
+      <span id="selkies-keep" class="badge" hidden title="Keep Running: the disconnected and no-input timers will not end this desktop">Keep running</span>
       <button id="selkies-fullscreen" class="sec" type="button">Fullscreen</button>
       <button id="selkies-capture" class="sec" type="button"
               title="Capture the mouse (Pointer Lock) for an application in the desktop that needs it. Hold Esc to release.">Capture mouse</button>
@@ -654,6 +668,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.15.0.20261206</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.16.0.20261206</span></footer>
 </body>
 </html>

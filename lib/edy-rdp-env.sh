@@ -182,9 +182,17 @@ env_check_values() {
           EDY_RDP_SELKIES_AUTH_TTL)
             [[ "$v" =~ ^[0-9]{2,5}$ ]] && (( 10#$v >= 30 && 10#$v <= 86400 )) \
                 || { printf '%s: must be 30-86400 (seconds)\n' "$k"; rc=1; } ;;
-          EDY_RDP_SELKIES_IDLE_TTL)
+          EDY_RDP_SELKIES_IDLE_TTL|EDY_RDP_SELKIES_IDLE_TTL_LOGIN|EDY_RDP_SELKIES_IDLE_TTL_COMPANION|EDY_RDP_SELKIES_IDLE_TTL_PRIVATE|EDY_RDP_SELKIES_IDLE_TTL_PERSONAL)
             [[ "$v" =~ ^[0-9]{2,6}$ ]] && (( 10#$v >= 60 && 10#$v <= 604800 )) \
                 || { printf '%s: must be 60-604800 (seconds)\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_INPUT_IDLE_TTL_*|EDY_RDP_SELKIES_MAX_LIFETIME_*|EDY_RDP_SELKIES_MAX_DISCONNECTED|EDY_RDP_SELKIES_MAX_INPUT_IDLE|EDY_RDP_SELKIES_MAX_LIFETIME)
+            [[ "$v" =~ ^[0-9]{1,6}$ ]] && (( 10#$v == 0 || ( 10#$v >= 60 && 10#$v <= 604800 ) )) \
+                || { printf '%s: must be 0 (off) or 60-604800 (seconds)\n' "$k"; rc=1; } ;;
+          EDY_RDP_SELKIES_ALLOW_KEEP_RUNNING)
+            case "$v" in 0|1|on|off|yes|no|true|false) ;; *) printf '%s: must be 0 or 1\n' "$k"; rc=1 ;; esac ;;
+          EDY_RDP_SELKIES_IDLE_WARN)
+            [[ "$v" =~ ^[0-9]{2,6}$ ]] && (( 10#$v >= 30 && 10#$v <= 604800 )) \
+                || { printf '%s: must be 30-604800 (seconds)\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_CPU_QUOTA)
             [[ -z "$v" || "$v" =~ ^[1-9][0-9]{0,5}%$ ]] || { printf '%s: must be empty (no quota) or a percentage such as 400%%\n' "$k"; rc=1; } ;;
           EDY_RDP_SELKIES_MEMORY_MAX)
