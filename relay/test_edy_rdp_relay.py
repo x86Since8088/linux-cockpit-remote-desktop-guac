@@ -1194,5 +1194,39 @@ class BrowserParamAllowList(unittest.TestCase):
             R.ensure_waylandvnc_session = orig
 
 
+class HeadlessRefusalReason(unittest.TestCase):
+    """A refused Isolated start publishes <uid>.err; the relay must show that reason, not systemd's job error."""
+
+    def _run(self, tmp, write_err):
+        import subprocess
+        import unittest.mock as M
+        orig = R.HEADLESS_STATE_DIR
+        R.HEADLESS_STATE_DIR = tmp
+        if write_err:
+            with open(os.path.join(tmp, "1000.err"), "w") as fh:
+                fh.write("you are logged into the physical desktop on this machine as eddie; use the Console")
+        try:
+            err = subprocess.CalledProcessError(3, "systemctl", stderr=b"Job for edy-rdp-headless@1000.service failed")
+            with M.patch.object(R.subprocess, "run", side_effect=err):
+                R.ensure_headless_session(1000)
+        except R.Refuse as exc:
+            return str(exc)
+        finally:
+            R.HEADLESS_STATE_DIR = orig
+
+    def test_friendly_reason_is_surfaced(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            msg = self._run(d, True)
+        self.assertIn("isolated session refused: you are logged into the physical desktop", msg)
+        self.assertNotIn("Job for", msg)
+
+    def test_without_err_file_falls_back_to_the_job_error(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            msg = self._run(d, False)
+        self.assertIn("could not start isolated session", msg)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

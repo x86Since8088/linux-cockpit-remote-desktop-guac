@@ -17,6 +17,7 @@
     var timersTouched = false;   // the user edited a timer field: only then does Connect send the timers (else the running desktop keeps its own)
     var curMode = "login";
     var curApp = null;           // {id, name, mode}: this page streams ONE application (Applications tab), not the desktop
+    var probed = Promise.resolve();   // settles (never rejects) when the first Selkies probe answered or failed
     var popoutUsed = false;      // a pop-out opened for an application re-attaches to it once (env.popoutApp)
     var reconnectLeft = null;    // seconds the desktop had left when we pressed Connect (for the status line)
     var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
@@ -681,11 +682,26 @@
         });
         var cs = $("companion-setup");
         if (cs) cs.addEventListener("click", setupCompanion);
-        ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; startIdleWatcher(); refresh($("target").value); idleNote(); return loadCompanion(); },
-                         function () { probeInfo = null; refresh($("target").value); });
+        probed = ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; startIdleWatcher(); refresh($("target").value); idleNote(); return loadCompanion(); },
+                         function () { probeInfo = null; refresh($("target").value); }).then(function () { /* settled */ }, function () { /* settled */ });
+    }
+    // An application's pop-out ALWAYS connects through the Selkies application path (re-attach or start by id and mode), whatever the
+    // Streaming/Source fields say, and only once the probe has answered. Selkies unusable: the reason is shown, nothing else is tried.
+    function connectPopoutApp() {
+        var po = env && env.popoutApp ? env.popoutApp() : null;
+        if (!po) return Promise.resolve();
+        return probed.then(function () {
+            popoutUsed = true;
+            if (!ctl || !usable()) {
+                env.setStatus(why(probeInfo ? probeInfo.reason : "not-installed"), "err");
+                if (env.setBusy) env.setBusy(false);
+                return;
+            }
+            return connectFromPopout(po).catch(function () { /* reported in the status line */ });
+        });
     }
 
-    global.GuacSelkiesUI = { init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
+    global.GuacSelkiesUI = { whenProbed: function () { return probed; }, connectPopoutApp: connectPopoutApp, init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
                              _wording: wording, connectApp: connectApp, openApp: openApp, appOpenIn: appOpenIn, appPopoutName: appPopoutName, _takeHandoff: takeHandoff, stopSession: stopSession, currentApp: function () { return curApp; },

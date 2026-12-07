@@ -1593,6 +1593,7 @@
         }
         applyClipboardDefault(m.target);
         refreshUi();
+        controlHold = null;                 // an explicit choice of source
         saveControls();                     // the hash now names the source: a reload keeps it
     }
     // Who is signed in on the physical console right now? Best effort: unknown = no advice.
@@ -1683,6 +1684,7 @@
         if (fp.stream && $("streaming")) { $("streaming").value = fp.stream; $("streaming").dispatchEvent(new Event("change")); }
         applyClipboardDefault(fp.target);
         refreshUi();
+        if (controlHold) { controlHold.target = fp.target; if (fp.stream) controlHold.stream = fp.stream; else delete controlHold.stream; }
         if (chosen && chosen.monitor) {
             var mo = document.createElement("option"); mo.value = chosen.monitor; mo.textContent = chosen.monitor; sel.appendChild(mo); sel.value = chosen.monitor;
         }
@@ -1691,7 +1693,9 @@
         if (hashParam("go") !== null) writeHash(withoutGoFlag(location.hash));   // consumed
         syncSessionHint();
         refreshSeatAdvice();
-        if (auto) { startPopoutMedia(); seatMediaStarted = true; connect(fp.target); return; }
+        // An application's pop-out connects through the Selkies application path; a desktop pop-out waits for the Selkies probe
+        // first (the Streaming choice cannot be applied before it) -- both chain on the probe, no timers.
+        if (auto) { startPopoutMedia(); seatMediaStarted = true; if (POPOUT_APP) connectAppPopout(); else { setConnButtons("busy"); probeReady().then(function () { connect(fp.target); }); } return; }
         // A brand-new pop-out: open the existing Session modal; nothing connects until its Connect.
         seatFresh = true;
         document.title = "Choose a session — " + location.hostname;
@@ -2316,6 +2320,15 @@
         if (advice && advice.text) return advice.text;
         return settled ? SEAT_HINT_UNKNOWN : SEAT_HINT_CHECKING;
     }
+    // What the hash/localStorage snapshot says for one control. An application's pop-out always names target=isolated and
+    // stream=selkies (a refresh reconnects to the application, never to the desktop path); until the Selkies probe has answered,
+    // the value the page was LOADED with is kept (the form cannot offer Selkies before then and would snap to Guacamole).
+    function hashControlValue(key, live, hold, isApp) {
+        if (isApp && key === "target") return "isolated";
+        if (isApp && key === "stream") return "selkies";
+        if (hold && Object.prototype.hasOwnProperty.call(hold, key) && hold[key] !== null && hold[key] !== undefined) return hold[key];
+        return live;
+    }
     // TESTHOOK:SESSIONHINT:END
     var greeterFollowArmed = false;
     var greeterFollows = 0;
@@ -2439,7 +2452,17 @@
         $("go").disabled = busy; $("stop").disabled = !busy;
         if (seatSyncUi) seatSyncUi();   // pop-out: a changed source can be connected while another is live
     }
+    // The pop-out of an application never uses the Guacamole or Isolated-headless paths: Selkies or the reason it is unusable.
+    function connectAppPopout() {
+        setConnButtons("busy");
+        if (!window.GuacSelkiesUI || !window.GuacSelkiesUI.connectPopoutApp) {
+            setStatus("Selkies streaming is not available on this host.", "err"); setConnButtons("idle"); return;
+        }
+        setStatus("Checking Selkies\u2026");
+        window.GuacSelkiesUI.connectPopoutApp();
+    }
     function connect(forceKey) {
+        if (POPOUT_APP) { connectAppPopout(); return; }
         setConnButtons("busy");
         resolveConsoleFallback(forceKey || $("target").value).then(connectAs);
     }
@@ -4156,11 +4179,29 @@
         });
         URL_CONTROLS.forEach(function (c) {
             var v = _controlValue(c); if (v === null) return;
+            v = hashControlValue(c.key, v, controlHold, !!POPOUT_APP);
             vals[c.key] = v;
             keep.push(c.key + "=" + encodeURIComponent(v));
         });
         writeHash("#" + keep.join("&"));
+        if (POPOUT_APP) return;   // an application window does not rewrite the main page's remembered choices
         try { localStorage.setItem(CONTROLS_LS_KEY, JSON.stringify(vals)); } catch (e) { /* ignore */ }
+    }
+    // The source/streaming the page was loaded with, kept in the hash until the Selkies probe has answered (see hashControlValue).
+    var controlHold = null;
+    function probeReady() {
+        return window.GuacSelkiesUI && window.GuacSelkiesUI.whenProbed ? window.GuacSelkiesUI.whenProbed() : Promise.resolve();
+    }
+    function releaseControlHold() {
+        var h = controlHold; controlHold = null;
+        var sk = window.GuacSelkiesUI, ok = !!(sk && sk.usable && sk.usable());
+        if (ok && $("streaming") && (POPOUT_APP || (h && h.stream === "selkies" && (h.target || $("target").value) === "isolated"))) {
+            $("target").value = "isolated";
+            $("streaming").value = "selkies";
+            $("streaming").dispatchEvent(new Event("change"));   // selkies-ui remembers the engine per target; saveControls writes it
+            refreshUi();
+        }
+        saveControls();
     }
 
     var sessionForm = null;   // the Session form engine (sessionform.js + schema/session-types.json), created before the page starts
@@ -4199,6 +4240,8 @@
         var perm = cockpit.permission({ admin: true });
         perm.addEventListener("changed", function () { isAdmin = !!perm.allowed; refreshUi(); updateSyncButtons(); });
         isAdmin = !!perm.allowed;
+        controlHold = {};
+        ["target", "stream"].forEach(function (k) { var v = hashParam(k); if (v !== null) controlHold[k] = v; });
         loadControls();   // restore persisted toggles/selectors BEFORE any auto-connect
         applyClipboardDefault($("target").value);   // per-scenario Clipboard default beats the generic restored value (I76)
         // Session, Streaming, Sign in and the companion toggle drive the other fields: the form reports each change
@@ -4276,6 +4319,9 @@
         URL_CONTROLS.forEach(function (c) {
             var el = $(c.id); if (el) el.addEventListener("change", saveControls);
         });
+        ["target", "streaming"].forEach(function (id) {   // the user picked: what the page was loaded with no longer applies
+            var el = $(id); if (el) el.addEventListener("change", function (ev) { if (ev.isTrusted) controlHold = null; });
+        });
         // On resize, re-fit and re-sync the pointer mapping. applyScale() recomputes
         // curScale (fit follows the window; a pinned factor stays put) and the mouse
         // handler divides by it, so the pointer stays aligned. Debounced so a drag-
@@ -4318,6 +4364,7 @@
                 var t = showActionToast("app-blocked", text, "Open window", function () { t.close(); retry(); });
             }
         });
+        probeReady().then(releaseControlHold);   // registered before the pop-out auto-connect below, so it runs first
         if (window.GuacAppsUI) window.GuacAppsUI.init({
             showConnect: function () { selectTab("tab-connect"); },
             applySession: applyAppSession

@@ -38,7 +38,8 @@ port=$("$GATE" port "$uid") || exit 2
 rt="$STATE/$uid/rt"                 # dedicated runtime dir: never /run/user/$uid
 unit="edy-rdp-wlvnc-$uid"
 
-install -d -o root -g edy-rdp -m 0750 "$STATE"
+GRP=${EDY_RDP_GROUP:-cockpit-guac-rdp}   # renamed from edy-rdp; the literal name made these fail
+install -d -o root -g "$GRP" -m 0750 "$STATE"
 install -d -o "$user" -g "$user" -m 0700 "$STATE/$uid" "$rt"
 
 # Owner-gate the port BEFORE anything can listen on it (and again on every call:
@@ -113,5 +114,5 @@ ss -tlnH "sport = :$port" 2>/dev/null | grep -q . || {
 # the firewall unit so it cannot start without it.
 tmp=$(mktemp "$STATE/.$uid.XXXXXX")
 printf 'PORT=%s\nUSER=%s\nHOST=127.0.0.1\n' "$port" "$user" > "$tmp"
-chgrp edy-rdp "$tmp"; chmod 0640 "$tmp"; mv "$tmp" "$STATE/$uid.env"
+chgrp "$GRP" "$tmp"; chmod 0640 "$tmp"; mv "$tmp" "$STATE/$uid.env"
 echo "[wlvnc] ready: 127.0.0.1:$port for $user"

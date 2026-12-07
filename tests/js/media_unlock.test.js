@@ -76,6 +76,6 @@ test('the banner text and the Chrome site-setting note are the specified ones', 
 
 test('the page wires the resume into pop-outs and the Connect click', () => {
     assert.ok(/startPopoutMedia\(\);\s*connect\("virtual"\)/.test(SRC));
-    assert.ok(/startPopoutMedia\(\);\s*seatMediaStarted = true;\s*connect\(fp\.target\)/.test(SRC));
+    assert.ok(/startPopoutMedia\(\);\s*seatMediaStarted = true;[^\n]*connect\(fp\.target\)/.test(SRC));
     assert.ok(/\$\("go"\)\.addEventListener\("click", function \(\) \{\s*unlockMediaFromGesture\(\);[\s\S]{0,900}\n\s*connect\(\);\s*\}\)/.test(SRC));
 });

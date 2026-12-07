@@ -66,7 +66,7 @@ test('"(recommended)" is appended to the #target option the advice names', () =>
 test('wiring: fresh pop-out opens the Session modal without connecting; Connect click unlocks media; one chooser removed', () => {
     assert.ok(!/seatchooser|showSeatChooser|seat-choosing/.test(SRC), 'the separate chooser is gone');
     const seat = SRC.slice(SRC.indexOf('function enterSeatMode()'), SRC.indexOf('// ---- the main Connect panel'));
-    assert.ok(/if \(auto\) \{ startPopoutMedia\(\); seatMediaStarted = true; connect\(fp\.target\); return; \}[\s\S]*card\.showModal\(\);/.test(seat));
+    assert.ok(/if \(auto\) \{ startPopoutMedia\(\); seatMediaStarted = true; if \(POPOUT_APP\) connectAppPopout\(\); else \{[^\n]*return; \}[\s\S]*card\.showModal\(\);/.test(seat));
     assert.ok(!/\n\s*connect\(fp\.target\);/.test(seat.replace(/if \(auto\)[^\n]*\n/, '')), 'no other unconditional connect');
     assert.ok(/seatShouldAutoConnect\(hashParam\("go"\), raw, !!POPOUT_APP\)/.test(seat));
     assert.ok(/writeHash\(withoutGoFlag\(location\.hash\)\)/.test(seat));
