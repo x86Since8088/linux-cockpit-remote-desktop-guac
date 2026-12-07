@@ -118,7 +118,7 @@
         Object.keys(schema["x-fields"]).forEach(function (name) {
             var f = schema["x-fields"][name], el = doc.getElementById(f.id);
             if (!el || f.kind === "group") return;
-            st[name] = f.kind === "checkbox" ? !!el.checked : el.value;     // textarea/lines/env fields are read as their raw text
+            st[name] = f.kind === "checkbox" ? !!el.checked : f.kind === "shims" ? Object.assign({}, el.__toggles || {}) : el.value;     // textarea/lines/env fields are read as their raw text; a shims list as its {id: bool} choices
         });
         return st;
     }
@@ -289,6 +289,7 @@
             if (f.kind === "lines") v = parseLines(v);
             else if (f.kind === "env") { var e = parseEnv(v); v = e.env; if (e.errors.length) errors[name] = e.errors[0]; }
             else if (f.kind === "text" || f.kind === "textarea") v = String(v == null ? "" : v);
+            else if (f.kind === "shims") v = v && typeof v === "object" ? Object.assign({}, v) : {};
             if (f.omitEmpty && (v === "" || (Array.isArray(v) && !v.length) || (v && typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length) || v === false || v === undefined)) return;
             setPath(doc, f.path, v);
         });
@@ -302,6 +303,7 @@
             if (f.kind === "lines") out[name] = Array.isArray(v) ? v.join("\n") : "";
             else if (f.kind === "env") out[name] = v && typeof v === "object" ? Object.keys(v).map(function (k) { return k + "=" + v[k]; }).join("\n") : "";
             else if (f.kind === "checkbox") out[name] = v === undefined ? !!def : !!v;
+            else if (f.kind === "shims") out[name] = v && typeof v === "object" && !Array.isArray(v) ? Object.assign({}, v) : {};
             else out[name] = v === undefined ? (def === undefined ? "" : def) : v;
         });
         return out;
@@ -337,7 +339,12 @@
             sec.fields.forEach(function (name) {
                 var f = schema["x-fields"][name], prop = (schema.properties || {})[name] || {}, label = f.label || prop.title || name;
                 var wrap = el(doc, "div", { "class": "f", id: f.wrap || (f.id + "-wrap") }), input;
-                if (f.kind === "checkbox") {
+                if (f.kind === "shims") {
+                    wrap.appendChild(el(doc, "label", { "for": f.id }, label));
+                    input = el(doc, "div", { id: f.id, "class": "sf-shims", role: "group", "aria-label": label });
+                    input.__toggles = {};
+                    wrap.appendChild(input);
+                } else if (f.kind === "checkbox") {
                     var l = el(doc, "label", {}); input = el(doc, "input", { type: "checkbox", id: f.id });
                     l.appendChild(input); l.appendChild(doc.createTextNode(" " + label)); wrap.appendChild(l);
                 } else {
@@ -370,7 +377,32 @@
         Object.keys(schema["x-fields"]).forEach(function (name) {
             var f = schema["x-fields"][name], e = doc.getElementById(f.id);
             if (!e || !has(values, name) || f.kind === "group") return;
-            if (f.kind === "checkbox") e.checked = !!values[name]; else e.value = values[name];
+            if (f.kind === "checkbox") e.checked = !!values[name];
+            else if (f.kind === "shims") e.__toggles = Object.assign({}, values[name] || {});
+            else e.value = values[name];
+        });
+    }
+    // fill a shims list (kind "shims") with the rows the broker's `shims` op returned: [{id, title, state, reason, user_toggle, enabled}].
+    // A shim that allows a user toggle gets a switch (checked = enabled; a change is recorded as {id: bool} in the field's value);
+    // one that does not is shown ticked and fixed. An unavailable or locked one says why. `texts` = {none, engine}; `opts.readonly`.
+    function renderShimRows(doc, id, result, texts, opts) {
+        var box = doc.getElementById(id); if (!box) return;
+        opts = opts || {}; texts = texts || {};
+        var toggles = box.__toggles = box.__toggles || {};
+        box.textContent = "";
+        var rows = result && result.shims || [];
+        if (result && result.engine === false) { box.appendChild(el(doc, "p", { "class": "hint" }, texts.engine || "The shim engine is not available on this host.")); return; }
+        if (!rows.length) { box.appendChild(el(doc, "p", { "class": "hint" }, texts.none || "No shim matches this application.")); return; }
+        rows.forEach(function (r) {
+            var line = el(doc, "div", { "class": "sf-shim", "data-shim": r.id }), l = el(doc, "label", {});
+            var cb = el(doc, "input", { type: "checkbox", id: id + "-" + r.id, "data-shim-toggle": r.user_toggle ? "1" : "0" });
+            var on = r.user_toggle ? (has(toggles, r.id) ? !!toggles[r.id] : !!r.enabled) : true;
+            cb.checked = on;
+            if (!r.user_toggle || opts.readonly) cb.disabled = true;
+            cb.addEventListener("change", function () { toggles[r.id] = !!cb.checked; });
+            l.appendChild(cb); l.appendChild(doc.createTextNode(" " + r.title + (r.user_toggle ? "" : " (always)"))); line.appendChild(l);
+            if (r.state === "unavailable" || r.state === "locked") line.appendChild(el(doc, "span", { "class": "hint", "data-shim-why": r.id }, " \u2014 " + (r.state === "locked" ? "in use: " : "not available: ") + (r.reason || "")));
+            box.appendChild(line);
         });
     }
     function showErrors(schema, doc, errors) {      // errors: {fieldName: message}; clears every other note's error state
@@ -455,7 +487,7 @@
     var api = { timersRequest: timersRequest, evaluate: evaluate, create: create, load: load, apply: apply, match: match, interp: interp,
                 resolve: resolve, check: check, validateProfile: validateProfile, envDenied: envDenied, profileFromValues: profileFromValues,
                 valuesFromProfile: valuesFromProfile, fieldOfError: fieldOfError, render: render, setValues: setValues, showErrors: showErrors,
-                parseEnv: parseEnv, parseLines: parseLines, loadAll: loadAll };
+                renderShimRows: renderShimRows, parseEnv: parseEnv, parseLines: parseLines, loadAll: loadAll };
     global.GuacSessionForm = api;
     if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window !== "undefined" ? window : globalThis);

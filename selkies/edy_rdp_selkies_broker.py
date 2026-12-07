@@ -69,6 +69,7 @@ import time
 import urllib.parse
 
 import edy_rdp_apps as AP
+import edy_rdp_shims as SH
 import edy_rdp_companion as C
 from edy_rdp_companion import (COMPANION_SUFFIX, COMPANION_FILE, COMPANION_DISABLED_FILE, COMPANION_NAME_RE,  # noqa: F401 -- re-exported
                                COMPANION_GPU_GROUPS, COMPANION_FORBIDDEN_GROUPS, SHARED_NAME, Companions,
@@ -86,6 +87,7 @@ SECRET_DIR = "/run/edy-rdp-selkies-secret"  # <uid>.pw lives here (root-owned di
 STATE_DIR = "/var/lib/edy-rdp-selkies"      # linger-<uid> markers: users whose manager WE started (survives a reboot)
 LINGER_DIR = "/var/lib/systemd/linger"      # logind's own linger files (read only, to tell "already lingering")
 START_HELPER = "/usr/libexec/edy-rdp/edy-rdp-selkies-start"
+SHIM_UNIT = "edy-rdp-selkies-shim@%s.service"  # the ONE-SHOT root unit of the shims' root steps (docs/SHIMS.md); the instance is the tag below
 USER_UNIT = "edy-rdp-selkies.service"       # a USER unit, run in the user's own systemd user manager
 APP_UNIT = "edy-rdp-selkies-app@%s.service" # the templated sibling for ONE application (docs/APPS.md): instance = the application id
 APP_SOCK_FMT = "edy-rdp-selkies-app-%s.sock"
@@ -192,6 +194,12 @@ class Config:
         self.app_wm = "selkies"             # the window manager of an application with none chosen (EDY_RDP_SELKIES_APP_WM)
         self.app_schema_dir = None          # where app-profile.json lives (None: next to the payload's selkies/ directory)
         self.catalog_dir = APP_CATALOG_DIR
+        self.shims_dir = None               # shipped shims (None: shims/ next to the payload's selkies/ directory)
+        self.shims_admin_dir = SH.ADMIN_DIR  # /etc/edy-rdp/shims.d: admin shims, root-owned
+        self.shims_admin_owner = 0
+        self.shim_probe = None              # what `requires`/`lock` look at (None: the real host); tests inject one
+        self.shim_timeout = 90.0            # seconds the one-shot root unit may take to apply
+        self.shim_runtime_root = SOCK_DIR
         self.which = shutil.which
         self.sessions_file = None       # timer settings of running sessions (no keys, no handles); main() sets the real one
         self.start_timeout = 45.0
@@ -378,11 +386,36 @@ def in_group(uid, group):
     return pw.pw_gid == g.gr_gid or pw.pw_name in g.gr_mem
 
 
+def _read_shim_result(path, owner_uid):
+    """The shim unit's refusal, as {"reason", "shim", "message"} of plain words (a root-only file; anything else reads as a generic failure)."""
+    generic = {"reason": "failed", "shim": "", "message": ""}
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return generic
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_uid != owner_uid or st.st_size > 4096:
+            return generic
+        doc = json.loads(os.read(fd, 4097).decode("utf-8"))
+    except (OSError, ValueError):
+        return generic
+    finally:
+        os.close(fd)
+    if not isinstance(doc, dict):
+        return generic
+    clean = lambda v, n: re.sub(r"[\x00-\x1f\x7f]", " ", v)[:n] if isinstance(v, str) else ""
+    reason = doc.get("reason") if doc.get("reason") in ("locked", "unavailable", "failed", "refused") else "failed"
+    shim = doc.get("shim") if isinstance(doc.get("shim"), str) and SH.SHIM_ID_RE.match(doc.get("shim")) else ""
+    return {"reason": reason, "shim": shim, "message": clean(doc.get("message"), 300)}
+
+
 class Systemd:
     """The only place the broker runs a program. Fixed argv, a numeric uid, short timeouts."""
 
     def __init__(self, cfg):
         self.cfg = cfg
+        self.shim_failure = {}          # (uid, app) -> the shim unit's refusal {"reason", "shim", "message"}
         self._last = {}                 # uid -> identity of the last answering listener
         self._miss = {}                 # uid -> consecutive missed probes
 
@@ -530,6 +563,52 @@ class Systemd:
         return False, ""
 
     # -- start / stop -------------------------------------------------------------
+    def shim_tag(self, uid, app=None):
+        return "%d" % uid if not app else "%d-app-%s" % (uid, app)
+
+    def _shim_apply(self, uid, app, shims):
+        """Hand the root steps of the matching shims to the ONE-SHOT root unit and wait for it. The broker only DECIDES (which shim ids,
+        for which uids, app and session): it writes that plan root-only (0600) and starts the unit; the unit re-validates everything
+        itself and does the mounting. True when the unit applied it; otherwise the unit's reason is kept in self.shim_failure."""
+        tag = self.shim_tag(uid, app)
+        plan = {"v": 1, "owner_uid": shims["owner_uid"], "run_uid": uid, "session": "app" if app else "desktop", "app_id": app,
+                "app": shims.get("app") or {}, "ids": list(shims["ids"]), "toggles": shims.get("toggles") or {}}
+        base = os.path.join(self.cfg.secret_dir, tag)
+        for sfx in (".shims.result",):
+            try:
+                os.unlink(base + sfx)
+            except OSError:
+                pass
+        fd = os.open(base + ".shims.json.new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(plan, fh)
+        os.replace(base + ".shims.json.new", base + ".shims.json")
+        try:
+            r = self._run("systemctl", "start", "--wait", SHIM_UNIT % tag, timeout=self.cfg.shim_timeout)
+            ok = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+        if not ok:
+            self.shim_failure[(uid, app)] = _read_shim_result(base + ".shims.result", self.cfg.secret_uid)
+            log.warning("the shim unit for %s failed", tag)
+        return ok
+
+    def _shim_stop(self, uid, app=None):
+        """Stop the shim unit (its ExecStop undoes the mounts) and drop the plan files. Quiet when there was nothing to undo."""
+        tag = self.shim_tag(uid, app)
+        base = os.path.join(self.cfg.secret_dir, tag)
+        if not (os.path.exists(base + ".shims.json") or os.path.exists(os.path.join(self.cfg.secret_dir, "shim-state", tag + ".json"))):
+            return
+        try:
+            self._run("systemctl", "stop", SHIM_UNIT % tag, timeout=self.cfg.shim_timeout)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("stopping the shim unit for %s failed: %s", tag, e)
+        for sfx in (".shims.json", ".shims.result", ".shims.json.new"):
+            try:
+                os.unlink(base + sfx)
+            except OSError:
+                pass
+
     def start(self, uid, app=None, spec=None):
         """Prepare the password files, make sure the user's manager runs, apply the limits and start the user unit.
         `app` (an application id) starts that one-application instance instead of the desktop; `spec` = {"profile": the
@@ -550,6 +629,11 @@ class Systemd:
             if not ok:
                 self.stop(uid, app)
                 return False
+            if spec and spec.get("shims") and spec["shims"].get("ids"):
+                self.shim_failure.pop((uid, app), None)
+                if not self._shim_apply(uid, app, spec["shims"]):
+                    self.stop(uid, app)
+                    return False
             lim = ["CPUQuota=" + self.cfg.cpu_quota, "MemoryMax=" + self.cfg.memory_max, "TasksMax=" + self.cfg.tasks_max]
             r = self._user_ctl(uid, "set-property", "--runtime", unit, *lim, timeout=30)
             if r.returncode != 0 and self.limits_requested():
@@ -580,6 +664,10 @@ class Systemd:
             pass
         self._last.pop(k, None)
         self._miss.pop(k, None)
+        try:
+            self._shim_stop(uid, app)                  # the mounts go before the files of the instance
+        except OSError:
+            pass
         try:
             self._helper("cleanup" if not app else "cleanup-app", uid, *([app] if app else []))
             if not self._any_alive(uid):
@@ -615,7 +703,7 @@ def validate_timers(t):
 class Session:
     """One running Selkies desktop (a unit invocation) of one owner and mode."""
     __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public", "mode", "run_uid",
-                 "last_input", "o_disc", "o_input", "o_life", "keep", "app", "app_name", "app_icon")
+                 "last_input", "o_disc", "o_input", "o_life", "keep", "app", "app_name", "app_icon", "shims")
 
     def __init__(self, uid, gen, invocation, now, public, mode="login", run_uid=None, app=None, app_name="", app_icon=""):
         # uid = the OWNER (the real user who asked); run_uid = the account the desktop runs as
@@ -628,6 +716,7 @@ class Session:
         self.o_disc = self.o_input = self.o_life = 0     # per-session overrides, seconds; 0 = the mode's default
         self.keep = False                                # Keep Running: idle and disconnected timers do not end it
         self.app, self.app_name, self.app_icon = app, app_name, app_icon   # a one-application session: its id, name and icon (None = the desktop)
+        self.shims = []                                  # ids of the shims applied to this session (docs/SHIMS.md)
 
 
 class Stream:
@@ -841,7 +930,85 @@ class Broker:
             prof = AP.load_catalog(self.cfg.catalog_dir, sch, self.cfg.secret_uid).get(catalog)
             return (prof, None) if prof else (None, "unknown-catalog-app")
         prof, err = AP.validate_profile(profile, sch)
-        return (prof, None) if prof is not None else (None, "bad-profile")
+        if prof is None:
+            return None, "bad-profile"
+        bad = self._bad_shim_toggles(prof)
+        return (None, "bad-shim") if bad else (prof, None)
+
+    def _bad_shim_toggles(self, prof):
+        """The per-application shim choices of a profile (schema/app-profile.json `shims`): every key must name a LOADED shim that
+        allows a user toggle (`user_toggle`). Returns the offending ids (empty list = fine). Checked wherever a page profile is accepted."""
+        want = prof.get("shims") or {}
+        if not want:
+            return []
+        try:
+            _sch, loaded = self.shim_loaded()
+        except (OSError, ValueError, KeyError):
+            return sorted(want)                              # cannot tell: refuse the choice rather than store an unchecked one
+        return sorted(i for i in want if i not in loaded.shims or not loaded.shims[i].get("user_toggle"))
+
+    # -- shims (docs/SHIMS.md): the broker only validates and DECIDES; the root steps run in edy-rdp-selkies-shim@.service ---------
+    def shim_loaded(self):
+        """(schemas, Loaded) of the shipped and admin shims, read fresh (a dozen small files)."""
+        sch = SH.ShimSchemas(self.cfg.app_schema_dir)
+        return sch, SH.load_shims(sch, self.cfg.shims_dir, self.cfg.shims_admin_dir, self.cfg.shims_admin_owner)
+
+    def _shim_ctx(self, uid, mode, session, prof):
+        """The Ctx for (owner uid, mode, session, profile): the run-as account is the companion's when the mode says so."""
+        run_uid = uid
+        if mode == "companion":
+            comp = self.companions.active_for(uid)
+            run_uid = comp[0] if comp else uid
+        ctx = SH.Ctx.build(uid, run_uid, session, prof["id"] if prof else None, prof, self.cfg.getpwuid, self.cfg.shim_runtime_root)
+        ctx.runs_in = mode
+        return ctx
+
+    def _shim_plan(self, uid, mode, prof, with_lock=True):
+        """{"entries": [public dict per matching shim], "on": [ids that apply], "root": [ids with root steps], "locked": entry|None,
+        "ctx": ctx}; or None when the engine cannot run here (no PyYAML, no schema): then no shim applies and the session still starts
+        the way the start script decides (it fails closed on its own)."""
+        try:
+            sch, loaded = self.shim_loaded()
+            ctx = self._shim_ctx(uid, mode, "app" if prof else "desktop", prof)
+            ents = SH.select(loaded.shims, ctx, (prof or {}).get("shims") or {}, self.cfg.shim_probe, with_lock=with_lock)
+        except (OSError, ValueError, KeyError, SH.ShimError) as e:
+            log.warning("shims could not be evaluated: %s", e)
+            return None
+        on = [e for e in ents if e["state"] == "on"]
+        return {"entries": [SH.public_entry(e) for e in ents], "on": [e["id"] for e in on], "root": [e["id"] for e in on if e["root"]],
+                "locked": next((e for e in ents if e["state"] == "locked"), None), "ctx": ctx}
+
+    def shims_for(self, uid, mode, profile=None, catalog=None):
+        """The editor's list: the shims matching an application profile (the page's JSON, validated here) and its mode, each with its state
+        and, when it is not available, why. With no profile: the shims of the plain desktop of `mode`."""
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "shims", count=False, why="uid-policy")
+        prof = None
+        if profile is not None or catalog is not None:
+            prof, why = self._profile_for(profile, catalog)
+            if prof is None:
+                return {"ok": False, "error": "invalid", "reason": why}
+            mode = prof["runs_in"]
+        if mode not in MODES:
+            return {"ok": True, "shims": []}               # a container (or no mode): the shims of the host sessions do not apply
+        plan = self._shim_plan(uid, mode, prof)
+        if plan is None:
+            return {"ok": True, "shims": [], "engine": False}
+        return {"ok": True, "shims": plan["entries"], "engine": True}
+
+    def shims_report(self, uid):
+        """Every loaded shim, its source file and validation result: the Dependencies / Self Tests view."""
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "shims-report", count=False, why="uid-policy")
+        try:
+            sch, loaded = self.shim_loaded()
+        except (OSError, ValueError, KeyError) as e:
+            return {"ok": True, "engine": False, "error": type(e).__name__, "yaml": SH.yaml is not None, "files": []}
+        files = [{"file": r["file"], "source": r["source"], "id": r["id"], "ok": r["ok"], "error": r["error"], "overrides": r["overrides"]}
+                 for r in loaded.report]
+        return {"ok": True, "engine": True, "yaml": SH.yaml is not None, "files": files,
+                "shims": [{"id": i, "title": d["title"], "source": d["x-source"], "user_toggle": bool(d.get("user_toggle"))}
+                          for i, d in sorted(loaded.shims.items())]}
 
     def wm_available(self, wm):
         b = APP_WM_BINARIES.get(wm)
@@ -961,17 +1128,33 @@ class Broker:
             return {"ok": False, "error": "unavailable", "reason": pr.get("reason")}
         with self._start_locks[run_uid]:
             active, inv = self._state(run_uid, app_id)
+            plan = self._shim_plan(uid, mode, prof, with_lock=not active)
             if not active:
+                if plan and plan["locked"]:                       # one profile in use elsewhere (Steam in the login AND the Separate account)
+                    lk = plan["locked"]
+                    self.audit("start", uid, "unavailable", reason="shim-locked", shim=lk["id"])
+                    return {"ok": False, "error": "unavailable", "reason": "shim-locked", "shim": lk["id"], "message": lk["reason"]}
                 if mode == "companion":
                     self.companions.grant_broker_access(run_uid)   # so its Log off button can reach us
+                shims_spec = None
+                if plan and plan["root"]:
+                    shims_spec = {"ids": plan["root"], "owner_uid": uid, "app": plan["ctx"].app, "toggles": (prof or {}).get("shims") or {}}
                 if app_id:
                     sess_cfg = prof.get("session") or {}
                     spec = {"profile": json.dumps(prof, separators=(",", ":")), "wm": self._wm_for(prof),
                             "audio": "on" if sess_cfg.get("audio", True) and self.cfg.audio_ok else "off"}
+                    if shims_spec:
+                        spec["shims"] = shims_spec
                     started = self.sysd.start(run_uid, app=app_id, spec=spec)
+                elif shims_spec:
+                    started = self.sysd.start(run_uid, spec={"shims": shims_spec})
                 else:
                     started = self.sysd.start(run_uid)
                 if not started:
+                    why = getattr(self.sysd, "shim_failure", {}).pop((run_uid, app_id), None)
+                    if why:
+                        self.audit("start", uid, "unavailable", reason="shim-" + why["reason"], shim=why["shim"])
+                        return {"ok": False, "error": "unavailable", "reason": "shim-" + why["reason"], "shim": why["shim"], "message": why["message"]}
                     self.audit("start", uid, "unavailable", reason="start-failed")
                     return {"ok": False, "error": "unavailable", "reason": "start-failed"}
                 ready = self._wait_ready(run_uid, app_id) if app_id else self._wait_ready(run_uid)   # the socket first: state() is "the listener answers"
@@ -990,6 +1173,7 @@ class Broker:
                     gen = base64.urlsafe_b64encode(os.urandom(12)).decode()
                     sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid,
                                    app=app_id, app_name=prof["name"] if prof else "", app_icon=prof.get("icon", "") if prof else "")
+                    sess.shims = list(plan["on"]) if plan else []
                     self.sessions[gen] = sess
                     if app_id:
                         self.by_app[(uid, mode, app_id)] = gen
@@ -1193,7 +1377,8 @@ class Broker:
         if not path:
             return
         recs = [dict({"gen": x.gen, "uid": x.uid, "mode": x.mode, "run_uid": x.run_uid, "invocation": x.invocation,
-                      "started": x.started, "disconnected": x.o_disc, "input": x.o_input, "lifetime": x.o_life, "keep": bool(x.keep)},
+                      "started": x.started, "disconnected": x.o_disc, "input": x.o_input, "lifetime": x.o_life, "keep": bool(x.keep),
+                      "shims": list(x.shims)},
                      **({"app": x.app, "app_name": x.app_name, "app_icon": x.app_icon} if x.app else {}))
                 for x in self.sessions.values()]
         tmp = path + ".tmp"
@@ -1263,6 +1448,9 @@ class Broker:
                         else:
                             self.by_app[(uid, mode, app)] = gen
                         sess.o_disc, sess.o_input, sess.o_life, sess.keep = t["disconnected"], t["input"], t["lifetime"], t["keep"]
+                        sh = r.get("shims")
+                        if isinstance(sh, list) and len(sh) <= 16 and all(isinstance(i, str) and SH.SHIM_ID_RE.match(i) for i in sh):
+                            sess.shims = list(sh)
                         n += 1
             except (KeyError, TypeError, ValueError):
                 continue
@@ -1282,7 +1470,7 @@ class Broker:
                     rows.append({"public": s.public, "uid": s.uid, "run_uid": s.run_uid, "mode": s.mode,
                                  "since": int(s.started),
                                  "streams": sum(1 for x in self.streams if x.gen == s.gen and x.active and not x.closed),
-                                 "idle": int(now - s.last_active)})
+                                 "idle": int(now - s.last_active), "shims": list(s.shims)})
                     if s.app:
                         rows[-1].update({"app": s.app, "app_name": s.app_name, "app_icon": s.app_icon})
                     rows[-1].update(rep_)
@@ -1794,6 +1982,10 @@ class Server:
             return dict(DENIED)
         if op == "probe":
             return b.probe(uid)
+        if op == "shims":
+            return b.shims_for(uid, mode or "login", profile=req.get("app"), catalog=req.get("catalog"))
+        if op == "shims-report":
+            return b.shims_report(uid)
         if op == "companion-status":
             return b.companion_status(uid)
         if op == "companion-enable":

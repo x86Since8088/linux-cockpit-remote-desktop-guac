@@ -1,0 +1,21 @@
+# edy-rdp:schema shim
+# THIS LOGIN: NO DESKTOP PORTALS (desktop and single-application sessions alike). The user manager is the user's REAL one and
+# has no DISPLAY of ours, so D-Bus activating xdg-desktop-portal-gtk fails ("cannot open display:") and a GTK app then waits
+# for its portal calls to time out. GTK4 gdk_display_should_use_portal() returns FALSE for GDK_DEBUG=no-portals BEFORE it
+# probes the portal; the value is APPENDED to any GDK_DEBUG already set. GTK_USE_PORTAL=0 is the GTK3 switch;
+# GIO_USE_PORTALS=0 pins GLib's own portal use off; ADW_DISABLE_PORTAL=1 stops libadwaita reading the Settings portal itself.
+# Do NOT "fix" This login by importing DISPLAY into the user manager: that would point the portals and every other activated
+# service of the user's REAL session at the Selkies display. The Separate account keeps its portals (companion-activation-env).
+id: no-portals-login
+title: No desktop portals inside your own login session
+order: 20
+match:
+  runs_in: [login]
+steps:
+  - env:
+      append:
+        GDK_DEBUG: {value: no-portals, sep: ","}
+      set:
+        GTK_USE_PORTAL: "0"
+        GIO_USE_PORTALS: "0"
+        ADW_DISABLE_PORTAL: "1"

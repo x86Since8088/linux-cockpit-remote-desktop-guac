@@ -1,0 +1,1070 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "edy-rdp:schema:shim",
+  "title": "Shim",
+  "description": "One shim of Remote Desktop for Cockpit as data: a declarative, schema-validated YAML file that says, for a matching application and run mode, what to change in its Selkies environment. One engine (selkies/edy_rdp_shims.py) applies them all; the verbs are a FIXED list (no shell verb), every path stays inside its allowed roots, root steps run only in the one-shot unit edy-rdp-selkies-shim@.service (docs/SHIMS.md). Shipped in shims/*.yaml; an administrator adds or overrides one (same id) in /etc/edy-rdp/shims.d/*.yaml. A file that fails this schema is skipped and reported on the Dependencies tab.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "title",
+    "steps"
+  ],
+  "x-refs": [
+    {
+      "file": "selkies/edy_rdp_shims.py",
+      "functions": [
+        "load_shims",
+        "validate_shim",
+        "select",
+        "expand",
+        "resolve_path",
+        "check_lock",
+        "check_requires"
+      ]
+    },
+    {
+      "file": "selkies/edy_rdp_shim_run.py",
+      "functions": [
+        "run_env_stage",
+        "run_display_stage",
+        "run_launch_stage",
+        "run_reap_stage",
+        "apply_root",
+        "cleanup_root"
+      ]
+    },
+    {
+      "file": "selkies/edy_rdp_selkies_broker.py",
+      "functions": [
+        "_shim_plan",
+        "shims_for",
+        "start"
+      ]
+    },
+    {
+      "file": "apps-ui.js",
+      "functions": [
+        "renderShims"
+      ]
+    },
+    {
+      "file": "selkies-ui.js",
+      "functions": [
+        "renderSessions"
+      ]
+    }
+  ],
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/id",
+      "description": "Lower-case letters, digits and hyphens; an admin shim with the same id replaces the shipped one."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1000
+    },
+    "order": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 999,
+      "default": 100,
+      "description": "Shims run in (order, id) order."
+    },
+    "match": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "app": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "snap": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{1,39}$"
+            },
+            "exec": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
+            },
+            "desktop_id": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "profile_id": {
+              "$ref": "#/$defs/id"
+            }
+          },
+          "description": "All given keys must match the application (the base name of its command, the snap it comes from, its app-profile id). A shim with `app` applies to one-application sessions only unless `session` says otherwise."
+        },
+        "runs_in": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "enum": [
+              "login",
+              "companion"
+            ]
+          }
+        },
+        "session": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "enum": [
+              "desktop",
+              "app"
+            ]
+          }
+        }
+      }
+    },
+    "requires": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/requirement"
+      }
+    },
+    "lock": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "process": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "uid": {
+              "enum": [
+                "owner",
+                "run_as",
+                "either"
+              ]
+            },
+            "exe_glob": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\u0000]*$"
+            }
+          },
+          "required": [
+            "uid",
+            "exe_glob"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        }
+      },
+      "required": [
+        "process",
+        "message"
+      ],
+      "description": "Refuse to launch while a matching process runs (the same profile in use elsewhere)."
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/verbs_apply"
+      }
+    },
+    "cleanup": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "$ref": "#/$defs/verbs_cleanup"
+      }
+    },
+    "user_toggle": {
+      "type": "boolean",
+      "default": false,
+      "description": "An app profile may switch this shim on or off."
+    },
+    "default_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "For a user_toggle shim: the state when the profile says nothing."
+    },
+    "audit": {
+      "type": "boolean",
+      "default": true,
+      "description": "Every apply and cleanup is logged with the shim id, app, session and uid (always on; false is refused for root steps)."
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,47}$"
+    },
+    "when": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session": {
+          "enum": [
+            "desktop",
+            "app"
+          ]
+        }
+      },
+      "description": "Restrict one step to a desktop session or a one-application session."
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+      "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+    },
+    "verbs_apply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "env"
+          ],
+          "properties": {
+            "env": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "set": {
+                  "type": "object",
+                  "maxProperties": 32,
+                  "propertyNames": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                    "maxLength": 64
+                  },
+                  "additionalProperties": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "pattern": "^[^\\u0000]*$"
+                  }
+                },
+                "append": {
+                  "type": "object",
+                  "maxProperties": 8,
+                  "propertyNames": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                    "maxLength": 64
+                  },
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "pattern": "^[^\\u0000]*$"
+                      },
+                      "sep": {
+                        "type": "string",
+                        "maxLength": 4
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "sep"
+                    ]
+                  }
+                },
+                "unset": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                    "maxLength": 64
+                  }
+                }
+              }
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Set, append to or unset environment variables (user level). The names on the session-type deny list are refused."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "xauth"
+          ],
+          "properties": {
+            "xauth": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "copy_to": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "xhost": {
+                  "type": "boolean"
+                },
+                "export": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "copy_to"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "A private, snap-readable copy of the X cookie, optionally the xhost grant and XAUTHORITY pointed at the copy for the launched program (user level)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "wrapper"
+          ],
+          "properties": {
+            "wrapper": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "exec": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "pattern": "^[A-Za-z0-9/][A-Za-z0-9._+/@-]*$"
+                  }
+                },
+                "ensure_profile": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+                    },
+                    "ini": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512,
+                      "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                      "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                    },
+                    "ini_snap": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512,
+                      "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                      "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                    },
+                    "create_args": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 4,
+                      "items": {
+                        "type": "string",
+                        "maxLength": 64
+                      }
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "ini",
+                    "ini_snap",
+                    "create_args"
+                  ]
+                },
+                "argv_prepend": {
+                  "type": "array",
+                  "maxItems": 8,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "pattern": "^[^\\u0000]*$"
+                  }
+                },
+                "xauth_snap": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "overrides": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "bin": {
+                      "type": "string",
+                      "pattern": "^EDY_RDP_SELKIES_[A-Z0-9_]+$"
+                    },
+                    "home": {
+                      "type": "string",
+                      "pattern": "^EDY_RDP_SELKIES_[A-Z0-9_]+$"
+                    },
+                    "profile": {
+                      "type": "string",
+                      "pattern": "^EDY_RDP_SELKIES_[A-Z0-9_]+$"
+                    }
+                  }
+                }
+              },
+              "required": [
+                "exec"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Run the program through the shim: find the first existing program of `exec`, make its own profile once, prepend arguments (user level; launch time)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile_dir"
+          ],
+          "properties": {
+            "profile_dir": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "kind": {
+                  "enum": [
+                    "dir",
+                    "empty_file"
+                  ]
+                },
+                "mode": {
+                  "type": "string",
+                  "pattern": "^[0-7]{4}$"
+                },
+                "group": {
+                  "enum": [
+                    "owner"
+                  ]
+                },
+                "acl_default": {
+                  "enum": [
+                    "group_rwx"
+                  ],
+                  "description": "Default ACL g::rwx on the folder, so files either account creates stay writable by both."
+                }
+              },
+              "required": [
+                "path",
+                "kind"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Create a per-mode directory or an empty regular file. With `group`/`acl_default`, or a path under /mnt/edy-rdp-shared, it is a ROOT step."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "link"
+          ],
+          "properties": {
+            "link": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "target": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                }
+              },
+              "required": [
+                "path",
+                "target"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "A symlink at `path` (inside the run-as home only) to `target` (user level)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "idmap_mount"
+          ],
+          "properties": {
+            "idmap_mount": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "target": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "map": {
+                  "enum": [
+                    "owner->run_as"
+                  ]
+                }
+              },
+              "required": [
+                "source",
+                "target",
+                "map"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "An idmapped bind mount of `source` (the owner's folder) onto `target`: files of the owner appear owned by the run-as account (ROOT step)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "bind_ro"
+          ],
+          "properties": {
+            "bind_ro": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "target": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                }
+              },
+              "required": [
+                "source",
+                "target"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "A read-only bind mount (ROOT step)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "copy"
+          ],
+          "properties": {
+            "copy": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "from": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "to": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "mode": {
+                  "type": "string",
+                  "pattern": "^[0-7]{4}$"
+                }
+              },
+              "required": [
+                "from",
+                "to"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Seed a file once (never overwrites). A source under the owner's home makes it a ROOT step."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sync"
+          ],
+          "properties": {
+            "sync": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "from": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "to": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "paths": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 16,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._][A-Za-z0-9._/-]{0,120}$"
+                  }
+                },
+                "chown": {
+                  "enum": [
+                    "owner",
+                    "run_as"
+                  ]
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "paths"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Copy folders `paths` from `from` to `to` (regular files and folders only, no links). With `chown` it is a ROOT step."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "activation_env"
+          ],
+          "properties": {
+            "activation_env": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "recover_portals": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "COMPANION only: import DISPLAY and friends into the account's user manager before the program starts (user level)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "desktop_override"
+          ],
+          "properties": {
+            "desktop_override": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,100}\\.desktop$"
+                },
+                "entry": {
+                  "type": "object",
+                  "maxProperties": 16,
+                  "propertyNames": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9-]{0,31}$"
+                  },
+                  "additionalProperties": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "pattern": "^[^\\u0000]*$"
+                  }
+                },
+                "exec": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "via_wrapper": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "command": {
+                      "type": "string",
+                      "maxLength": 256,
+                      "pattern": "^/[A-Za-z0-9._/+-]*$"
+                    }
+                  }
+                },
+                "actions": {
+                  "type": "object",
+                  "maxProperties": 8,
+                  "propertyNames": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,31}$"
+                  },
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "pattern": "^[^\\u0000]*$"
+                      },
+                      "via_wrapper": {
+                        "type": "string",
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "via_wrapper"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "entry",
+                "exec"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "A same-id .desktop entry that shadows the system one inside the Selkies session only (user level)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "panel_launcher"
+          ],
+          "properties": {
+            "panel_launcher": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._@+-]{1,100}$"
+                }
+              },
+              "required": [
+                "id"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Pin a launcher on the Selkies desktop panel (user level)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "steam_library"
+          ],
+          "properties": {
+            "steam_library": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "library": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "vdf": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 4,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                    "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                  }
+                }
+              },
+              "required": [
+                "library",
+                "vdf"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Register a Steam library folder in libraryfolders.vdf files (backup first; never moves game data) (ROOT step)."
+        }
+      ]
+    },
+    "verbs_cleanup": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "unmount"
+          ],
+          "properties": {
+            "unmount": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Unmount what an idmap_mount/bind_ro of this shim mounted at `path` (ROOT)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sync"
+          ],
+          "properties": {
+            "sync": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "from": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "to": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                },
+                "paths": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 16,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._][A-Za-z0-9._/-]{0,120}$"
+                  }
+                },
+                "chown": {
+                  "enum": [
+                    "owner",
+                    "run_as"
+                  ]
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "paths"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Copy back on exit (ROOT when chown)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "remove"
+          ],
+          "properties": {
+            "remove": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512,
+                  "pattern": "^(/|\\{[a-z_]+\\}/)[^\\u0000]*$",
+                  "description": "An absolute path template. Placeholders: {owner_home} {run_home} {uid} {run_uid} {owner} {runtime_dir} {app_id} {display}. After expansion it must stay inside the roots this verb allows (docs/SHIMS.md)."
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            "when": {
+              "$ref": "#/$defs/when"
+            }
+          },
+          "description": "Remove a file or an empty folder this shim created (user level)."
+        }
+      ]
+    },
+    "requirement": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kernel_idmap_mount": {
+              "type": "string",
+              "pattern": "^[a-z0-9]{2,12}$"
+            }
+          },
+          "required": [
+            "kernel_idmap_mount"
+          ],
+          "description": "Kernel >= 5.12 and the owner's home on this file system type."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "snap_plug_connected": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{1,39}:[a-z0-9][a-z0-9-]{0,39}$"
+            }
+          },
+          "required": [
+            "snap_plug_connected"
+          ],
+          "description": "snap:plug is connected."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "snap_installed": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{1,39}$"
+            }
+          },
+          "required": [
+            "snap_installed"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "description": "An executable on the PATH."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "shim_unavailable": {
+              "$ref": "#/$defs/id"
+            }
+          },
+          "required": [
+            "shim_unavailable"
+          ],
+          "description": "Only while that other shim's requirements are NOT met (a fallback)."
+        }
+      ]
+    }
+  }
+}

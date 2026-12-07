@@ -64,6 +64,7 @@ The minimum versions and the guacd image ref + digest are recorded in
 | Xvfb | `xvfb` | `xorg-x11-server-Xvfb` | `xorg-server-xvfb` | `xorg-x11-server-Xvfb` |
 | x11vnc | `x11vnc` | `x11vnc` | `x11vnc` | `x11vnc` |
 | python-xlib | `python3-xlib` | `python3-xlib` | `python-xlib` | `python3-python-xlib` |
+| PyYAML (the shim engine) | `python3-yaml` | `python3-pyyaml` | `python-yaml` | `python3-PyYAML` |
 | nftables | `nftables` | `nftables` | `nftables` | `nftables` |
 | gnome-remote-desktop | `gnome-remote-desktop` | `gnome-remote-desktop` | `gnome-remote-desktop` | `gnome-remote-desktop` |
 | D-Bus tools | `dbus-bin` | `dbus-tools` | `dbus` | `dbus-1-tools` |

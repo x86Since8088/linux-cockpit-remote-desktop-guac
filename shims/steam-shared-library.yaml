@@ -1,0 +1,27 @@
+# edy-rdp:schema shim
+# OPTIONAL (off until an app profile switches it on): a Steam library folder BOTH accounts can use at the same time, so the
+# Separate account's Steam can run beside the owner's. /mnt/edy-rdp-shared/<owner>/SteamLibrary (group = the owner's group, mode
+# 2770, default ACL group rwx; the snap's removable-media interface allows /mnt) is registered in both accounts'
+# libraryfolders.vdf (the original is backed up first). Game data is NEVER moved: use Steam's own "Move install folder".
+id: steam-shared-library
+title: Shared Steam library folder for both accounts
+order: 220
+user_toggle: true
+default_enabled: false
+match:
+  app: {snap: steam}
+  runs_in: [companion]
+requires:
+  - snap_plug_connected: "steam:removable-media"
+steps:
+  - profile_dir:
+      path: "/mnt/edy-rdp-shared/{owner}/SteamLibrary"
+      kind: dir
+      mode: "2770"
+      group: owner
+      acl_default: group_rwx
+  - steam_library:
+      library: "/mnt/edy-rdp-shared/{owner}/SteamLibrary"
+      vdf:
+        - "{owner_home}/snap/steam/common/.local/share/Steam/steamapps/libraryfolders.vdf"
+        - "{run_home}/snap/steam/common/.local/share/Steam/steamapps/libraryfolders.vdf"

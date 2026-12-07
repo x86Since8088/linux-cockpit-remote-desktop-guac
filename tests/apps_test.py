@@ -5,7 +5,7 @@
     agree with each other (every editor field has a property, the order and the sections name the same fields);
   * selkies/edy_rdp_apps.py (the broker's validator) agrees with tests/app_profile_cases.json, which tests/js/apps_ui.test.js
     runs through the page's twin, and with the `jsonschema` package on the schema part of every case;
-  * the environment deny list, the single-instance table, the timers a profile asks for, the admin catalog loader;
+  * the environment deny list, the timers a profile asks for, the admin catalog loader;
   * the per-application launcher (selkies/edy-rdp-selkies-app-exec.py): the stored profile is checked again, the Firefox
     wrapper is chosen from the schema, the environment never carries a denied name.
 """
@@ -143,11 +143,6 @@ class Validator(unittest.TestCase):
                          {"disconnected": 1800, "input": 0, "lifetime": 28800, "keep": True})
         self.assertEqual(A.profile_timers({}), {"disconnected": 0, "input": 0, "lifetime": 0, "keep": False})
 
-    def test_single_instance_wrapper_by_base_name(self):
-        for argv in (["firefox"], ["/usr/bin/firefox", "-P", "x"], ["/snap/bin/firefox"]):
-            self.assertEqual(A.single_instance_wrapper(argv, SCHEMAS), "edy-rdp-selkies-firefox", argv)
-        self.assertIsNone(A.single_instance_wrapper(["/usr/bin/gimp"], SCHEMAS))
-
 
 class Catalog(unittest.TestCase):
     def write(self, d, name, doc, mode=0o644):
@@ -215,18 +210,21 @@ class Launcher(unittest.TestCase):
         with self.assertRaises(OSError):
             self.x.load_profile("ff", SCHEMAS, self.d, owner_uid=os.getuid())
 
-    def test_firefox_runs_through_the_selkies_wrapper_when_it_exists(self):
+    def test_a_shims_wrapper_runs_the_program_through_the_shim_cli_when_it_exists(self):
+        # the former edy-rdp-selkies-firefox wrapper is the `wrapper` step of the firefox-selkies-profile shim (docs/SHIMS.md)
+        import edy_rdp_shim_run as SR
         lib = os.path.join(self.d, "libexec")
         os.mkdir(lib)
-        argv = self.x.build_argv(self.prof, SCHEMAS, lib)
-        self.assertEqual(argv, ["/usr/bin/firefox", "--new-window"], "no wrapper installed: the command runs as given")
-        w = os.path.join(lib, "edy-rdp-selkies-firefox")
+        plan = SR.LaunchPlan(); plan.wrapper_id = "firefox-selkies-profile"
+        self.assertEqual(self.x.build_argv(self.prof, SCHEMAS, lib, plan), ["/usr/bin/firefox", "--new-window"], "no shim CLI installed: as given")
+        w = os.path.join(lib, "edy-rdp-selkies-shim")
         with open(w, "w") as fh:
             fh.write("#!/bin/sh\n")
         os.chmod(w, 0o755)
-        self.assertEqual(self.x.build_argv(self.prof, SCHEMAS, lib), [w, "--new-window"])
+        self.assertEqual(self.x.build_argv(self.prof, SCHEMAS, lib, plan), [w, "wrap", "firefox-selkies-profile", "--new-window"])
+        self.assertEqual(self.x.build_argv(self.prof, SCHEMAS, lib), ["/usr/bin/firefox", "--new-window"], "no shim wrapper: as given")
         other = dict(self.prof, command=["/usr/bin/gimp", "a.png"])
-        self.assertEqual(self.x.build_argv(other, SCHEMAS, lib), ["/usr/bin/gimp", "a.png"])
+        self.assertEqual(self.x.build_argv(other, SCHEMAS, lib, SR.LaunchPlan()), ["/usr/bin/gimp", "a.png"])
 
     def test_environment_is_the_session_plus_validated_variables(self):
         base = {"DISPLAY": ":7", "HOME": "/home/u", "LANG": "C"}
@@ -239,18 +237,31 @@ class Launcher(unittest.TestCase):
         self.assertEqual(base["LANG"], "C", "the caller's mapping is not changed")
 
     def test_the_x_cookie_is_copied_where_the_snap_profiles_allow_it(self):
+        # the snap-xauth shim's `xauth` step, as the application launcher runs it (SR.run_launch_stage)
+        import pwd
+        import edy_rdp_shims as SH
+        import edy_rdp_shim_run as SR
+        shims = SH.load_shims(SH.ShimSchemas(os.path.join(ROOT, "schema")), os.path.join(ROOT, "shims"), None).shims
         with tempfile.TemporaryDirectory() as rt:
+            prof = {"id": "gimp", "name": "G", "command": ["/usr/bin/gimp"], "runs_in": "login"}
+            ctx = SH.Ctx.build(os.getuid(), os.getuid(), "app", "gimp", prof, pwd.getpwuid, os.path.dirname(rt))
+            ctx.runtime_dir = rt
+            entries = [e for e in SH.select(shims, ctx, {}, SH.Probe()) if e["id"] == "snap-xauth"]
+            self.assertEqual(len(entries), 1)
             src = os.path.join(rt, "Xauthority")
             open(src, "w").write("COOKIE")
             env = {"XAUTHORITY": src, "XDG_RUNTIME_DIR": rt}
-            dst = self.x.private_xauth(env, "gimp")
-            self.assertEqual(dst, os.path.join(rt, "xauth_edy-rdp-selkies-app-gimp"))   # /run/user/<uid>/xauth_* is in the snap rules
+            plan = SR.run_launch_stage(entries, ctx, env)
+            dst = os.path.join(rt, "xauth_edy-rdp-selkies-app-gimp")      # /run/user/<uid>/xauth_* is in the snap rules
             self.assertEqual(env["XAUTHORITY"], dst)
             self.assertEqual(open(dst).read(), "COOKIE")
             self.assertEqual(stat.S_IMODE(os.stat(dst).st_mode), 0o600)
             self.assertEqual(open(src).read(), "COOKIE", "the original stays")
-            self.assertIsNone(self.x.private_xauth({"XAUTHORITY": os.path.join(rt, "none"), "XDG_RUNTIME_DIR": rt}, "gimp"))
-            self.assertIsNone(self.x.private_xauth({"XDG_RUNTIME_DIR": rt}, "gimp"))
+            plan.cleanup()
+            self.assertFalse(os.path.exists(dst), "the copy is removed when the application ends")
+            for bad in ({"XAUTHORITY": os.path.join(rt, "none"), "XDG_RUNTIME_DIR": rt}, {"XDG_RUNTIME_DIR": rt}):
+                e2 = dict(bad); SR.run_launch_stage(entries, ctx, e2)
+                self.assertEqual(e2.get("XAUTHORITY"), bad.get("XAUTHORITY"), "no cookie to copy: nothing changes")
 
     def test_workdir_falls_back_to_home(self):
         self.assertEqual(self.x.workdir({"cwd": "/definitely/not/there"}), os.path.expanduser("~"))
@@ -274,7 +285,7 @@ class Launcher(unittest.TestCase):
         a = src.index("activate_portal_env(env, app)")
         self.assertLess(a, src.index("start_wm("))
         self.assertLess(a, src.index("subprocess.Popen(build_argv"))
-        self.assertLess(src.index("private_xauth(env, app)"), a)
+        self.assertLess(src.index("shim_plan(app, prof, env)"), a)     # the snap-readable cookie copy (a shim) first
         # the launcher waits for the start script's phase: it has finished when the call returns
         fake = os.path.join(self.d, "fake-start"); mark = os.path.join(self.d, "done")
         open(fake, "w").write('#!/bin/sh\nsleep 0.5\necho "$@" > "%s"\n' % mark); os.chmod(fake, 0o755)

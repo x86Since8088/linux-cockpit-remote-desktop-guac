@@ -1,0 +1,29 @@
+# edy-rdp:schema shim
+# FALLBACK of steam-companion-profile, used only while that shim's requirements are NOT met (no idmapped mounts on this kernel
+# or file system, or the snap's home interface is not connected): config/ and userdata/ of the owner's Steam are copied into the
+# companion's Steam folder when the session starts and back when it ends, under the same one-Steam-per-profile lock. Game data
+# is never copied; use steam-shared-library for a library both accounts can use.
+id: steam-companion-profile-sync
+title: Copy your Steam settings into the Separate account (fallback)
+order: 210
+user_toggle: true
+match:
+  app: {snap: steam}
+  runs_in: [companion]
+requires:
+  - shim_unavailable: steam-companion-profile
+lock:
+  process: {uid: either, exe_glob: "*/Steam/ubuntu12_32/steam"}
+  message: "Steam is running (in your own login or in the Separate account); close it there first. One Steam per profile at a time."
+steps:
+  - sync:
+      from: "{owner_home}/snap/steam/common/.local/share/Steam"
+      to: "{run_home}/snap/steam/common/.local/share/Steam"
+      paths: [config, userdata]
+      chown: run_as
+cleanup:
+  - sync:
+      from: "{run_home}/snap/steam/common/.local/share/Steam"
+      to: "{owner_home}/snap/steam/common/.local/share/Steam"
+      paths: [config, userdata]
+      chown: owner

@@ -543,6 +543,10 @@ copy_declared_payload_into() {
         install -d -m 0755 -- "$dst/$f"
         find "$SRC/$f" -maxdepth 1 -type f -exec install -m 0644 -- {} "$dst/$f/" \;
     done
+    for f in "${PAYLOAD_DIRS[@]}"; do      # read by the broker and the shim helper beside selkies/ (docs/SHIMS.md); not served
+        install -d -m 0755 -- "$dst/$f"
+        find "$SRC/$f" -maxdepth 1 -type f -exec install -m 0644 -- {} "$dst/$f/" \;
+    done
     for f in "${PAGE_PKGS[@]}"; do      # a whole tree (assets/ subdirectory included)
         d="${f%%:*}"
         while IFS= read -r -d '' g; do

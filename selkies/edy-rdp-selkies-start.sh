@@ -80,64 +80,18 @@ audio_unload_stale() {
     return 0
 }
 
-# BEGIN pin_logoff_launcher
-# pin_logoff_launcher - put the "Log off remote desktop" button on the panel. The panel's quick-launch buttons come from
-# `launchers = id,id` in ~/.config/selkies-desktop/config (desktop-file ids, with or without .desktop; comma or space
-# separated; empty by default). The SELKIES_DESKTOP_LAUNCHERS variable does NOT reach the panel (selkies session
-# starts selkies-desktop with its own SELKIES_* set), so the config file is the mechanism. The user's own launchers
-# are kept: the id is appended to an existing value, added as a new line if there is none, and left alone if already
-# there. A value that is not a plain id list is replaced by just the Log off launcher. Runs before the panel starts
-# (the panel holds config.lock while it runs); best effort, never fatal. ENV override: EDY_RDP_SELKIES_LOGOFF_ID.
-pin_logoff_launcher() {
-    local id="${EDY_RDP_SELKIES_LOGOFF_ID:-edy-rdp-selkies-logoff}"
-    local dir="${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/selkies-desktop" f tmp line val new tok have found=0
-    f="$dir/config"
-    mkdir -p -- "$dir" 2>/dev/null || return 0
-    [[ -L "$f" ]] && return 0
-    tmp="$dir/.config.new.$$"; ( umask 022; : > "$tmp" ) 2>/dev/null || return 0
-    if [[ -f "$f" ]]; then
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if [[ "$line" =~ ^[[:space:]]*launchers[[:space:]]*=(.*)$ ]]; then
-                found=1
-                val="${BASH_REMATCH[1]}"
-                val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
-                new="$id"
-                if [[ "$val" =~ ^[A-Za-z0-9._@+,[:space:]-]*$ ]]; then
-                    have=0
-                    for tok in ${val//,/ }; do [[ "${tok%.desktop}" == "$id" ]] && have=1; done
-                    if (( have )); then new="$val"
-                    elif [[ -n "${val//[, ]/}" ]]; then new="${val%"${val##*[![:space:],]}"},$id"; fi
-                fi
-                line="launchers = $new"
-            fi
-            printf '%s\n' "$line" >> "$tmp"
-        done < "$f"
-    fi
-    (( found )) || printf 'launchers = %s\n' "$id" >> "$tmp"
-    chmod 0644 -- "$tmp" 2>/dev/null || true
-    mv -f -- "$tmp" "$f" 2>/dev/null || rm -f -- "$tmp"
-    return 0
-}
-# END pin_logoff_launcher
 
-# ---- X11 access for confined apps, and the activation environment of a COMPANION's user manager (1.17.1) ------------------
-# Selkies starts Xvfb with `-auth $XDG_RUNTIME_DIR/Xauthority` (hard-coded: it ignores a preset XAUTHORITY, checked against
-# 1.x) and gives every child XAUTHORITY=that. The snap `desktop`/`x11` AppArmor rules only allow /run/user/<uid>/.Xauthority,
-# /run/user/<uid>/mutter/Xauthority and /run/user/<uid>/xauth_*; a snap app (LibreOffice, Audacity, ...) is therefore DENIED the
-# cookie and cannot open the display. So, for every session (desktop and application, This login and companion):
-#   * a private copy of the cookie is made as /run/user/<uid>/xauth_edy-rdp-selkies[-app-<id>] (0600, the user's own file; a name
-#     of our own, never GDM's or the physical session's), removed again in `reap`;
-#   * `xhost +SI:localuser:<user>` is added on that Xvfb (a private, -nolisten tcp display): the same trust as the cookie, but
-#     it needs no file, so apps the desktop panel starts (which inherit the unreadable XAUTHORITY) connect too. Best effort:
-#     xhost is in x11-xserver-utils;
-#   * the application launcher (edy-rdp-selkies-app-exec) points XAUTHORITY at the copy for its own children.
-# The helper runs in the background of the `run` phase (it needs the display number, known once Xvfb is up) and ends when the
-# session process (this script's PID, kept by exec) is gone.
-is_companion() {                                 # the uid is some user's companion account (/etc/edy-rdp/companions: "<uid> <companion-uid> <name>")
-    [[ -r "${EDY_RDP_COMPANIONS_FILE:-/etc/edy-rdp/companions}" ]] || return 1
-    awk -v u="$uid" '$2==u{f=1} END{exit f?0:1}' "${EDY_RDP_COMPANIONS_FILE:-/etc/edy-rdp/companions}"
+# ---- Shims (docs/SHIMS.md, since 1.18.0) --------------------------------------------------------------------------------------
+# Everything that used to be a one-off here (the X11-only environment and the Wayland decoy, the no-portals variables of This login,
+# the snap-readable X cookie copy and xhost grant, the companion's activation environment and stuck-portal recovery, the Log off panel
+# pin, the Selkies-only desktop entries) is now a shipped shim in shims/*.yaml, applied by ONE engine (edy-rdp-selkies-shim) as this
+# user. The phases below only call it: `run` for the environment, the background helper `x11-session` once Xvfb is up,
+# `x11-activate` (the application launcher, synchronously) and `reap`. Root steps never run here (edy-rdp-selkies-shim@.service).
+shim_cmd() {
+    local s="${EDY_RDP_SELKIES_SHIM:-${0%/*}/edy-rdp-selkies-shim}"
+    [[ -x "$s" ]] || s="$s.py"
+    printf '%s\n' "$s"
 }
-x11_suffix() { if [[ -n "$app" ]]; then printf -- '-app-%s' "$app"; fi; }
 PROC_ROOT="${EDY_RDP_SELKIES_PROC:-/proc}"       # the override exists for the unit tests
 proc_environ() {                                 # $1 = a /proc/<pid> dir -> its environment, one NAME=value per line. Silent and false when it is
     # not readable: a process of our uid can still refuse (non-dumpable, snap-confine, sandbox, exited meanwhile). The error is the SHELL's
@@ -146,96 +100,7 @@ proc_environ() {                                 # $1 = a /proc/<pid> dir -> its
     [[ -O "$1" && -r "$1/environ" ]] || return 1
     { tr '\0' '\n' < "$1/environ"; } 2>/dev/null
 }
-x11_find_display() {                             # DISPLAY of a process of THIS unit run (they carry EDY_RDP_SELKIES_INVOCATION)
-    local want="EDY_RDP_SELKIES_INVOCATION=${INVOCATION_ID:-}" d envs v
-    [[ -n "${INVOCATION_ID:-}" ]] || return 1
-    for d in "$PROC_ROOT"/[0-9]*; do
-        envs="$(proc_environ "$d")" || continue
-        grep -qxF -- "$want" <<< "$envs" || continue
-        v="$(grep -m1 '^DISPLAY=:' <<< "$envs")" || continue
-        printf '%s\n' "${v#DISPLAY=}"; return 0
-    done
-    return 1
-}
-ACT_VARS="DISPLAY XAUTHORITY XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM"
-x11_apply_activation_env() {                     # $1 DISPLAY $2 XAUTHORITY: what D-Bus/systemd-activated services of THIS user manager get
-    # Each command is bounded (a hung bus must not block the start): after 5 s a warning and on.
-    ( export DISPLAY="$1" XAUTHORITY="$2" XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb
-      timeout 5 systemctl --user import-environment $ACT_VARS >/dev/null 2>&1 \
-          || echo "edy-rdp-selkies-start: systemctl --user import-environment failed or timed out (continuing)" >&2
-      timeout 5 dbus-update-activation-environment --systemd $ACT_VARS >/dev/null 2>&1 \
-          || echo "edy-rdp-selkies-start: dbus-update-activation-environment failed or timed out (continuing)" >&2 )
-}
-portal_recover() {                               # COMPANION user manager only: a portal stuck from an earlier attempt (it started with no DISPLAY)
-    # xdg-desktop-portal-gtk failed with "cannot open display:" and xdg-desktop-portal then waits its 120 s activation timeout for it.
-    # Reset what failed and stop xdg-desktop-portal(-gtk), so the NEXT call re-activates them with the environment imported right after.
-    local u st stuck=0
-    for u in xdg-desktop-portal-gtk.service xdg-desktop-portal.service; do
-        st="$(timeout 5 systemctl --user show -p ActiveState --value "$u" 2>/dev/null)" || st=""
-        case "$st" in failed|activating) stuck=1 ;; esac
-    done
-    (( stuck )) || return 0
-    timeout 5 systemctl --user reset-failed xdg-desktop-portal-gtk.service xdg-desktop-portal.service >/dev/null 2>&1 || true
-    timeout 10 systemctl --user stop xdg-desktop-portal.service xdg-desktop-portal-gtk.service >/dev/null 2>&1 \
-        || echo "edy-rdp-selkies-start: could not stop a stuck xdg-desktop-portal (continuing)" >&2
-    return 0
-}
-x11_record() {                                   # $1 DISPLAY $2 XAUTHORITY: the record `reap` and the "desktop wins" test read
-    local rt="$RUNTIME_ROOT/$uid"
-    ( umask 077; printf 'DISPLAY=%s\nXAUTHORITY=%s\n' "$1" "$2" > "$rt/edy-rdp-selkies-x11$(x11_suffix)" ) 2>/dev/null || true
-}
-x11_activate() {                                 # $1 DISPLAY $2 XAUTHORITY: COMPANION only, SYNCHRONOUS (returns after both commands did)
-    # The companion's user manager exists only for Selkies, so its activated services (xdg-desktop-portal(-gtk), the gnome-terminal
-    # server, ...) may get the Selkies display. ONE DISPLAY fits: the desktop's if it runs, else the newest application's (a portal
-    # dialog of another application may then open on the other display). Never done for THIS LOGIN.
-    is_companion || return 0
-    x11_record "$1" "$2"
-    if [[ -n "$app" && -f "$RUNTIME_ROOT/$uid/edy-rdp-selkies-x11" ]]; then return 0; fi
-    portal_recover
-    x11_apply_activation_env "$1" "$2"
-}
-x11_clear_activation_env() {
-    systemctl --user unset-environment $ACT_VARS >/dev/null 2>&1 || true
-    dbus-update-activation-environment DISPLAY= XAUTHORITY= >/dev/null 2>&1 || true
-}
-x11_session() {                                  # $1 = PID of the session process; runs in the background of `run`
-    local sp=$1 rt="$RUNTIME_ROOT/$uid" suf disp i=0 wait="${EDY_RDP_SELKIES_X11_WAIT:-120}" cookie copy rec user
-    suf="$(x11_suffix)"
-    copy="$rt/xauth_edy-rdp-selkies$suf"; rec="$rt/edy-rdp-selkies-x11$suf"
-    while :; do
-        disp="$(x11_find_display)" && break
-        i=$((i+1)); (( i <= wait * 5 )) || return 0
-        { [[ -z "$sp" ]] || kill -0 "$sp" 2>/dev/null; } || return 0
-        sleep 0.2
-    done
-    cookie="${EDY_RDP_SELKIES_XAUTH_SRC:-$rt/Xauthority}"
-    if [[ -r "$cookie" ]]; then
-        ( umask 077; cp -f -- "$cookie" "$copy.new" && mv -f -- "$copy.new" "$copy" ) 2>/dev/null || rm -f -- "$copy.new"
-    fi
-    # The companion's activation environment comes FIRST (before the xhost grant, which can take seconds): a desktop application
-    # started from the panel asks the portal as soon as it runs. An APPLICATION session does it earlier still, in the launcher
-    # (phase x11-activate-app, before the window manager and the program start), so the helper leaves it alone there.
-    if [[ -z "$app" ]]; then x11_activate "$disp" "$copy"; else x11_record "$disp" "$copy"; fi
-    user="$(id -un 2>/dev/null)" || user=""
-    if [[ -n "$user" ]] && command -v xhost >/dev/null 2>&1; then
-        DISPLAY="$disp" XAUTHORITY="$cookie" timeout 10 xhost "+SI:localuser:$user" >/dev/null 2>&1 \
-            || echo "edy-rdp-selkies: xhost grant failed (snap apps may not reach the display)" >&2
-    fi
-}
-x11_reap() {                                     # ExecStopPost, as the user: remove the copy and the record; hand the activation env on
-    local rt="$RUNTIME_ROOT/$uid" suf disp cur next
-    suf="$(x11_suffix)"
-    disp="$(sed -n 's/^DISPLAY=//p' "$rt/edy-rdp-selkies-x11$suf" 2>/dev/null | head -n1)"
-    rm -f -- "$rt/xauth_edy-rdp-selkies$suf" "$rt/xauth_edy-rdp-selkies$suf.new" "$rt/edy-rdp-selkies-x11$suf"
-    is_companion || return 0
-    cur="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^DISPLAY=//p' | head -n1)"
-    [[ -n "$disp" && "$cur" == "$disp" ]] || return 0           # the activation environment is another session's: leave it
-    next="$rt/edy-rdp-selkies-x11"
-    [[ -f "$next" ]] || next="$(ls -t -- "$rt"/edy-rdp-selkies-x11-app-* 2>/dev/null | head -n1)"
-    if [[ -n "$next" && -f "$next" ]]; then
-        x11_apply_activation_env "$(sed -n 's/^DISPLAY=//p' "$next" | head -n1)" "$(sed -n 's/^XAUTHORITY=//p' "$next" | head -n1)"
-    else x11_clear_activation_env; fi
-}
+shim_session() { if [[ -n "$app" ]]; then printf 'app --app %s' "$app"; else printf 'desktop'; fi; }
 
 case "$phase" in
   prepare|prepare-app)
@@ -282,13 +147,16 @@ case "$phase" in
     ;;
   x11-session|x11-session-app)
     # the background helper of `run` (and the unit tests' entry): args after the uid [app]: the session PID
-    if [[ -n "$app" ]]; then x11_session "${4:-}"; else x11_session "${3:-}"; fi
+    pid="${3:-}"; [[ -z "$app" ]] || pid="${4:-}"
+    # shellcheck disable=SC2046
+    exec "$(shim_cmd)" user display $(shim_session) "$pid"
     ;;
   x11-activate|x11-activate-app)
     # SYNCHRONOUS, run by the application launcher (edy-rdp-selkies-app-exec) once Xvfb is up and BEFORE it starts the window manager
     # or the program, with DISPLAY and XAUTHORITY of the session in its environment. Companion only (a no-op for This login).
     [[ -n "${DISPLAY:-}" ]] || exit 0
-    x11_activate "$DISPLAY" "${XAUTHORITY:-}"
+    # shellcheck disable=SC2046
+    exec "$(shim_cmd)" user activate $(shim_session)
     ;;
   reap|reap-app)
     # Runs as the user in ExecStopPost, after the unit's cgroup was killed. Everything the desktop
@@ -297,7 +165,8 @@ case "$phase" in
     # Best effort: a program that scrubs its environment (snap-confine does for some variables)
     # is not found, and a dbus-activated service (it gets the user manager's environment) is not ours.
     audio_unload_stale                                          # the private sink goes with the desktop (best effort)
-    x11_reap || true
+    # shellcheck disable=SC2046
+    "$(shim_cmd)" user reap $(shim_session) || true             # the cookie copy, the record; the activation environment handed on
     inv="${INVOCATION_ID:-}"
     [[ -n "$inv" ]] || exit 0
     want="EDY_RDP_SELKIES_INVOCATION=$inv"
@@ -337,46 +206,25 @@ case "$phase" in
           XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_CURRENT_DESKTOP XDG_VTNR XDG_SEAT DESKTOP_SESSION GDMSESSION \
           GNOME_SETUP_DISPLAY GNOME_DESKTOP_SESSION_ID
     export EDY_RDP_SELKIES_INVOCATION="${INVOCATION_ID:-}"      # lets `reap` find what escaped the cgroup
-    # X11 ONLY. The user's runtime directory also holds the PHYSICAL GNOME session's wayland-0 socket, and
-    # libwayland falls back to that default name when WAYLAND_DISPLAY is unset, so a GTK4/libadwaita app
-    # (Ptyxis, Resources) would open on the host's monitor. Force every toolkit to X11. `selkies session` does NOT
-    # pass WAYLAND_DISPLAY through to the desktop (selkies-desktop has none; GDK_BACKEND and XDG_SESSION_TYPE do
-    # survive), so the toolkit variables plus DISABLE_WAYLAND are what keep apps on X11. The WAYLAND_DISPLAY sentinel
-    # below (a path that is never a socket) is kept: harmless, and it protects raw libwayland clients if Selkies changes.
-    # DISABLE_WAYLAND: the snapcraft gnome/kde desktop-launch (snap apps such as LibreOffice) defaults wdisplay=wayland-0,
-    # finds $XDG_RUNTIME_DIR/../wayland-0 and exports GDK_BACKEND=wayland, QT_QPA_PLATFORM=wayland-egl and
-    # WAYLAND_DISPLAY=wayland-0, overriding the X11 settings; it skips all of that when DISABLE_WAYLAND is non-empty.
-    export DISABLE_WAYLAND=1
-    export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb SDL_VIDEODRIVER=x11 MOZ_ENABLE_WAYLAND=0 \
-           ELECTRON_OZONE_PLATFORM_HINT=x11 CLUTTER_BACKEND=x11 XDG_SESSION_TYPE=x11
-    # PORTALS. THIS LOGIN: NO DESKTOP PORTALS (desktop and single-application phases alike). The user manager is the user's
-    # REAL one and has no DISPLAY of ours, so D-Bus activating xdg-desktop-portal-gtk fails ("cannot open display:") and a GTK app
-    # then waits for its portal calls to time out (gnome-calculator took >25 s to show a window: "Cannot get portal
-    # org.freedesktop.host.portal.Registry/Inhibit version: Timeout was reached"). GTK4 gdk_display_should_use_portal() (gdk/gdk.c)
-    # returns FALSE for GDK_DEBUG=no-portals BEFORE it probes the portal or registers the app id with
-    # org.freedesktop.host.portal.Registry; the value is APPENDED to any GDK_DEBUG already set. GTK_USE_PORTAL=0 is the GTK3
-    # switch; GIO_USE_PORTALS (gio/gportalsupport.c) only turns portals ON when it starts with "1" outside a sandbox, so "0" pins
-    # GLib's own portal use (GNetworkMonitor, GProxyResolver, GAppInfo) off.
-    # ADW_DISABLE_PORTAL=1: libadwaita (GNOME apps: gnome-calculator, Ptyxis) reads the Settings portal itself (AdwSettingsImplPortal),
-    # which GDK's no-portals does not cover; adw_settings_impl_portal_new() returns before it creates the org.freedesktop.portal.Desktop
-    # proxy when adw_get_disable_portal() is true (libadwaita src/adw-settings-impl.c: g_getenv ("ADW_DISABLE_PORTAL") with first char '1').
-    # Do NOT "fix" This login by importing DISPLAY into the user manager (systemctl --user set-environment /
-    # dbus-update-activation-environment): that would point the portals and every other activated service of the user's REAL
-    # session at the Selkies display.
-    # COMPANION: its user manager exists only for Selkies, so there the display IS imported (x11_session, in the background, once
-    # Xvfb is up) and the portals keep working (the snap file chooser goes through the portal): no no-portals variables.
-    if ! is_companion; then
-        export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}no-portals" GTK_USE_PORTAL=0 GIO_USE_PORTALS=0 ADW_DISABLE_PORTAL=1
-    fi
+    # THE ENVIRONMENT IS THE SHIMS' (docs/SHIMS.md): x11-env (X11 only, DISABLE_WAYLAND, the WAYLAND_DISPLAY decoy that is never a
+    # socket), no-portals-login (This login only: GDK_DEBUG appended, GTK_USE_PORTAL, GIO_USE_PORTALS, ADW_DISABLE_PORTAL; the Separate
+    # account keeps its portals and gets companion-activation-env instead), the Selkies-only desktop entries (Firefox profile, Settings
+    # and Extensions hidden) and the Log off pin on the panel. They are applied as THIS user by one engine and come back as NUL-separated
+    # NAME=value / -NAME records. FAIL CLOSED: if a shipped shim cannot load, the session does not start (without x11-env an application
+    # could open on the host's own screen). The Selkies-only data dir comes first; the shims' own override dir goes in front of it.
+    export XDG_DATA_DIRS="${EDY_RDP_SELKIES_DATA_DIR:-/usr/share/edy-rdp/selkies-desktop}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    [[ -z "$app" ]] || export EDY_RDP_SELKIES_APP_FILE="$appfile"
+    recs="$(mktemp)" || exit 3
+    # shellcheck disable=SC2046
+    "$(shim_cmd)" user env $(shim_session) > "$recs" || { rm -f -- "$recs"; echo "the shim engine failed (see above): not starting" >&2; exit 3; }
+    while IFS= read -r -d '' rec; do
+        case "$rec" in -*) unset "${rec#-}" ;; *=*) export "$rec" ;; esac
+    done < "$recs"
+    rm -f -- "$recs"
     # cookie copy for snap apps + xhost grant + (companion) activation environment: needs the display number, so it runs beside
     # Selkies. `exec` below keeps this PID, which the helper watches.
     "${BASH_SOURCE[0]}" "x11-session${app:+-app}" "$uid" ${app:+"$app"} "$$" </dev/null >/dev/null 2>&1 &
     disown 2>/dev/null || true
-    nowl="$rt/edy-rdp-selkies-no-wayland"
-    rm -rf -- "$nowl"; : > "$nowl"                              # a regular empty file: connect() on it fails
-    export WAYLAND_DISPLAY="$nowl"
-    # The "Log off remote desktop" entry lives in a data dir ONLY this desktop sees (never in /usr/share/applications).
-    export XDG_DATA_DIRS="${EDY_RDP_SELKIES_DATA_DIR:-/usr/share/edy-rdp/selkies-desktop}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
     sock="$rt/$SOCK_NAME"
     rm -f -- "$sock"                                            # a stale socket of a crashed run
     if [[ -n "$app" ]]; then
@@ -393,7 +241,7 @@ case "$phase" in
           selkies) ;;
           *) WM=selkies ;;
         esac
-        export EDY_RDP_SELKIES_APP_WM="$WM" EDY_RDP_SELKIES_APP_FILE="$appfile"
+        export EDY_RDP_SELKIES_APP_WM="$WM"
         sess=(--session "${EDY_RDP_SELKIES_APP_EXEC:-${0%/*}/edy-rdp-selkies-app-exec} $app" '--desktop=false|locked' --session-switch=false --app-restart=false)
         if [[ "$WM" == selkies ]]; then sess+=(--wm '--wm-maximize=true|locked'); fi
     elif [[ "$SESSION" == desktop ]]; then sess=(--desktop); else sess=(--session "$SESSION"); fi
@@ -416,7 +264,6 @@ case "$phase" in
             fi
         fi
     fi
-    [[ -n "$app" ]] || pin_logoff_launcher || true
     exec "$BIN" session --host "${sess[@]}" \
       --mode=websockets --enable-dual-mode=false \
       --use-cpu=true --encoder=h264enc \
