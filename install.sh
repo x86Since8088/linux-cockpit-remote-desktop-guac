@@ -753,7 +753,7 @@ verify_host_state() {
         if [[ -n "$want" && "$running" == "$want" ]]; then ok "running guacd image matches GUACD_IMAGE ($want)"
         else fail "running guacd image is '$running', GUACD_IMAGE is '$want' (systemctl restart edy-rdp-guacd.service)"; fi
     fi
-    # 3. the patched gnome-remote-desktop must survive apt (patches/README.md):
+    # 3. the patched gnome-remote-desktop must survive apt (upstream/gnome-remote-desktop/README.md):
     #    held, and different from the stock backup the patch procedure leaves.
     if [[ -z "$D" ]]; then
         if ! command -v apt-mark >/dev/null 2>&1; then
@@ -761,13 +761,13 @@ verify_host_state() {
         elif apt-mark showhold 2>/dev/null | grep -qx gnome-remote-desktop; then
             ok "gnome-remote-desktop is apt-mark held"
         else
-            fail "gnome-remote-desktop is NOT apt-mark held - an upgrade will clobber the patched daemon (see patches/README.md)"
+            fail "gnome-remote-desktop is NOT apt-mark held - an upgrade will clobber the patched daemon (see upstream/gnome-remote-desktop/README.md)"
         fi
         local daemon=/usr/libexec/gnome-remote-desktop-daemon
         if [[ ! -e "$daemon.orig-edt1" ]]; then
             say skipped "gnome-remote-desktop patch state (no .orig-edt1 stock backup on this host)"
         elif cmp -s "$daemon" "$daemon.orig-edt1"; then
-            fail "gnome-remote-desktop daemon is STOCK - 3390 greeter will fail; see patches/README.md"
+            fail "gnome-remote-desktop daemon is STOCK - 3390 greeter will fail; see upstream/gnome-remote-desktop/README.md"
         else
             ok "gnome-remote-desktop daemon is patched (differs from .orig-edt1 stock backup)"
         fi

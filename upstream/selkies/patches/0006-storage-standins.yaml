@@ -1,0 +1,23 @@
+# edy-rdp:schema upstream-patch
+id: "0006"
+slug: storage-standins
+title: "In-memory localStorage/sessionStorage/cookie stand-ins"
+why: >-
+  In an opaque-origin sandboxed iframe the real localStorage/sessionStorage/document.cookie throw SecurityError
+  and the client uses them for its settings, so in-memory stand-ins are installed before the client boots
+  (nothing persists, nothing leaks). Depends on the client reading settings through the window.localStorage
+  object (not a cached reference, not IndexedDB).
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["memStorage", "defineAll"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "localStorage"
+  - file: "assets/*.js"
+    literal: "localStorage"

@@ -1,0 +1,20 @@
+# edy-rdp:schema upstream-patch
+id: "0025"
+slug: version-output
+title: "`selkies --version` prints `selkies X.Y.Z (...)` and the web client is embedded"
+why: >-
+  deploy.sh verifies an install with `selkies --version | sed 's/^selkies \([0-9][0-9.]*\).*/\1/'`, the refresh tool reads the
+  version of the server it crawls with the same pattern and stamps selkies-web/VERSION with it, and the broker refuses a
+  client/server mismatch (PINNED_VERSION). A different first line breaks all three.
+kind: behaviour-dependency
+status: active
+tree: server
+implementation:
+  file: deploy.sh
+probes:
+  - kind: command
+    argv: ["{binary}", "--version"]
+    regex: '^selkies \d+\.\d+\.\d+'
+  - kind: command
+    argv: ["{binary}", "--version"]
+    contains: "web client: embedded"

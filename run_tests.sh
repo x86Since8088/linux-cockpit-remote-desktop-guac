@@ -51,6 +51,12 @@ python3 -W ignore "$SRC/tests/apps_test.py" || { echo "  FAIL"; fail=1; }
 echo "== Shims: schema, shipped shims, loader, placeholder/path safety, privilege split, lock, idmap mount (mocked), sync fallback, VDF, golden modes =="
 python3 -W ignore "$SRC/tests/shims_test.py" || { echo "  FAIL"; fail=1; }
 
+echo "== Upstream patch queue: tool tests (fixture upstreams: every drift class, rebase classes, refresh gate, provenance) =="
+python3 -W ignore "$SRC/tests/upstream_patches_test.py" || { echo "  FAIL"; fail=1; }
+
+echo "== Upstream patch records vs the pinned trees (scripts/upstream-patches check: hashes, anchors, markers, diffs, probes) =="
+python3 -W ignore "$SRC/scripts/upstream-patches" check --quiet || { echo "  FAIL"; fail=1; }
+
 echo "== JS unit tests (keyboard remap: parenleft/parenright/less/greater/bar, incl. international layouts) =="
 if command -v node >/dev/null 2>&1; then
   ( cd "$SRC" && node --test tests/js/*.test.js ) || { echo "  FAIL"; fail=1; }

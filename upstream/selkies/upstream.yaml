@@ -1,0 +1,48 @@
+# edy-rdp:schema upstream
+# Selkies (selkies-project/selkies): the optional streaming engine behind "Remote Desktop (Selkies)".
+# Procedure for a version bump: docs/UPSTREAM-PATCHES.md. Everything here is data read by scripts/upstream-patches.
+name: selkies
+title: Selkies
+license: >-
+  MPL-2.0 (the server package and the web client we mirror); selkies/selkies-shell.js (ours) is BSD-3-Clause.
+version: "2.3.0"
+source:
+  repo: https://github.com/selkies-project/selkies
+  tag_url: https://github.com/selkies-project/selkies/releases/tag/2.3.0
+  notes: >-
+    The server is the release package, installed to /opt/selkies by deploy.sh --with-selkies and run UNMODIFIED.
+    The web client it embeds is mirrored UNMODIFIED into selkies-web/ by selkies/edy-rdp-selkies-client-refresh.py.
+    Our changes live in selkies/selkies-shell.js (run-time adapters) and in the server flags we pass; both are
+    catalogued as patch records in patches/.
+# SHA-256 of the pinned release files: the same values deploy.sh verifies before installing anything.
+artifacts:
+  - {name: selkies-2.3.0-amd64.deb,    url: "https://github.com/selkies-project/selkies/releases/download/2.3.0/selkies-2.3.0-amd64.deb",    sha256: a382ebe860d14fb2b1adf42d1c1ecb9eb55f17b19d1acd21d01cf987cb796114}
+  - {name: selkies-2.3.0-arm64.deb,    url: "https://github.com/selkies-project/selkies/releases/download/2.3.0/selkies-2.3.0-arm64.deb",    sha256: e8690529b98371b959707dfee3a47644d55afa996a30fcc8bed798d46b4eca1b}
+  - {name: selkies-2.3.0-x86_64.rpm,   url: "https://github.com/selkies-project/selkies/releases/download/2.3.0/selkies-2.3.0-x86_64.rpm",   sha256: ce88333a43ac65aa01b086a23f2b9013f2d59bb09d5ba35edb1598942d5f6eb8}
+  - {name: selkies-2.3.0-aarch64.rpm,  url: "https://github.com/selkies-project/selkies/releases/download/2.3.0/selkies-2.3.0-aarch64.rpm",  sha256: 1f461216f5e920bce80e3aa86ccefa9806198528044bdc5c5652ad2f006cee48}
+trees:
+  # The web client, mirrored unmodified. The BASELINE is selkies-web/selkies-files.json (written by the refresh tool);
+  # it is not duplicated here. The files below are OURS (derived / package), not upstream's.
+  - id: web-client
+    kind: mirror
+    root: selkies-web
+    manifest: selkies-web/selkies-files.json
+    exclude: [index.html, manifest.json, selkies-files.json, VERSION, NOTICE.txt]
+    description: The Selkies web client files, hash-pinned in selkies-files.json.
+  # The server: an installed, closed binary. Nothing of it is in this repo; only behaviour probes apply.
+  - id: server
+    kind: package
+    root: /opt/selkies
+    description: The installed server package (/opt/selkies/bin/selkies).
+# Where the pin is written down. check fails when one of them disagrees with `version` above.
+pins:
+  - {file: deploy.sh, regex: '^SELKIES_VERSION=(\S+)$', artifacts: true}
+  - {file: selkies/edy_rdp_selkies_broker.py, regex: '^PINNED_VERSION = "([^"]+)"'}
+  - {file: selkies-web/VERSION, regex: '^(\S+)$'}
+# Our files that carry `upstream-patch: selkies/NNNN` markers (besides each record's implementation file).
+marker_scan:
+  - selkies/*.js
+  - selkies/*.sh
+  - selkies/*.py
+  - deploy.sh
+probe_binary: /opt/selkies/bin/selkies

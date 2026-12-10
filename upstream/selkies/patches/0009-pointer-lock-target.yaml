@@ -1,0 +1,25 @@
+# edy-rdp:schema upstream-patch
+id: "0009"
+slug: pointer-lock-target
+title: "Pointer Lock (Capture mouse) on the client's own input element"
+why: >-
+  The parent page cannot lock the pointer for the frame; the shell requests it on the client's input element
+  when the parent says `capture` (button, fullscreen auto-capture). It looks the element up by the client's own
+  ids, in this order: overlayInput, videoCanvas, videoWorkerCanvas, then any canvas. If upstream renames them
+  the lock lands on the wrong element (mouse input stops working while captured).
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["capTarget", "lockNow", "capture"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "overlayInput"
+  - file: "selkies-core.js"
+    literal: "videoCanvas"
+  - file: "selkies-core.js"
+    literal: "videoWorkerCanvas"

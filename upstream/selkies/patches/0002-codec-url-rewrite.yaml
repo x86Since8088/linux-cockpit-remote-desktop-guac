@@ -1,0 +1,27 @@
+# edy-rdp:schema upstream-patch
+id: "0002"
+slug: codec-url-rewrite
+title: "Replace the Opus codec URL the client builds from document.baseURI with its blob: URL"
+why: >-
+  The client's Opus decoder/encoder workers import the codec by an absolute URL built as new
+  URL(`codecs/libopus-wasm/index.js`, document.baseURI).href; a real URL is refused by the CSP, so that exact
+  expression is replaced by the blob: URL of the shipped codec file. Depends on that expression shape and the
+  codec path.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["CODEC_URL_RE", "rewriteCodecUrls", "codecNames"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+  - file: codecs/libopus-wasm/index.js
+    upstream_sha256: 93122989104378742f0d3778402a62a9a4861db8fa0b1e586a2696973b57dc96
+anchors:
+  - file: "selkies-core.js"
+    regex: "new URL\\(\\s*`codecs/libopus-wasm/index\\.js`\\s*,\\s*document\\.baseURI\\s*\\)\\.href"
+    note: "exactly the expression CODEC_URL_RE matches"
+  - file: "codecs/libopus-wasm/index.js"
+    regex: "."
+    note: "the codec entry file must still ship (the refresh crawl seeds it)"

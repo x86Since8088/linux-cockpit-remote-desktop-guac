@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "edy-rdp:schema:upstream",
+  "title": "Upstream",
+  "description": "One third-party project whose code we depend on or modify (upstream/<name>/upstream.yaml): the pinned version, where it comes from, the trees of its files we look at, where the pin is written down in this repo. Read by scripts/upstream-patches; procedure in docs/UPSTREAM-PATCHES.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "version",
+    "trees"
+  ],
+  "x-refs": [
+    {
+      "file": "scripts/upstream-patches",
+      "functions": [
+        "Upstream",
+        "Tree",
+        "check_pins",
+        "check_mirror",
+        "run_check",
+        "run_rebase"
+      ]
+    }
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*$",
+      "description": "Folder name; also the prefix of every marker (`upstream-patch: <name>/<NNNN>`)."
+    },
+    "title": {
+      "type": "string"
+    },
+    "license": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The pinned upstream version. Every entry of `pins` must say the same."
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "repo": {
+          "type": "string"
+        },
+        "tag_url": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "trees": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "kind": {
+            "enum": [
+              "mirror",
+              "external-source",
+              "package"
+            ],
+            "description": "mirror = files kept unmodified in this repo (with a manifest); external-source = a source tree that lives elsewhere (diffs are checked against --tree-dir ID=DIR); package = an installed binary (behaviour probes only)."
+          },
+          "root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Repo-relative (or absolute) directory of the tree; null when it is not on this machine."
+          },
+          "manifest": {
+            "type": "string",
+            "description": "JSON file with a `sha256` (or `files`) mapping of path -> SHA-256: the baseline of a mirror."
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Globs of files in the directory that are OURS (derived), not upstream's."
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "pins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "regex": {
+            "type": "string",
+            "description": "Multiline regex; group 1 is the version this file pins."
+          },
+          "artifacts": {
+            "type": "boolean",
+            "description": "Every artifact sha256 must appear in this file."
+          }
+        }
+      }
+    },
+    "marker_scan": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Globs (repo-relative) of OUR files searched for `upstream-patch:` markers, besides the records' implementation files."
+    },
+    "probe_binary": {
+      "type": "string",
+      "description": "Installed upstream binary that behaviour probes run against ({binary}); probes are skipped when it is absent."
+    }
+  }
+}

@@ -16,6 +16,12 @@
 #   * manifest.json: the Cockpit package manifest with a Content-Security-Policy that pins that script's
 #     SHA-256 (no 'unsafe-inline' for scripts, no external script, no network except blob:/data:);
 #   * VERSION: the server version this copy belongs to (the broker refuses a mismatch).
+#
+# PATCH GATE (docs/UPSTREAM-PATCHES.md): the crawl goes to a STAGING folder first. Before selkies-web/ is replaced,
+# `scripts/upstream-patches rebase --upstream selkies --tree web-client --new <staging> --binary <selkies>` classifies every file and
+# checks every patch record (our run-time adapters in selkies/selkies-shell.js, the server behaviour we rely on) against the NEW
+# client and the NEW binary. While a patch is broken the refresh stops and selkies-web/ is left untouched; --accept-broken replaces it
+# anyway (the report in upstream/selkies/rebase-report.md|json is written either way, and the broken patches stay flagged).
 import argparse
 import base64
 import hashlib
@@ -34,6 +40,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHELL_SRC = os.path.join(HERE, "selkies-shell.js")
+REPO = os.path.dirname(HERE)
+PATCH_TOOL = os.path.join(REPO, "scripts", "upstream-patches")
 
 
 # The client's Opus decoder/encoder workers import this codec by URL at run time, so no file of the client
@@ -112,7 +120,29 @@ class UConn(http.client.HTTPConnection):
         self.sock.connect(self._p)
 
 
-def crawl(a, version):
+# upstream-patch: selkies/0026
+def patch_gate(stage, selkies_bin, accept_broken, repo=None, tool=None, upstream="selkies", tree="web-client"):
+    """Run the patch rebase against the freshly crawled client in STAGE (and the new binary). True = go ahead and replace the mirror.
+    Broken patches stop the refresh unless ACCEPT_BROKEN; the report is written either way. The patches that still apply are re-pinned
+    (upstream_sha256) only when the refresh goes ahead."""
+    repo, tool = repo or REPO, tool or PATCH_TOOL
+    if not os.path.isfile(tool):
+        sys.exit("cannot check the patches: %s is missing" % tool)
+    base = [sys.executable, tool, "--root", repo, "rebase", "--upstream", upstream, "--tree", tree, "--new", stage]
+    if selkies_bin and os.path.isfile(selkies_bin):
+        base += ["--binary", selkies_bin]
+    rc = subprocess.run(base).returncode
+    if rc == 2:
+        sys.exit("the patch check could not run (see above); fix that first")
+    if rc != 0 and not accept_broken:
+        return False
+    subprocess.run(base + ["--write", "--no-report"], stdout=subprocess.DEVNULL)
+    if rc != 0:
+        print("WARNING: --accept-broken: replacing selkies-web/ while patches are broken (see the report)", file=sys.stderr)
+    return True
+
+
+def crawl(a, version, stage):
     tmp = tempfile.mkdtemp(prefix="selkies-refresh-")
     os.chmod(tmp, 0o700)
     sock, pwf, pw = os.path.join(tmp, "s.sock"), os.path.join(tmp, "pw"), secrets.token_urlsafe(24)
@@ -136,7 +166,7 @@ def crawl(a, version):
             c.request("GET", "/" + p, headers={"Authorization": auth})
             r = c.getresponse()
             return r.status, r.read()
-        shutil.rmtree(a.out, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)
         seen, queue = {}, ["", "selkies-core.js"] + CODEC_SEEDS
         index_html = ""
         while queue:
@@ -151,8 +181,8 @@ def crawl(a, version):
             if name == "index.html":
                 index_html = body.decode("utf8", "ignore")
             elif not name.endswith("manifest.json") and name != "icon-512.png":
-                os.makedirs(os.path.dirname(os.path.join(a.out, name)) or a.out, exist_ok=True)
-                with open(os.path.join(a.out, name), "wb") as fh:
+                os.makedirs(os.path.dirname(os.path.join(stage, name)) or stage, exist_ok=True)
+                with open(os.path.join(stage, name), "wb") as fh:
                     fh.write(body)
             if name.endswith((".js", ".html", ".css")) and not name.startswith("codecs/"):
                 for ref in re.findall(r'(?:\./|/|["`\'(])((?:assets/)?[A-Za-z0-9_.-]+\.(?:js|css|png|json|wasm|svg|woff2?|ico|webp))',
@@ -180,6 +210,8 @@ def main():
     ap.add_argument("--selkies", default="/opt/selkies/bin/selkies")
     ap.add_argument("--out", required=True)
     ap.add_argument("--session", default="xterm")
+    ap.add_argument("--accept-broken", action="store_true",
+                    help="replace selkies-web/ even though patch records are broken against the new client (the report is still written)")
     ap.add_argument("--rebuild", action="store_true", help="re-inline the shell and recompute hashes; no crawl")
     a = ap.parse_args()
     if a.rebuild:
@@ -190,7 +222,14 @@ def main():
     m = re.match(r"selkies (\d+\.\d+\.\d+)", subprocess.run([a.selkies, "--version"], capture_output=True, text=True).stdout)
     if not m:
         sys.exit("cannot read the Selkies version")
-    entry, styles = crawl(a, m.group(1))
+    stage = os.path.abspath(a.out).rstrip("/") + ".stage"
+    entry, styles = crawl(a, m.group(1), stage)
+    if not patch_gate(stage, a.selkies, a.accept_broken):
+        shutil.rmtree(stage, ignore_errors=True)
+        sys.exit("REFUSED: patch records are broken against Selkies %s (report: upstream/selkies/rebase-report.md). %s is untouched. "
+                 "Fix the patches (docs/UPSTREAM-PATCHES.md) or pass --accept-broken." % (m.group(1), a.out))
+    shutil.rmtree(a.out, ignore_errors=True)
+    os.rename(stage, a.out)
     build(a.out, m.group(1), entry, styles)
 
 

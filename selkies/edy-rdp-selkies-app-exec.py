@@ -196,6 +196,7 @@ def x_close_windows(env=None, why=None):
             why.append("the display refused the connection (%s)" % msg)
         return None, None
     try:
+        # upstream-patch: selkies/0024
         wm_protocols, wm_delete = d.intern_atom("WM_PROTOCOLS"), d.intern_atom("WM_DELETE_WINDOW")
         marks = {d.intern_atom(n) for n in ("WM_CLASS", "WM_NAME", "_NET_WM_NAME", "WM_PROTOCOLS", "WM_STATE", "_NET_WM_PID")}
 

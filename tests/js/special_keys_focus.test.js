@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // "Special keys" / Fullscreen toggles must leave the keyboard in the session. In a Selkies stream that is the sandboxed
 // frame (#selkies-frame); the parent's #display is a plain div that cannot take focus, so focusing it left Ctrl+C / Ctrl+V
-// (and every other key) on the toggle button in the parent page, never reaching the stream (1.19.3).
+// (and every other key) on the toggle button in the parent page, never reaching the stream (1.20.1).
 'use strict';
 const assert = require('node:assert');
 const test = require('node:test');

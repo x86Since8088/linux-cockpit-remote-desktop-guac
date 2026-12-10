@@ -1,0 +1,20 @@
+# edy-rdp:schema upstream-patch
+id: "0023"
+slug: xauthority-hardcoded
+title: "--host mode starts Xvfb with a hardcoded `-auth $XDG_RUNTIME_DIR/Xauthority`"
+why: >-
+  One shared cookie file for the desktop and every application session of the uid, rewritten by each new session, with a
+  FamilyWild entry python-xlib never matches (1.19.2). We do not patch Selkies: each session derives its OWN cookie file from it
+  (edy_rdp_shim_run.py) and the launcher, window manager, Close app and the snap-readable copy use that. The dependency is that
+  the shared file keeps that name and location and still holds a usable cookie when the display comes up. If a future Selkies
+  adds an option (or a per-session file) this adapter can go; if it renames the file the derivation finds nothing.
+kind: behaviour-dependency
+status: active
+tree: server
+implementation:
+  file: selkies/edy_rdp_shim_run.py
+probes:
+  - kind: binary-contains
+    contains_all: ["Xauthority", "Xvfb did not come up"]
+  - kind: manual
+    instruction: "Start a session as a test user and confirm $XDG_RUNTIME_DIR/Xauthority exists with a cookie, `xauth -f` lists it, and Xvfb's command line (ps) has -auth pointing at it."

@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+# BORROWED_FROM: x86Since8088/ai-orchestrator project-patterns/upstream-patch-queue/files/scripts/upstream-patches
+# BORROWED_BODY_SHA256: b86e518a6233f028ebad1efbc27685cfb292660d434b0e635930e12a51f59820
+# ---- end provenance (the hash covers every line below this one; `selfcheck` verifies it) ----
+#
+# upstream-patches -- keep the changes we make to someone else's code SEPARATE from it, so that when the
+# upstream is updated we can see, mechanically, which of our changes still hold.
+#
+# Vocabulary
+#   upstream      one third-party project we depend on (registry folder  <registry>/<name>/ ).
+#   tree          a set of upstream files we look at: a MIRROR (kept unmodified in this repo, with a manifest of
+#                 SHA-256 hashes), an EXTERNAL SOURCE (a source tree that lives elsewhere; patches are diffs) or a
+#                 PACKAGE (an installed binary; only behaviour probes apply).
+#   patch record  <registry>/<name>/patches/NNNN-slug.yaml, one per logical change. Three kinds:
+#                   source-diff           a unified diff beside the record, applied to upstream source
+#                   runtime-adapter       our own code (implementation) that rewrites/wraps upstream at run time and
+#                                         depends on exact upstream strings (anchors)
+#                   behaviour-dependency  nothing is patched, but we rely on upstream behaviour (probes check it)
+#   marker        `upstream-patch: <name>/<NNNN>` in a comment next to the code that implements a record, so that
+#                 code <-> record can be found from either side.
+#
+# Verbs
+#   check   [--upstream N] [--tree-dir ID=DIR] [--binary PATH] [--strict] [--json]
+#           the CURRENT pinned tree: pins, mirror integrity, target hashes, anchors, diffs, markers, probes.
+#   rebase  --upstream N [--tree ID] [--new DIR] [--binary PATH] [--write] [--report-dir DIR] [--json]
+#           a NEW upstream version (a directory of its files and/or a new binary): classify every file, say per
+#           patch whether it carries forward, still applies, needs review or needs a new patch. Writes
+#           <report-dir>/rebase-report.md and .json. --write updates upstream_sha256 of the patches that still apply.
+#   status  [--upstream N] [--json]   one table of every patch and its state (same evaluation as check)
+#   selfcheck [--against FILE]        verify this file's provenance hash (and that it equals FILE's body, if given)
+#
+# Exit status: 0 clean, 1 drift / broken patches, 2 usage or configuration error.
+# Needs python3 + PyYAML; python3-jsonschema is used when present (a built-in minimal validation otherwise);
+# `git` (apply --check) and `patch` for source-diff records.
+import argparse
+import fnmatch
+import glob as _glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+try:
+    import yaml
+except ImportError:                                            # pragma: no cover
+    sys.exit("upstream-patches needs PyYAML (python3-yaml)")
+try:
+    import jsonschema
+except ImportError:                                            # pragma: no cover
+    jsonschema = None
+
+END_MARK = "# ---- end provenance"
+MARKER_RE = re.compile(r"(?:#|//|/\*|<!--|--)\s*upstream-patch:\s*([A-Za-z0-9._-]+/\d{4}(?:\s*,\s*[A-Za-z0-9._-]+/\d{4})*)")
+KINDS = ("source-diff", "runtime-adapter", "behaviour-dependency")
+
+
+class Config(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------------- helpers
+def sha256_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def body_sha256(path):
+    """SHA-256 of every line after the provenance block (what BORROWED_BODY_SHA256 pins)."""
+    lines = open(path, "rb").read().split(b"\n")
+    for i, ln in enumerate(lines):
+        if ln.startswith(END_MARK.encode()):
+            return sha256_bytes(b"\n".join(lines[i + 1:]))
+    raise Config("%s has no provenance end line" % path)
+
+
+def header_field(path, name):
+    for ln in open(path, encoding="utf8").read().split("\n")[:12]:
+        m = re.match(r"#\s*%s:\s*(\S+)" % re.escape(name), ln)
+        if m:
+            return m.group(1)
+    return None
+
+
+def load_yaml(path):
+    try:
+        with open(path, encoding="utf8") as fh:
+            obj = yaml.safe_load(fh)
+    except (OSError, yaml.YAMLError) as e:
+        raise Config("%s: %s" % (path, e))
+    if not isinstance(obj, dict):
+        raise Config("%s: not a YAML mapping" % path)
+    return obj
+
+
+def walk_files(root, exclude=()):
+    """{relative path: sha256} of every regular file under ROOT (no .git, nothing in EXCLUDE)."""
+    out = {}
+    for d, dirs, names in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x != ".git")
+        for n in sorted(names):
+            p = os.path.join(d, n)
+            rel = os.path.relpath(p, root).replace(os.sep, "/")
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            if any(fnmatch.fnmatch(rel, g) for g in exclude):
+                continue
+            out[rel] = sha256_file(p)
+    return out
+
+
+def match_files(pattern, names):
+    return sorted(n for n in names if n == pattern or fnmatch.fnmatch(n, pattern))
+
+
+# ---------------------------------------------------------------------------------------------------- registry
+class Registry:
+    def __init__(self, root, registry=None, schema_dir=None):
+        self.root = os.path.abspath(root)
+        self.dir = os.path.abspath(registry) if registry else os.path.join(self.root, "upstream")
+        if not os.path.isdir(self.dir):
+            raise Config("no registry directory %s" % self.dir)
+        self.schema_dir = None
+        for c in ([schema_dir] if schema_dir else []) + [os.path.join(self.root, "schema"), os.path.join(self.dir, "schema")]:
+            if c and os.path.isfile(os.path.join(c, "upstream.json")):
+                self.schema_dir = c
+                break
+        self._schemas = {}
+        self.upstreams = {}
+        for name in sorted(os.listdir(self.dir)):
+            if name[0] in "_.":                      # _template/ and friends are not upstreams
+                continue
+            if os.path.isfile(os.path.join(self.dir, name, "upstream.yaml")):
+                self.upstreams[name] = Upstream(self, name)
+
+    def schema(self, which):
+        if which not in self._schemas:
+            p = os.path.join(self.schema_dir, which + ".json") if self.schema_dir else None
+            self._schemas[which] = json.load(open(p)) if p and os.path.isfile(p) else None
+        return self._schemas[which]
+
+    def validate(self, obj, which, where):
+        """-> list of problem strings."""
+        sch = self.schema(which)
+        errs = []
+        if sch is not None and jsonschema is not None:
+            for e in sorted(jsonschema.Draft202012Validator(sch).iter_errors(obj), key=lambda e: list(map(str, e.path))):
+                errs.append("%s: %s%s" % (where, "/".join(map(str, e.path)) + ": " if e.path else "", e.message[:200]))
+            return errs
+        need = {"upstream": ("name", "version", "trees"), "upstream-patch": ("id", "slug", "title", "why", "kind")}[which]
+        errs += ["%s: missing %s" % (where, k) for k in need if k not in obj]
+        if which == "upstream-patch" and obj.get("kind") not in KINDS:
+            errs.append("%s: kind must be one of %s" % (where, ", ".join(KINDS)))
+        return errs
+
+
+class Tree:
+    def __init__(self, up, spec):
+        self.up, self.spec = up, spec
+        self.id = spec["id"]
+        self.kind = spec.get("kind", "mirror")
+        self.exclude = list(spec.get("exclude", []))
+        r = spec.get("root")
+        self.root = None if not r else (r if os.path.isabs(r) else os.path.join(up.reg.root, r))
+        self.override = None
+
+    def present(self):
+        d = self.override or self.root
+        return bool(d) and os.path.isdir(d)
+
+    def dir(self):
+        return self.override or self.root
+
+    def manifest_files(self):
+        """The recorded baseline {path: sha256}, or None when this tree has no manifest."""
+        m = self.spec.get("manifest")
+        if not m:
+            return None
+        p = m if os.path.isabs(m) else os.path.join(self.up.reg.root, m)
+        if not os.path.isfile(p):
+            raise Config("tree %s: manifest %s is missing" % (self.id, m))
+        obj = json.load(open(p))
+        files = obj.get("sha256", obj.get("files"))
+        if not isinstance(files, dict):
+            raise Config("tree %s: manifest %s has no sha256/files mapping" % (self.id, m))
+        return {k: v for k, v in files.items() if not any(fnmatch.fnmatch(k, g) for g in self.exclude)}
+
+    def actual_files(self):
+        return walk_files(self.dir(), self.exclude) if self.present() else None
+
+    def baseline(self):
+        return self.manifest_files() or self.actual_files()
+
+
+class Patch:
+    def __init__(self, up, path, obj):
+        self.up, self.path, self.obj = up, path, obj
+        self.id = str(obj.get("id", ""))
+        self.ref = "%s/%s" % (up.name, self.id)
+        self.kind = obj.get("kind")
+        self.status = obj.get("status", "active")
+        self.title = obj.get("title", "")
+
+    @property
+    def active(self):
+        return self.status == "active"
+
+    def tree_id(self):
+        return self.obj.get("tree") or self.up.default_tree_id()
+
+    def targets(self):
+        return self.obj.get("targets") or []
+
+    def anchors(self):
+        return self.obj.get("anchors") or []
+
+    def diff_path(self):
+        d = self.obj.get("diff")
+        return os.path.join(os.path.dirname(self.path), d) if d else None
+
+
+class Upstream:
+    def __init__(self, reg, name):
+        self.reg, self.name = reg, name
+        self.dir = os.path.join(reg.dir, name)
+        self.meta = load_yaml(os.path.join(self.dir, "upstream.yaml"))
+        self.problems = reg.validate(self.meta, "upstream", "%s/upstream.yaml" % name)
+        if self.meta.get("name") not in (None, name):
+            self.problems.append("%s/upstream.yaml: name %r does not match its folder" % (name, self.meta.get("name")))
+        self.trees = {}
+        for t in self.meta.get("trees") or []:
+            if isinstance(t, dict) and "id" in t:
+                self.trees[t["id"]] = Tree(self, t)
+        self.patches = []
+        pd = os.path.join(self.dir, "patches")
+        for fn in sorted(os.listdir(pd)) if os.path.isdir(pd) else []:
+            if not fn.endswith(".yaml"):
+                continue
+            p = os.path.join(pd, fn)
+            try:
+                obj = load_yaml(p)
+            except Config as e:
+                self.problems.append(str(e))
+                continue
+            where = "%s/patches/%s" % (name, fn)
+            self.problems += reg.validate(obj, "upstream-patch", where)
+            m = re.match(r"^(\d{4})-([a-z0-9][a-z0-9-]*)\.yaml$", fn)
+            if not m:
+                self.problems.append("%s: file name must be NNNN-slug.yaml" % where)
+            elif (str(obj.get("id")), obj.get("slug")) != (m.group(1), m.group(2)):
+                self.problems.append("%s: id/slug (%s/%s) do not match the file name" % (where, obj.get("id"), obj.get("slug")))
+            self.patches.append(Patch(self, p, obj))
+        ids = [p.id for p in self.patches]
+        for i in sorted(set(x for x in ids if ids.count(x) > 1)):
+            self.problems.append("%s: duplicate patch id %s" % (name, i))
+
+    def default_tree_id(self):
+        for t in self.trees.values():
+            if t.kind != "package":
+                return t.id
+        return next(iter(self.trees), None)
+
+    def probe_binary(self, override=None):
+        b = override or self.meta.get("probe_binary")
+        return b if b and os.path.isfile(b) else None
+
+
+# ---------------------------------------------------------------------------------------------------- evaluation
+def read_text(path):
+    return open(path, "rb").read().decode("utf8", "replace")
+
+
+def anchor_results(patch, names, reader):
+    """[(description, ok, detail)] for the anchors of PATCH. NAMES = the tree's file names, READER(name) -> text."""
+    out = []
+    for a in patch.anchors():
+        pat = a.get("file", "")
+        files = match_files(pat, names)
+        desc = "%s in %s" % (("regex %r" % a["regex"]) if "regex" in a else ("literal %r" % a.get("literal")), pat)
+        if not files:
+            out.append((desc, False, "no file matches %s" % pat))
+            continue
+        n = 0
+        try:
+            rx = re.compile(a["regex"]) if "regex" in a else None
+        except re.error as e:
+            out.append((desc, False, "bad regex: %s" % e))
+            continue
+        for f in files:
+            t = reader(f)
+            n += len(rx.findall(t)) if rx else t.count(a.get("literal", ""))
+        lo, hi = a.get("min", 1), a.get("max")
+        ok = n >= lo and (hi is None or n <= hi)
+        out.append((desc, ok, "found %d (need >= %d%s)" % (n, lo, "" if hi is None else ", <= %d" % hi)))
+    return out
+
+
+def diff_files(diff_text, strip):
+    """Files a unified diff touches: [(path after -p<strip>, is_new_file)]."""
+    out, old = [], None
+    for ln in diff_text.split("\n"):
+        if ln.startswith("--- "):
+            old = ln[4:].split("\t")[0].strip()
+        elif ln.startswith("+++ ") and old is not None:
+            new = ln[4:].split("\t")[0].strip()
+            tgt = new if new != "/dev/null" else old
+            parts = tgt.split("/")
+            out.append(("/".join(parts[strip:]), old == "/dev/null"))
+            old = None
+    return out
+
+
+def try_apply(patch, names, tdir):
+    """Apply the patch's diff to the files in a scratch directory. -> (state, detail)
+    state: clean | fuzz | fail | missing | notool."""
+    dp = patch.diff_path()
+    strip = patch.obj.get("strip", 1)
+    text = read_text(dp)
+    touched = diff_files(text, strip)
+    tmp = tempfile.mkdtemp(prefix="upstream-patches-")
+    try:
+        for rel, is_new in touched:
+            if is_new:
+                continue
+            if rel not in names:
+                return "missing", "the diff patches %s, which is not in the tree" % rel
+            dst = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(os.path.join(tdir, rel), dst)
+        if shutil.which("git"):
+            r = subprocess.run(["git", "apply", "--check", "-p%d" % strip, os.path.abspath(dp)], cwd=tmp, capture_output=True, text=True)
+            if r.returncode == 0:
+                return "clean", "git apply --check passed"
+        if shutil.which("patch"):
+            r = subprocess.run(["patch", "-p%d" % strip, "--dry-run", "--fuzz=2", "-i", os.path.abspath(dp)], cwd=tmp, capture_output=True, text=True)
+            out = (r.stdout + r.stderr)
+            if r.returncode == 0:
+                return "fuzz", "applies only with offset/fuzz: " + "; ".join(l.strip() for l in out.splitlines() if "Hunk" in l)[:300]
+            bad = [l.strip() for l in out.splitlines() if "FAILED" in l or "failed" in l or "malformed" in l]
+            return "fail", "; ".join(bad)[:400] or out.strip()[:400]
+        return "notool", "neither git nor patch is available"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_probe(pr, binary, root):
+    """-> (state, detail); state: ok | fail | skip | manual."""
+    k = pr.get("kind")
+    if k == "manual":
+        return "manual", pr.get("instruction", "verify by hand")
+    if k == "command":
+        argv = [a.replace("{binary}", binary or "") for a in pr.get("argv", [])]
+        if any("{binary}" in a for a in pr.get("argv", [])) and not binary:
+            return "skip", "no binary to probe"
+        if not argv or not (os.path.isfile(argv[0]) or shutil.which(argv[0])):
+            return "skip", "%s not found" % (argv[0] if argv else "(empty argv)")
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=pr.get("timeout", 30), cwd=tempfile.gettempdir())
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return "fail", "could not run %s: %s" % (argv[0], e)
+        out = r.stdout + "\n" + r.stderr
+        return _probe_text(pr, out, " ".join(argv))
+    if k in ("binary-contains", "file-contains"):
+        f = pr.get("file", "{binary}").replace("{binary}", binary or "")
+        if "{binary}" in pr.get("file", "{binary}") and not binary:
+            return "skip", "no binary to probe"
+        if not os.path.isabs(f):
+            f = os.path.join(root, f)
+        if not os.path.isfile(f):
+            return "skip", "%s not found" % f
+        data = open(f, "rb").read()
+        want = pr.get("contains_all") or [pr["contains"]]
+        miss = [w for w in want if w.encode() not in data]
+        return ("fail", "%s lacks %s" % (f, ", ".join(map(repr, miss)))) if miss else ("ok", "%s has all %d string(s)" % (f, len(want)))
+    return "fail", "unknown probe kind %r" % k
+
+
+def _probe_text(pr, text, what):
+    want = pr.get("contains_all") or ([pr["contains"]] if "contains" in pr else [])
+    miss = [w for w in want if w not in text]
+    if miss:
+        return "fail", "`%s` output lacks %s" % (what, ", ".join(map(repr, miss)))
+    if "regex" in pr and not re.search(pr["regex"], text, re.M):
+        return "fail", "`%s` output does not match %r" % (what, pr["regex"])
+    return "ok", "`%s` output matches" % what
+
+
+# A patch result: dict(ref, kind, status, title, verdict, problems[], notes[], checks[])
+#   verdict: ok | drift | unchecked | skipped (superseded/obsolete)
+def evaluate(up, patch, mode, tree_files=None, binary=None, probes=True):
+    """Evaluate one patch against the CURRENT tree (mode 'check') or against NEW files (mode 'rebase').
+    TREE_FILES: {name: sha256} of the files to evaluate against (None = read the tree on disk)."""
+    r = {"ref": patch.ref, "kind": patch.kind, "status": patch.status, "title": patch.title, "problems": [], "notes": [],
+         "unchecked": [], "targets": []}
+    if not patch.active:
+        r["verdict"] = "skipped"
+        return r
+    tree = up.trees.get(patch.tree_id())
+    if patch.kind in ("source-diff", "runtime-adapter") and tree is None:
+        r["problems"].append("tree %r is not declared in upstream.yaml" % patch.tree_id())
+    # -- the diff file itself
+    if patch.kind == "source-diff":
+        dp = patch.diff_path()
+        if not dp or not os.path.isfile(dp):
+            r["problems"].append("diff file %s is missing" % patch.obj.get("diff"))
+        else:
+            tf = {t["file"] for t in patch.targets() if "file" in t}
+            df = {f for f, new in diff_files(read_text(dp), patch.obj.get("strip", 1)) if not new}
+            if tf != df:
+                r["problems"].append("the diff touches %s but the record's targets are %s" % (sorted(df), sorted(tf)))
+    # -- tree-dependent checks
+    names, tdir = None, None
+    if tree is not None and tree.kind != "package":
+        if tree_files is not None:
+            tdir = tree_files["__dir__"]
+            names = {k: v for k, v in tree_files.items() if k != "__dir__"}
+        elif tree.present():
+            tdir, names = tree.dir(), tree.actual_files()
+    reader = (lambda rel: open(os.path.join(tdir, rel), "rb").read().decode("utf8", "replace")) if tdir else None
+    tree_ok = names is not None
+    needs_tree = patch.kind in ("source-diff", "runtime-adapter")
+    verified = 0
+    if needs_tree and not tree_ok:
+        r["unchecked"].append("tree %s is not present here (pass --tree-dir %s=DIR to check it)" % (patch.tree_id(), patch.tree_id()))
+    if tree_ok:
+        verified += 1
+        for t in patch.targets():
+            if "file" in t:
+                have = names.get(t["file"])
+                want = t.get("upstream_sha256")
+                want = None if want is None else str(want)
+                if have is None:
+                    r["targets"].append((t["file"], "removed"))
+                    r["problems"].append("target %s is not in the tree" % t["file"])
+                elif want is None:
+                    r["targets"].append((t["file"], "unpinned"))
+                    r["notes"].append("target %s has no upstream_sha256 yet (baseline pending; `rebase --write` fills it)" % t["file"])
+                elif have != want:
+                    r["targets"].append((t["file"], "changed"))
+                    if mode == "check":
+                        r["problems"].append("target %s hash %s... != recorded %s..." % (t["file"], have[:12], want[:12]))
+                else:
+                    r["targets"].append((t["file"], "unchanged"))
+            else:
+                hits = match_files(t["glob"], names)
+                r["targets"].append((t["glob"], "matched %d" % len(hits) if hits else "removed"))
+                if not hits:
+                    r["problems"].append("glob target %s matches no file" % t["glob"])
+        for desc, ok, detail in anchor_results(patch, names, reader):
+            if not ok:
+                r["problems"].append("anchor missing: %s (%s)" % (desc, detail))
+        if patch.kind == "source-diff" and patch.diff_path() and os.path.isfile(patch.diff_path()):
+            st, detail = try_apply(patch, names, tdir)
+            r["apply"] = st
+            if st in ("fail", "missing"):
+                r["problems"].append("diff does not apply: %s" % detail)
+            elif st == "fuzz":
+                r["notes"].append("diff applies only with fuzz/offset (regenerate it): %s" % detail)
+                r["fuzz"] = True
+            elif st == "notool":
+                r["unchecked"].append(detail)
+    # -- the implementing code (current repo, both modes: it is OUR code)
+    if patch.obj.get("implementation"):
+        impl = patch.obj.get("implementation") or {}
+        f = impl.get("file")
+        fp = os.path.join(up.reg.root, f) if f else None
+        if not fp or not os.path.isfile(fp):
+            r["problems"].append("implementation file %s is missing" % f)
+        else:
+            txt = read_text(fp)
+            marker = "upstream-patch: " + patch.ref
+            if not any(patch.ref in re.split(r"\s*,\s*", m) for m in MARKER_RE.findall(txt)):
+                r["problems"].append("no `%s` marker in %s" % (marker, f))
+            for s in impl.get("symbols", []):
+                if s not in txt:
+                    r["problems"].append("implementation symbol %r not found in %s" % (s, f))
+    # -- probes
+    if patch.kind == "behaviour-dependency" and not patch.obj.get("probes"):
+        r["problems"].append("a behaviour-dependency record needs probes")
+    for pr in patch.obj.get("probes") or []:
+        st, detail = run_probe(pr, binary, up.reg.root) if probes else ("skip", "probes not run")
+        if st == "fail":
+            r["problems"].append("probe failed: " + detail)
+        elif st == "ok":
+            verified += 1
+        else:
+            r["unchecked"].append(("manual: " if st == "manual" else "skipped: ") + detail)
+    if r["problems"]:
+        r["verdict"] = "drift"
+    else:
+        r["verdict"] = "ok" if verified else "unchecked"
+    return r
+
+
+def scan_markers(reg, upstreams):
+    """{ref: [(file, line)]} for every marker in the files named by marker_scan (and every implementation file)."""
+    globs, files = set(), set()
+    for up in upstreams:
+        globs.update(up.meta.get("marker_scan") or [])
+        for p in up.patches:
+            f = (p.obj.get("implementation") or {}).get("file")
+            if f:
+                files.add(f)
+    for g in globs:
+        for f in _glob.glob(os.path.join(reg.root, g), recursive=True):
+            if os.path.isfile(f):
+                files.add(os.path.relpath(f, reg.root))
+    found = {}
+    for rel in sorted(files):
+        fp = os.path.join(reg.root, rel)
+        if not os.path.isfile(fp):
+            continue
+        try:
+            lines = read_text(fp).split("\n")
+        except OSError:
+            continue
+        for i, ln in enumerate(lines, 1):
+            for m in MARKER_RE.finditer(ln):
+                for ref in re.split(r"\s*,\s*", m.group(1)):
+                    found.setdefault(ref, []).append((rel, i))
+    return found
+
+
+def check_pins(up):
+    out = []
+    ver = str(up.meta.get("version"))
+    for pin in up.meta.get("pins") or []:
+        f = pin["file"]
+        fp = f if os.path.isabs(f) else os.path.join(up.reg.root, f)
+        if not os.path.isfile(fp):
+            out.append("pin file %s is missing" % f)
+            continue
+        txt = read_text(fp)
+        if pin.get("regex"):
+            m = re.search(pin["regex"], txt, re.M)
+            if not m:
+                out.append("pin %s: pattern %r not found" % (f, pin["regex"]))
+            elif m.group(1) != ver:
+                out.append("pin %s says %s but upstream.yaml says %s" % (f, m.group(1), ver))
+        if pin.get("artifacts"):
+            for a in up.meta.get("artifacts") or []:
+                if a["sha256"] not in txt:
+                    out.append("pin %s lacks the sha256 of %s" % (f, a["name"]))
+    return out
+
+
+def check_mirror(up):
+    """A mirror must hold exactly its manifest's files, unmodified."""
+    out = []
+    for t in up.trees.values():
+        if t.kind != "mirror" or not t.present():
+            continue
+        man = t.manifest_files()
+        if man is None:
+            continue
+        act = t.actual_files()
+        for k in sorted(set(man) | set(act)):
+            if k not in act:
+                out.append("mirror %s: %s is in the manifest but missing" % (t.id, k))
+            elif k not in man:
+                out.append("mirror %s: %s is not in the manifest" % (t.id, k))
+            elif act[k] != man[k]:
+                out.append("mirror %s: %s was MODIFIED (hash differs from the manifest); upstream files are kept unmodified" % (t.id, k))
+    return out
+
+
+def run_check(reg, names, tree_dirs, binary, strict, probes=True):
+    ups = [reg.upstreams[n] for n in names]
+    markers = scan_markers(reg, list(reg.upstreams.values()))
+    report = {"upstreams": {}, "global": []}
+    for up in ups:
+        for tid, d in tree_dirs.items():
+            if tid in up.trees:
+                up.trees[tid].override = d
+        u = {"version": str(up.meta.get("version")), "config": list(up.problems), "pins": check_pins(up), "mirror": check_mirror(up),
+             "patches": [], "markers": []}
+        b = up.probe_binary(binary)
+        for p in up.patches:
+            u["patches"].append(evaluate(up, p, "check", binary=b, probes=probes))
+        refs = {p.ref: p for p in up.patches}
+        for ref, locs in sorted(markers.items()):
+            if ref.split("/")[0] != up.name:
+                continue
+            if ref not in refs:
+                u["markers"].append("marker %s at %s:%d resolves to no record" % (ref, locs[0][0], locs[0][1]))
+        for p in up.patches:
+            if p.obj.get("implementation") and p.active and p.ref not in markers:
+                u["markers"].append("record %s has no marker in %s" % (p.ref, ", ".join(sorted({(p.obj.get('implementation') or {}).get('file', '?')}))))
+        report["upstreams"][up.name] = u
+    if len(ups) == len(reg.upstreams):
+        for ref, locs in sorted(markers.items()):
+            if ref.split("/")[0] not in reg.upstreams:
+                report["global"].append("marker %s at %s:%d names an upstream that is not in the registry" % (ref, locs[0][0], locs[0][1]))
+    bad = bool(report["global"])
+    for u in report["upstreams"].values():
+        bad = bad or bool(u["config"] or u["pins"] or u["mirror"] or u["markers"]) or any(
+            p["verdict"] == "drift" or (strict and p["verdict"] == "unchecked") for p in u["patches"])
+    report["ok"] = not bad
+    return report
+
+
+def print_check(report, quiet=False):
+    for g in report["global"]:
+        print("DRIFT  " + g)
+    for name, u in report["upstreams"].items():
+        print("== %s %s ==" % (name, u["version"]))
+        for k in ("config", "pins", "mirror", "markers"):
+            for x in u[k]:
+                print("DRIFT  [%s] %s" % (k, x))
+        for p in u["patches"]:
+            tag = {"ok": "ok    ", "drift": "DRIFT ", "unchecked": "unchk ", "skipped": "skip  "}[p["verdict"]]
+            print("%s %-22s %-21s %s" % (tag, p["ref"], p["kind"], p["title"]))
+            for x in p["problems"]:
+                print("         - " + x)
+            if not quiet:
+                for x in p["notes"] + p["unchecked"]:
+                    print("         . " + x)
+    print("RESULT: " + ("OK" if report["ok"] else "DRIFT"))
+
+
+# ---------------------------------------------------------------------------------------------------- rebase
+def classify_files(old, new):
+    c = {"unchanged": [], "changed": [], "added": [], "removed": []}
+    for k in sorted(set(old) | set(new)):
+        if k not in new:
+            c["removed"].append(k)
+        elif k not in old:
+            c["added"].append(k)
+        elif old[k] == new[k]:
+            c["unchanged"].append(k)
+        else:
+            c["changed"].append(k)
+    return c
+
+
+def patch_footprint(patch, names):
+    """Files (of NAMES) the patch depends on: its targets and the files its anchors search."""
+    pats = [t.get("file") or t.get("glob") for t in patch.targets()] + [a.get("file") for a in patch.anchors()]
+    out = set()
+    for pat in pats:
+        if pat:
+            out.update(match_files(pat, names))
+    return out
+
+
+def write_hash(patch, target_file, new_hash):
+    txt = open(patch.path, encoding="utf8").read()
+    rx = re.compile(r"(-\s*file:\s*[\"']?%s[\"']?[ \t]*\n(?:[ \t]+[A-Za-z_]+:[^\n]*\n)*?[ \t]+upstream_sha256:[ \t]*)([\"']?)([0-9a-f]{64}|null|~)([\"']?)" % re.escape(target_file))
+    new, n = rx.subn(lambda m: m.group(1) + (m.group(2) or "") + new_hash + (m.group(4) or ""), txt, count=1)
+    if n:
+        open(patch.path, "w", encoding="utf8").write(new)
+    return bool(n)
+
+
+def run_rebase(reg, up, tree_id, new_dir, binary, write, report_dir):
+    tree = up.trees.get(tree_id or up.default_tree_id())
+    if tree is None:
+        raise Config("unknown tree %r" % tree_id)
+    new_files = None
+    if new_dir:
+        if not os.path.isdir(new_dir):
+            raise Config("--new %s is not a directory" % new_dir)
+        new_files = walk_files(new_dir, tree.exclude)
+        if not new_files:
+            raise Config("--new %s holds no files" % new_dir)
+    old = tree.baseline() if tree.kind != "package" else None
+    if old is None and new_files is not None:
+        old = {}
+    res = {"upstream": up.name, "version_recorded": str(up.meta.get("version")), "tree": tree.id, "new_dir": new_dir,
+           "files": None, "patches": [], "written": [], "ok": True}
+    probe_bin = up.probe_binary(binary)
+    active = [p for p in up.patches if p.active]
+    in_tree = lambda p: p.kind != "behaviour-dependency" and p.tree_id() == tree.id
+    footprints = {}
+    if new_files is not None:
+        cls = classify_files(old or {}, new_files)
+        allnames = set(old or {}) | set(new_files)
+        for p in active:
+            if in_tree(p):
+                for f in patch_footprint(p, allnames):
+                    footprints.setdefault(f, []).append(p.ref)
+        res["files"] = {
+            "counts": {k: len(v) for k, v in cls.items()},
+            "changed_patched": [{"file": f, "patches": footprints[f]} for f in cls["changed"] if f in footprints],
+            "changed_unpatched": [f for f in cls["changed"] if f not in footprints],
+            "added": [{"file": f, "patches": [x for x in footprints.get(f, [])]} for f in cls["added"]],
+            "removed": [{"file": f, "patches": footprints.get(f, [])} for f in cls["removed"]],
+            "unchanged_patched": [{"file": f, "patches": footprints[f]} for f in cls["unchanged"] if f in footprints]}
+    for p in up.patches:
+        if not p.active:
+            res["patches"].append({"ref": p.ref, "kind": p.kind, "title": p.title, "status": p.status, "verdict": "skipped",
+                                   "problems": [], "notes": [], "unchecked": [], "targets": []})
+            continue
+        if in_tree(p):
+            if new_files is None:
+                r = {"ref": p.ref, "kind": p.kind, "title": p.title, "status": p.status, "verdict": "unchecked", "problems": [], "notes": [],
+                     "unchecked": ["no --new directory given"], "targets": []}
+            else:
+                r = evaluate(up, p, "rebase", tree_files=dict(new_files, __dir__=new_dir), binary=probe_bin)
+        else:
+            r = evaluate(up, p, "rebase", binary=probe_bin)
+        res["patches"].append(r)
+        if r["verdict"] == "skipped":
+            continue
+        if r["verdict"] == "drift":
+            r["result"] = "needs-new-patch" if p.kind != "behaviour-dependency" else "dependency-broken"
+        elif r.get("fuzz"):
+            r["result"] = "review"
+        elif any(s == "changed" for _, s in r["targets"]) or any(s == "unpinned" for _, s in r["targets"]):
+            r["result"] = "applies"
+        elif r["verdict"] == "unchecked":
+            r["result"] = "unchecked"
+        else:
+            r["result"] = "carries"
+    res["ok"] = not any(r.get("result") in ("needs-new-patch", "dependency-broken") for r in res["patches"])
+    if write and new_files is not None:
+        by = {p.ref: p for p in up.patches}
+        for r in res["patches"]:
+            if r.get("result") in ("applies", "carries"):
+                p = by[r["ref"]]
+                for t in p.targets():
+                    if "file" in t and t["file"] in new_files and t.get("upstream_sha256") != new_files[t["file"]]:
+                        if write_hash(p, t["file"], new_files[t["file"]]):
+                            res["written"].append("%s %s -> %s" % (p.ref, t["file"], new_files[t["file"]][:12]))
+    if report_dir:
+        os.makedirs(report_dir, exist_ok=True)
+        json.dump(res, open(os.path.join(report_dir, "rebase-report.json"), "w"), indent=1, sort_keys=True)
+        open(os.path.join(report_dir, "rebase-report.json"), "a").write("\n")
+        open(os.path.join(report_dir, "rebase-report.md"), "w", encoding="utf8").write(render_md(res))
+    return res
+
+
+ADVICE = {
+    "carries": "carries forward unchanged",
+    "applies": "target file changed upstream; anchors/diff still apply (hash re-pinned with --write)",
+    "review": "applies only with fuzz: regenerate the diff against the new source",
+    "needs-new-patch": "NEEDS A NEW PATCH",
+    "dependency-broken": "UPSTREAM BEHAVIOUR CHANGED",
+    "unchecked": "not verified here",
+}
+
+
+def render_md(res):
+    L = ["# Upstream rebase report: %s (recorded %s, tree %s)" % (res["upstream"], res["version_recorded"], res["tree"]), ""]
+    L.append("New files from: `%s`" % (res["new_dir"] or "(none: probes only)"))
+    L.append("Result: **%s**" % ("ALL PATCHES HOLD" if res["ok"] else "BROKEN PATCHES: see below"))
+    L += ["", "## Patches", "", "| patch | kind | result | note |", "|---|---|---|---|"]
+    for r in res["patches"]:
+        if r["verdict"] == "skipped":
+            L.append("| %s | %s | skipped (%s) | %s |" % (r["ref"], r["kind"], r["status"], r["title"]))
+        else:
+            L.append("| %s | %s | %s | %s |" % (r["ref"], r["kind"], ADVICE.get(r.get("result"), r.get("result")), r["title"]))
+    for r in res["patches"]:
+        if r.get("result") in ("needs-new-patch", "dependency-broken", "review"):
+            L += ["", "### %s: %s" % (r["ref"], r["title"]), ""]
+            L += ["- " + x for x in r["problems"] + r["notes"]]
+        elif r["unchecked"] and r["verdict"] != "skipped":
+            L += ["", "### %s (unchecked)" % r["ref"], ""] + ["- " + x for x in r["unchecked"]]
+    f = res["files"]
+    if f:
+        c = f["counts"]
+        L += ["", "## Files", "", "unchanged %d, changed %d, added %d, removed %d" % (c["unchanged"], c["changed"], c["added"], c["removed"]), ""]
+        for title, key in (("Changed AND patched/relied on", "changed_patched"), ("Removed upstream", "removed"), ("Added upstream", "added")):
+            if f[key]:
+                L += ["### " + title, ""] + ["- `%s`%s" % (x["file"], (" (" + ", ".join(x["patches"]) + ")") if x["patches"] else "") for x in f[key]] + [""]
+        if f["changed_unpatched"]:
+            L += ["### Changed, not patched (informational)", ""] + ["- `%s`" % x for x in f["changed_unpatched"]] + [""]
+    if res["written"]:
+        L += ["## Re-pinned (--write)", ""] + ["- " + x for x in res["written"]] + [""]
+    L += ["## Next", "", "1. For each NEEDS A NEW PATCH: read the failing anchor/hunk above, adapt our code or diff to the new upstream, update the record's anchors/targets.",
+          "2. `upstream-patches rebase --write` again, then `upstream-patches check`.", ""]
+    return "\n".join(L)
+
+
+def print_rebase(res):
+    print("== rebase %s: recorded %s, tree %s, new files %s ==" % (res["upstream"], res["version_recorded"], res["tree"], res["new_dir"] or "(none)"))
+    if res["files"]:
+        c = res["files"]["counts"]
+        print("files: unchanged %d  changed %d  added %d  removed %d" % (c["unchanged"], c["changed"], c["added"], c["removed"]))
+        for k in ("changed_patched", "removed"):
+            for x in res["files"][k]:
+                print("  %-16s %s %s" % (k.replace("_", " "), x["file"], x["patches"]))
+    for r in res["patches"]:
+        if r["verdict"] == "skipped":
+            continue
+        print("%-16s %-22s %s" % (r.get("result", "?"), r["ref"], r["title"]))
+        for x in r["problems"] + (r["notes"] if r.get("result") == "review" else []):
+            print("      - " + x)
+    for w in res["written"]:
+        print("re-pinned " + w)
+    print("RESULT: " + ("OK" if res["ok"] else "BROKEN PATCHES"))
+
+
+# ---------------------------------------------------------------------------------------------------- cli
+def find_root(arg):
+    if arg:
+        return os.path.abspath(arg)
+    d = os.getcwd()
+    while True:
+        if os.path.isdir(os.path.join(d, "upstream")):
+            return d
+        if os.path.dirname(d) == d:
+            raise Config("no upstream/ registry found above %s (use --root)" % os.getcwd())
+        d = os.path.dirname(d)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="upstream-patches", description=__doc__ and "Track our changes to vendored upstream code.")
+    ap.add_argument("--root", help="project root (default: nearest parent holding upstream/)")
+    ap.add_argument("--registry", help="registry directory (default: <root>/upstream)")
+    ap.add_argument("--schema-dir", help="directory with upstream.json and upstream-patch.json")
+    sub = ap.add_subparsers(dest="verb", required=True)
+    for v in ("check", "status"):
+        s = sub.add_parser(v)
+        s.add_argument("--upstream", action="append")
+        s.add_argument("--tree-dir", action="append", default=[], metavar="ID=DIR", help="where an external-source tree is on disk")
+        s.add_argument("--binary", help="binary to run behaviour probes against (default: the upstream's probe_binary)")
+        s.add_argument("--strict", action="store_true", help="unchecked patches / skipped probes fail too")
+        s.add_argument("--no-probes", action="store_true")
+        s.add_argument("--json", action="store_true")
+        s.add_argument("--quiet", action="store_true")
+    s = sub.add_parser("rebase")
+    s.add_argument("--upstream", required=True)
+    s.add_argument("--tree")
+    s.add_argument("--new", help="directory of the NEW upstream files for the tree")
+    s.add_argument("--binary", help="the NEW binary to probe")
+    s.add_argument("--write", action="store_true", help="re-pin upstream_sha256 of the patches that still apply")
+    s.add_argument("--report-dir", help="default: <registry>/<upstream>")
+    s.add_argument("--no-report", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("selfcheck")
+    s.add_argument("--against", help="another copy of this tool: its body must be identical")
+    s.add_argument("--stamp", action="store_true", help="(maintainers) rewrite BORROWED_BODY_SHA256 in this file's header")
+    a = ap.parse_args(argv)
+    try:
+        if a.verb == "selfcheck":
+            me = os.path.abspath(__file__)
+            if a.stamp:
+                txt = open(me, encoding="utf8").read()
+                txt = re.sub(r"(?m)^(# BORROWED_BODY_SHA256: )\S+$", lambda m: m.group(1) + body_sha256(me), txt, count=1)
+                open(me, "w", encoding="utf8").write(txt)
+            got, want = body_sha256(me), header_field(me, "BORROWED_BODY_SHA256")
+            print("body sha256 %s (header: %s)" % (got, want))
+            bad = want != got
+            if a.against:
+                other = body_sha256(a.against)
+                print("%s body sha256 %s" % (a.against, other))
+                bad = bad or other != got
+            print("RESULT: " + ("DRIFT" if bad else "OK"))
+            return 1 if bad else 0
+        reg = Registry(find_root(a.root), a.registry, a.schema_dir)
+        if a.verb in ("check", "status"):
+            names = a.upstream or sorted(reg.upstreams)
+            for n in names:
+                if n not in reg.upstreams:
+                    raise Config("unknown upstream %r (have: %s)" % (n, ", ".join(sorted(reg.upstreams))))
+            tdirs = {}
+            for kv in a.tree_dir:
+                k, _, v = kv.partition("=")
+                if not v:
+                    raise Config("--tree-dir wants ID=DIR")
+                tdirs[k] = os.path.abspath(v)
+            rep = run_check(reg, names, tdirs, a.binary, a.strict, probes=not a.no_probes)
+            if a.json:
+                print(json.dumps(rep, indent=1, sort_keys=True, default=list))
+            else:
+                print_check(rep, quiet=a.quiet or a.verb == "status")
+            return 0 if (rep["ok"] or a.verb == "status") else 1
+        if a.upstream not in reg.upstreams:
+            raise Config("unknown upstream %r" % a.upstream)
+        up = reg.upstreams[a.upstream]
+        res = run_rebase(reg, up, a.tree, a.new, a.binary, a.write, None if a.no_report else (a.report_dir or up.dir))
+        print(json.dumps(res, indent=1, sort_keys=True, default=list)) if a.json else print_rebase(res)
+        return 0 if res["ok"] else 1
+    except Config as e:
+        print("upstream-patches: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

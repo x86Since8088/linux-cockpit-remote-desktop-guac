@@ -434,6 +434,9 @@ fit its existing rights: linger and the password-file ACL are the same calls as 
   `--rebuild` redoes only the shell after editing `selkies/selkies-shell.js`), then bump `PINNED_VERSION` in the broker
   and the hashes in `deploy.sh`. `tests/js/selkies_shell.test.js` fails if the inlined shell, its CSP hash or any file hash
   drifts, or if the client's import graph stops being resolvable by the shell.
+  **Our changes to Selkies are catalogued and checked** (`upstream/selkies/`, `scripts/upstream-patches check|rebase`): the refresh
+  stops while a run-time adapter's anchors or a server dependency is broken by the new release. Full procedure for a bump:
+  `docs/UPSTREAM-PATCHES.md`.
 
 ## Install
 
@@ -571,7 +574,7 @@ overlay and the page shows "Click to capture the mouse for this app". It is a he
 Guacamole cannot see remote grabs: only the manual button.
 
 
-## Keyboard focus after Special keys / Fullscreen (1.19.3)
+## Keyboard focus after Special keys / Fullscreen (1.20.1)
 
 The Selkies client reads the keyboard inside its sandboxed frame (`#selkies-frame`). The pop-out's Special keys and Fullscreen toggles therefore hand the focus
 back to that frame (`focusStream()`), not to the parent's `#display` (a plain div that cannot take focus: the keys stayed on the button). Ctrl+C and Ctrl+V

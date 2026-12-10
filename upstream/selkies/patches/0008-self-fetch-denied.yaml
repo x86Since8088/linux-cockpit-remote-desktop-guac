@@ -1,0 +1,25 @@
+# edy-rdp:schema upstream-patch
+id: "0008"
+slug: self-fetch-denied
+title: "Fail the client's known-refused self requests locally"
+why: >-
+  The package CSP (connect-src blob: data:) refuses every network fetch and each refusal is a console error. The
+  client's title lookup (manifest.json), its "page updated" HEAD probe of its own URL and its pre-reconnect
+  /api/websockets probe are known to be refused and harmless, so fetch() rejects them locally. /api/status is
+  deliberately left alone. Depends on those requests existing and tolerating failure.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["selfFetchDenied", "nativeFetch"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    regex: "fetch\\(`manifest\\.json`\\)"
+    note: "the title lookup"
+  - file: "selkies-core.js"
+    literal: "/api/websockets"
+    note: "the reconnect probe"

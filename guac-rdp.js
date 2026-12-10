@@ -1459,7 +1459,7 @@
     var seatMenu = null;
     // TESTHOOK:FOCUSSTREAM:BEGIN
     // Selkies: the keyboard must land in the sandboxed frame (the client listens there); the parent's #display is a plain div
-    // that cannot take focus, so $("display").focus() alone leaves the key on the button that was just clicked (see 1.19.3).
+    // that cannot take focus, so $("display").focus() alone leaves the key on the button that was just clicked (see 1.20.1).
     function focusStream() {
         var f = document.getElementById("selkies-frame");
         try { if (f && f.focus) { f.focus(); return; } } catch (e) { /* no frame */ }
@@ -3913,7 +3913,7 @@
         {
             name: "gnome-remote-desktop patch integrity",
             // Live equivalent of install.sh --verify's own check 3
-            // (patches/README.md): the 3390 greeter handover needs a hand-
+            // (upstream/gnome-remote-desktop/README.md): the 3390 greeter handover needs a hand-
             // rebuilt daemon installed OVER the stock package path, protected
             // only by an apt hold -- an upgrade that gets through (a forced
             // reinstall, an OS version bump, the hold being lifted) silently
@@ -3934,10 +3934,10 @@
                     var state = (/^STATE=(.*)$/m.exec(out) || [])[1];
                     if (state === "no-backup")
                         return { status: "skip", detail: "no .orig-edt1 stock backup on this host -- " +
-                                 "the handover patch was never applied here (patches/README.md)" };
+                                 "the handover patch was never applied here (upstream/gnome-remote-desktop/README.md)" };
                     if (state === "stock")
                         return { status: "fail", detail: "daemon is STOCK -- the 3390 greeter handover " +
-                                 "will fail; re-apply patches/grd-handover-method-call.patch (see patches/README.md)" };
+                                 "will fail; re-apply upstream/gnome-remote-desktop/patches/0001-handover-method-call.patch (see upstream/gnome-remote-desktop/README.md)" };
                     if (aptmark === "yes" && held !== "yes")
                         return { status: "fail", detail: "daemon is patched but gnome-remote-desktop is " +
                                  "NOT apt-mark held -- the next upgrade will silently revert it" };

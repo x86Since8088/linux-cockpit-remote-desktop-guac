@@ -242,6 +242,7 @@ case "$phase" in
           *) WM=selkies ;;
         esac
         export EDY_RDP_SELKIES_APP_WM="$WM"
+        # upstream-patch: selkies/0021
         sess=(--session "${EDY_RDP_SELKIES_APP_EXEC:-${0%/*}/edy-rdp-selkies-app-exec} $app" '--desktop=false|locked' --session-switch=false --app-restart=false)
         if [[ "$WM" == selkies ]]; then sess+=(--wm '--wm-maximize=true|locked'); fi
     elif [[ "$SESSION" == desktop ]]; then sess=(--desktop); else sess=(--session "$SESSION"); fi
@@ -264,6 +265,7 @@ case "$phase" in
             fi
         fi
     fi
+    # upstream-patch: selkies/0020, selkies/0022
     exec "$BIN" session --host "${sess[@]}" \
       --mode=websockets --enable-dual-mode=false \
       --use-cpu=true --encoder=h264enc \
