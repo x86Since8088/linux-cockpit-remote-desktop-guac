@@ -571,6 +571,14 @@ overlay and the page shows "Click to capture the mouse for this app". It is a he
 Guacamole cannot see remote grabs: only the manual button.
 
 
+## Keyboard focus after Special keys / Fullscreen (1.19.3)
+
+The Selkies client reads the keyboard inside its sandboxed frame (`#selkies-frame`). The pop-out's Special keys and Fullscreen toggles therefore hand the focus
+back to that frame (`focusStream()`), not to the parent's `#display` (a plain div that cannot take focus: the keys stayed on the button). Ctrl+C and Ctrl+V
+are plain keystrokes to the session; the REMOTE application does the copy or paste (the browser-clipboard sync is a separate follow-up). Upstream anchors this
+relies on: the client's keyboard handlers are on its `window`, `overlayInput` exists once the server sends `MODE websockets`, and the Ctrl+V clipboard hold
+(`__selkiesClipReplay`) replays the key when the clipboard read fails.
+
 ## Pop-out menu (1.19.0)
 
 The pop-out's control bar (`#seatbar`: Session..., Fullscreen, Capture mouse, special keys, clipboard, Logs, NumLock, Add monitor, the physical-monitor picker)
