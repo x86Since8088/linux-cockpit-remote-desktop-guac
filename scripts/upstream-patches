@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
 # BORROWED_FROM: x86Since8088/ai-orchestrator project-patterns/upstream-patch-queue/files/scripts/upstream-patches
-# BORROWED_BODY_SHA256: 5cd23ad9a6253fdd64997234c4987de7a203aa7e31764b2e9e2ef27a75bcf400
+# BORROWED_BODY_SHA256: b86e518a6233f028ebad1efbc27685cfb292660d434b0e635930e12a51f59820
 # ---- end provenance (the hash covers every line below this one; `selfcheck` verifies it) ----
 #
 # upstream-patches -- keep the changes we make to someone else's code SEPARATE from it, so that when the
@@ -656,8 +656,8 @@ def patch_footprint(patch, names):
 
 def write_hash(patch, target_file, new_hash):
     txt = open(patch.path, encoding="utf8").read()
-    rx = re.compile(r"(-\s*file:\s*[\"']?%s[\"']?[ \t]*\n(?:[ \t]+[A-Za-z_]+:[^\n]*\n)*?[ \t]+upstream_sha256:[ \t]*)([0-9a-f]{64}|null|~)" % re.escape(target_file))
-    new, n = rx.subn(lambda m: m.group(1) + new_hash, txt, count=1)
+    rx = re.compile(r"(-\s*file:\s*[\"']?%s[\"']?[ \t]*\n(?:[ \t]+[A-Za-z_]+:[^\n]*\n)*?[ \t]+upstream_sha256:[ \t]*)([\"']?)([0-9a-f]{64}|null|~)([\"']?)" % re.escape(target_file))
+    new, n = rx.subn(lambda m: m.group(1) + (m.group(2) or "") + new_hash + (m.group(4) or ""), txt, count=1)
     if n:
         open(patch.path, "w", encoding="utf8").write(new)
     return bool(n)

@@ -432,6 +432,14 @@ class RebaseTests(Base):
         self.assertEqual(rc, 0, out)
         self.assertIn(sha(A_JS), self.f.r(p))
 
+    def test_write_keeps_a_quoted_hash_quoted(self):
+        p = "upstream/fixture/patches/0001-adapter.yaml"
+        self.f.w(p, self.f.r(p).replace("upstream_sha256: " + sha(A_JS), 'upstream_sha256: "%s"' % sha(A_JS)))
+        changed = A_JS + "// n\n"
+        rc, out = self.rebase(self.f.new_tree(**{"a.js": changed}), "--write")
+        self.assertEqual(rc, 0, out)
+        self.assertIn('upstream_sha256: "%s"' % sha(changed), self.f.r(p))
+
     def test_source_diff_classes(self):
         def go(new_d_c):
             d = tempfile.mkdtemp(prefix="upsrc-")
