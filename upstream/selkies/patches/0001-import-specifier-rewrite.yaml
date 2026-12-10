@@ -1,0 +1,23 @@
+# edy-rdp:schema upstream-patch
+id: "0001"
+slug: import-specifier-rewrite
+title: "Rewrite the client modules' relative imports to blob: URLs"
+why: >-
+  The sandboxed frame cannot fetch subresources (cockpit-ws CORP + CSP script-src has only the shell hash and
+  blob:), so every client module is loaded from a blob: URL and its `from "./x.js"` / `import("./x.js")`
+  specifiers are rewritten to the blob: URL of the dependency, dependencies first. Depends on the bundler
+  emitting plain relative specifiers (not import maps, not dynamic computed paths) and on the module graph being
+  acyclic.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["IMPORT_RE", "depsOf", "order", "rewrite"]
+targets:
+  - glob: "assets/*.js"
+anchors:
+  - file: "assets/*.js"
+    regex: "from\\s*[\"`\\']\\./[^\"`\\'\\n]+[\"`\\']"
+    min: 5
+    note: "the bundle chunks import each other with plain relative `from\"./chunk.js\"` specifiers"

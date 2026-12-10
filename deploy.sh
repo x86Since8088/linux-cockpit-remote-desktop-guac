@@ -437,6 +437,7 @@ ensure_shadow_group() {
 # (selkies/edy-rdp-selkies-client-refresh.py) -- the broker refuses a client/server mismatch.
 # No pip: the package carries its own interpreter-free executable.
 # ---------------------------------------------------------------------------
+# upstream-patch: selkies/0025
 SELKIES_VERSION=2.3.0
 SELKIES_URL_BASE="https://github.com/selkies-project/selkies/releases/download/$SELKIES_VERSION"
 declare -A SELKIES_SHA256=(
@@ -611,7 +612,7 @@ copy_declared_payload_into() {
         find "$SRC/extensions/allowlockedremotedesktop@kamens.us" -maxdepth 1 -type f \
              -exec install -m 0644 -- {} "$dst/extensions/allowlockedremotedesktop@kamens.us/" \;
     fi
-    # NOT shipped: .git/, docs/, img/, patches/, pod/, relay/test_*.py, tests/,
+    # NOT shipped: .git/, docs/, img/, upstream/, scripts/, pod/, relay/test_*.py, tests/,
     # run_tests.sh, deploy.sh itself, CHANGELOG.md, README.md, any .env.
     # README.md in particular must not ship: it quotes the development root, and
     # `grep -rl <dev root> /opt/cockpit-guac-rdp` has to return nothing for the

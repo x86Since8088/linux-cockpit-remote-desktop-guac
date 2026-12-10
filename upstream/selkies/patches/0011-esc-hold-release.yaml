@@ -1,0 +1,21 @@
+# edy-rdp:schema upstream-patch
+id: "0011"
+slug: esc-hold-release
+title: "Release the captured mouse on a long Escape press"
+why: >-
+  While the pointer is locked the browser (or Keyboard Lock) may deliver Esc to the page: a short press is left
+  alone (the client passes it to the remote), a hold of 1.5 s releases the lock. Depends on the client
+  forwarding the Escape key to the remote (XK_Escape) so a short press stays a normal key.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["createEscHold", "esc"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    regex: "`Escape`\\s*,\\s*\\w+\\.XK_Escape"
+    note: "Escape is mapped to the remote XK_Escape keysym"

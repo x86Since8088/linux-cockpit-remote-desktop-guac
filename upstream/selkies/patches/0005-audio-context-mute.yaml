@@ -1,0 +1,22 @@
+# edy-rdp:schema upstream-patch
+id: "0005"
+slug: audio-context-mute
+title: "Track every AudioContext the client creates so the application bar can mute it"
+why: >-
+  Mute is client-side: the stream keeps flowing, this page suspends every AudioContext the client makes
+  (window.AudioContext is replaced by a subclass that registers itself and ignores resume() while muted) and
+  mutes <audio>/<video> elements. Depends on the client creating its audio through `new AudioContext(...)` at
+  run time (not a context created before our shell runs).
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["createMuter", "MutableAC", "setMuted"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "new AudioContext("
+    note: "the playback context"

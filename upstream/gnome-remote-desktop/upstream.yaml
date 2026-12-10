@@ -1,0 +1,18 @@
+# edy-rdp:schema upstream
+# gnome-remote-desktop (GNOME): the system RDP daemon behind the 3390 "Remote Login" (greeter handover). Our fix is a SOURCE patch
+# built by hand into /usr/libexec/gnome-remote-desktop-daemon (README.md in this folder is the build/deploy recipe).
+# Procedure for a new GNOME release: docs/UPSTREAM-PATCHES.md.
+name: gnome-remote-desktop
+title: gnome-remote-desktop
+license: GPL-2.0-or-later
+version: "50.2"
+source:
+  repo: https://gitlab.gnome.org/GNOME/gnome-remote-desktop
+  notes: >-
+    The source tree is NOT in this repo (the patch is hand-built; deploy.sh does not ship it). To check or rebase, unpack the
+    source of the release to compare against and pass it with --tree-dir grd-source=DIR (check) or --new DIR (rebase).
+trees:
+  - id: grd-source
+    kind: external-source
+    root: null
+    description: The gnome-remote-desktop source tree the diffs are made against (paths like src/grd-daemon-system.c).

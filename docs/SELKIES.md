@@ -434,6 +434,9 @@ fit its existing rights: linger and the password-file ACL are the same calls as 
   `--rebuild` redoes only the shell after editing `selkies/selkies-shell.js`), then bump `PINNED_VERSION` in the broker
   and the hashes in `deploy.sh`. `tests/js/selkies_shell.test.js` fails if the inlined shell, its CSP hash or any file hash
   drifts, or if the client's import graph stops being resolvable by the shell.
+  **Our changes to Selkies are catalogued and checked** (`upstream/selkies/`, `scripts/upstream-patches check|rebase`): the refresh
+  stops while a run-time adapter's anchors or a server dependency is broken by the new release. Full procedure for a bump:
+  `docs/UPSTREAM-PATCHES.md`.
 
 ## Install
 

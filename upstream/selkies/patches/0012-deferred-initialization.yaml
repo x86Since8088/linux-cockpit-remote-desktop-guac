@@ -1,0 +1,22 @@
+# edy-rdp:schema upstream-patch
+id: "0012"
+slug: deferred-initialization
+title: "Boot the client ourselves: __SELKIES_DEFER_INITIALIZATION and the module order"
+why: >-
+  The client's own index.html sets window.__SELKIES_DEFER_INITIALIZATION = true inline and loads its module
+  scripts in document order; the shell does the same with the entry list recorded by the refresh tool (selkies-
+  files.json `entry`, read from the client's index.html at crawl time). Depends on that flag name, on the entry
+  modules importing in the recorded order and on the client taking its container elements (#app, #root, #touch-
+  gamepad-host) from the page.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["boot", "__SELKIES_DEFER_INITIALIZATION"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "__SELKIES_DEFER_INITIALIZATION"

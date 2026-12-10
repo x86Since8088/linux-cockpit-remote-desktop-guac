@@ -1,5 +1,11 @@
 # grd handover patch — 3390 Remote-Login greeter (KNOWN_ISSUES I29)
 
+> **Where this lives (1.20.0):** this folder is the `gnome-remote-desktop` entry of the upstream patch registry
+> (`upstream/`, procedure in `docs/UPSTREAM-PATCHES.md`). The diffs are in `patches/` with one record each
+> (`0001-handover-method-call.yaml`, `0002-takeclientready-directed.yaml`); `scripts/upstream-patches check|rebase` tells you
+> whether they still apply to a newer gnome-remote-desktop source. They used to be `patches/grd-handover-method-call.patch` and
+> `patches/grd-handover-takeclientready-directed.patch` (older changelog and issue entries use those names).
+
 > **STATUS: RE-DEPLOYED on edt1 (2026-09-09), verified.** The method-call handover
 > daemon (sha `5c08514e`) is installed over stock at
 > `/usr/libexec/gnome-remote-desktop-daemon` (stock backed up to `.orig-edt1`), and the
@@ -11,7 +17,7 @@
 > 2026-09-01 per I29 addendum 5; this file is the reproducible recipe. Re-run it after
 > any deliberate `gnome-remote-desktop` upgrade.)
 
-## THE FIX: `grd-handover-method-call.patch`  ✅ verified working when deployed (2026-09-01)
+## THE FIX: `0001-handover-method-call.patch`  ✅ verified working when deployed (2026-09-01)
 
 Fixes the 3390 "Remote Login" (greeter) handover on edt1. gnome-remote-desktop's
 system daemon signals the greeter's handover daemon with `TakeClientReady` once the
@@ -42,7 +48,7 @@ with routing token`, and **no** `Aborting handover` (no 30 s timeout).
 
 ### Apply / build / deploy (against gnome-remote-desktop 50.2 source)
 ```
-patch -p1 < grd-handover-method-call.patch
+patch -p1 < 0001-handover-method-call.patch
 meson setup build --prefix=/usr -Dbuildtype=release -Dfdk_aac=false -Dman=false -Dtests=false
 ninja -C build src/gnome-remote-desktop-daemon
 # back up the stock binary, then install the rebuilt daemon over it:
@@ -57,7 +63,7 @@ up the new binary on the next connect. A door credential must be configured:
 the real login happens at the GDM greeter). NOTE: an apt upgrade of gnome-remote-desktop
 overwrites the daemon — re-apply after upgrades.
 
-## SUPERSEDED: `grd-handover-takeclientready-directed.patch`  ❌ did not work
+## SUPERSEDED: `0002-takeclientready-directed.patch`  ❌ did not work
 Earlier attempt that emitted `TakeClientReady` **directed** (like `RedirectClient`)
 instead of broadcast. Confirmed directed on the wire, but the handover daemon still never
 received it — the bus refuses Handover-interface signals regardless of addressing. Kept
@@ -65,7 +71,7 @@ only for the record; do not use.
 
 ## Audit hardening (2026-09-01)
 A regression/correctness audit of the method-call patch produced two robustness fixes, now folded into
-`grd-handover-method-call.patch` and the deployed daemon (rebuilt, sha `5c08514e…`):
+`0001-handover-method-call.patch` and the deployed daemon (rebuilt, sha `5c08514e…`):
 * **S1 — reset `take_client_requested` per handover cycle** (`grd-daemon-handover.c`, top of
   `start_handover`). The flag is set when StartHandover returns; without clearing it each cycle, a handover
   daemon reused for a second redirect would skip the proactive TakeClient and hang until the 30 s abort.

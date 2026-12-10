@@ -1,0 +1,25 @@
+# edy-rdp:schema upstream-patch
+id: "0010"
+slug: cursor-hidden-autograb
+title: "Auto-capture the mouse when the remote cursor becomes hidden"
+why: >-
+  Selkies has no explicit "pointer grabbed" message; an application that grabs the pointer (games, 3D tools)
+  makes the server send `cursor,<json>` with no image or handle 0. The shell watches the websocket text messages
+  for that and, in fullscreen, captures the mouse (edge-triggered). Depends on the text message prefix
+  `cursor,`, the JSON fields curdata and handle, and the "hidden" semantics (no curdata, or handle 0).
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["cursorHidden", "createAutoGrab"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    regex: "startsWith\\(`cursor,`\\)"
+    note: "the message prefix"
+  - file: "selkies-core.js"
+    regex: "!\\w+\\.curdata\\|\\|parseInt\\(String\\(\\w+\\.handle\\),10\\)===0"
+    note: "the client's own \"hidden cursor\" rule, which the shell mirrors"

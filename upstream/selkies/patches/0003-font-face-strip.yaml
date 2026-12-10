@@ -1,0 +1,21 @@
+# edy-rdp:schema upstream-patch
+id: "0003"
+slug: font-face-strip
+title: "Drop the client stylesheet's @font-face rules"
+why: >-
+  The stylesheets point @font-face at Inter font files that are not shipped and cannot be loaded (font-src is
+  data: only). Dropping the rules lets the font stack fall back to system fonts and silences one CSP refusal per
+  file. If upstream stops declaring @font-face (or inlines the fonts as data: URLs) this adapter becomes dead
+  code.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["stripFontFaces"]
+targets:
+  - glob: "assets/*.css"
+anchors:
+  - file: "assets/*.css"
+    regex: "@font-face\\s*\\{[^{}]*\\}"
+    note: "the rule shape stripFontFaces removes"

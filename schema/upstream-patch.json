@@ -1,0 +1,292 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "edy-rdp:schema:upstream-patch",
+  "title": "Upstream patch record",
+  "description": "One logical change we make to, or one behaviour we rely on from, an upstream (upstream/<name>/patches/NNNN-slug.yaml). source-diff: a diff file beside the record. runtime-adapter: our code that rewrites/wraps upstream at run time, with the exact upstream strings it depends on (anchors). behaviour-dependency: nothing is patched; probes check the behaviour.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "slug",
+    "title",
+    "why",
+    "kind"
+  ],
+  "x-refs": [
+    {
+      "file": "scripts/upstream-patches",
+      "functions": [
+        "Patch",
+        "evaluate",
+        "anchor_results",
+        "try_apply",
+        "run_probe",
+        "scan_markers"
+      ]
+    }
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^\\d{4}$"
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "why": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "enum": [
+        "source-diff",
+        "runtime-adapter",
+        "behaviour-dependency"
+      ]
+    },
+    "status": {
+      "enum": [
+        "active",
+        "superseded",
+        "obsolete"
+      ],
+      "default": "active",
+      "description": "Only `active` records are enforced."
+    },
+    "tree": {
+      "type": "string",
+      "description": "Which tree of upstream.yaml the targets/anchors live in (default: the first non-package tree)."
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "glob": {
+            "type": "string",
+            "description": "For files whose names change per release (content-hashed bundles): matched by pattern, not hash-pinned."
+          },
+          "upstream_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of the pristine upstream file at the pinned version; null = baseline not recorded yet (`rebase --write` fills it)."
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "file"
+            ]
+          },
+          {
+            "required": [
+              "glob"
+            ]
+          }
+        ]
+      }
+    },
+    "diff": {
+      "type": "string",
+      "description": "source-diff: the unified diff file, beside this record."
+    },
+    "strip": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 1,
+      "description": "patch -p level of the diff."
+    },
+    "implementation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "symbols": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Names that must exist in the implementation file."
+        }
+      },
+      "description": "runtime-adapter: our code. It must carry the comment marker `upstream-patch: <upstream>/<id>`."
+    },
+    "anchors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Upstream file (or glob) searched, relative to the tree root."
+          },
+          "literal": {
+            "type": "string"
+          },
+          "regex": {
+            "type": "string"
+          },
+          "min": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 1
+          },
+          "max": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "literal"
+            ]
+          },
+          {
+            "required": [
+              "regex"
+            ]
+          }
+        ]
+      }
+    },
+    "probes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "command",
+              "binary-contains",
+              "file-contains",
+              "manual"
+            ]
+          },
+          "argv": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "file": {
+            "type": "string"
+          },
+          "contains": {
+            "type": "string"
+          },
+          "contains_all": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "regex": {
+            "type": "string"
+          },
+          "timeout": {
+            "type": "integer"
+          },
+          "instruction": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "string"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "source-diff"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "diff",
+          "targets"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "runtime-adapter"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "implementation",
+          "anchors"
+        ],
+        "properties": {
+          "anchors": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "behaviour-dependency"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "probes"
+        ],
+        "properties": {
+          "probes": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  ]
+}

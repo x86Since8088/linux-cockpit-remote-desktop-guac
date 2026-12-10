@@ -304,7 +304,7 @@ specific to the Handover interface that a from-source directed-emit patch does n
 binary was REVERTED (system back to the stock, dpkg-verified daemon). A working fix would need deeper
 grd surgery (e.g. replace the signal handshake with a method call the system daemon makes to the
 handover daemon, requiring changes on both sides) — uncertain. The isolated scenario stays on the
-working headless path. Patch preserved at source/patches/grd-handover-takeclientready-directed.patch.
+working headless path. Patch preserved at source/upstream/gnome-remote-desktop/patches/0002-takeclientready-directed.patch.
 
 ### I29 addendum 3 (2026-09-01) — ✅ GREETER FIXED with a both-sides method-call patch
 The literal 3390 Remote-Login greeter now works end-to-end. The fix follows exactly the "method call on
@@ -338,7 +338,7 @@ they are not re-diagnosed as grd bugs:
      succeeds against the door SAM. (`/auth-pkg-list` did not suppress the Kerberos attempt but the NTLM
      fallback works, so it is harmless noise.)
 
-Patch: `source/patches/grd-handover-method-call.patch` (README updated). Deployed over
+Patch: `source/upstream/gnome-remote-desktop/patches/0001-handover-method-call.patch` (README updated). Deployed over
 `/usr/libexec/gnome-remote-desktop-daemon` (stock backed up to `.orig-edt1`); one binary serves both
 `--system` and `--handover`. NOTE: an apt upgrade of gnome-remote-desktop overwrites the daemon —
 re-apply after upgrades. **guacd (FreeRDP2) still cannot drive 3390** (no RDSTLS), so the browser plugin
@@ -427,7 +427,7 @@ The locally-built grd daemon (method-call handover patch + audit hardening, sha 
 and the STOCK package binary restored (sha `c117146f…`, dpkg-verified clean); the
 `org.gnome.RemoteDesktop.handover.conf` drop-in was removed (bus policy reloaded) and the apt hold on
 gnome-remote-desktop released. The `.orig-edt1` backup was deleted after verification — the patch remains
-reproducible from `source/patches/grd-handover-method-call.patch` (README has the build/deploy recipe).
+reproducible from `source/upstream/gnome-remote-desktop/patches/0001-handover-method-call.patch` (README has the build/deploy recipe).
 Consequence: 3390 Remote Login is back on stock handover code. Note: addendum 4 established that the
 ORIGINAL "TakeClientReady never delivered" symptom was almost certainly caused by the old receive-deny
 drop-in (now gone), so stock grd with NO drop-in may in fact hand over correctly — UNTESTED; verify with a
@@ -435,8 +435,8 @@ single careful native-client connect if the greeter is wanted (mind I31 disconne
 rdplogin door credential + rotation timer remain in place and are harmless either way.
 
 ### I29 addendum 6 (2026-09-09) — method-call patch RE-DEPLOYED on edt1; addendum 5 is superseded
-The method-call handover daemon (`patches/grd-handover-method-call.patch`, sha `5c08514e…`) was installed
-again on 2026-09-09 (CHANGELOG 1.1.4.20260909, `patches/README.md`): stock backed up to `.orig-edt1` and
+The method-call handover daemon (`upstream/gnome-remote-desktop/patches/0001-handover-method-call.patch`, sha `5c08514e…`) was installed
+again on 2026-09-09 (CHANGELOG 1.1.4.20260909, `upstream/gnome-remote-desktop/README.md`): stock backed up to `.orig-edt1` and
 the package put on `apt-mark hold`. **Verified live 2026-10-15:** `dpkg -V gnome-remote-desktop` flags only
 `/usr/libexec/gnome-remote-desktop-daemon` as modified, `apt-mark showhold` lists the package, and both
 running daemons (`--system` on 3390 and the user daemon on 3389) execute that sha. The patch edits only
@@ -1292,7 +1292,7 @@ checked at install/deploy time, or only in a design document, never live and on 
   `superuser:"require"`, same reason as the existing "guacd build" check: `edy-rdp-guacd` runs under
   ROOT's rootful podman, a separate scope from a logged-in user's own rootless one.
 - **"gnome-remote-desktop patch integrity"** is the live equivalent of `install.sh --verify`'s check 3
-  (`patches/README.md`): the 3390 greeter handover needs a hand-rebuilt daemon installed OVER the stock
+  (`upstream/gnome-remote-desktop/README.md`): the 3390 greeter handover needs a hand-rebuilt daemon installed OVER the stock
   package path, protected only by an `apt-mark hold` — an upgrade that gets through (a forced reinstall,
   an OS version bump, the hold being lifted) silently reverts it with nothing else noticing. Compares the
   live daemon against the `.orig-edt1` stock backup the patch procedure itself leaves (`cmp -s`), and

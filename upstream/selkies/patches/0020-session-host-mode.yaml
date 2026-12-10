@@ -1,0 +1,20 @@
+# edy-rdp:schema upstream-patch
+id: "0020"
+slug: session-host-mode
+title: "`selkies session --host` runs the session in the user's own login runtime"
+why: >-
+  Every session starts as `selkies session --host ...` so that it shares the user's real XDG_RUNTIME_DIR, session bus and
+  sound server (snap tracking, systemd user scopes, portals and D-Bus activation need them). We rely on --host existing on
+  the `session` subcommand, on `--session <command>` taking a program/command line, and on `--desktop` taking the panel.
+  Nothing is patched; if the subcommand or the flag changes meaning the sessions start in an isolated runtime instead.
+kind: behaviour-dependency
+status: active
+tree: server
+implementation:
+  file: selkies/edy-rdp-selkies-start.sh
+probes:
+  - kind: command
+    argv: ["{binary}", "session", "--help"]
+    contains_all: ["--host", "--session SESSION", "share the host's runtime directory, buses, and sound server"]
+  - kind: binary-contains
+    contains: "--host shares the host's XDG_RUNTIME_DIR, which is not set or not a directory"
