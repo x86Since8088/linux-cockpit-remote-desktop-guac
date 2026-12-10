@@ -1,0 +1,24 @@
+# edy-rdp:schema upstream-patch
+id: "0004"
+slug: audio-worklet-data-url
+title: "Load the client's data: AudioWorklet modules from blob: URLs"
+why: >-
+  The client builds its audio worklets (and a fallback Worker) from data:text/javascript;charset=utf-8, URLs,
+  which script-src (hash + blob:) refuses. AudioWorklet.prototype.addModule is wrapped: such a URL is decoded
+  and loaded from a blob: URL (same code, no CSP widening).
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["DATA_JS", "dataJsText", "addModule"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "data:text/javascript;charset=utf-8,"
+    note: "the data: URL prefix DATA_JS matches"
+  - file: "selkies-core.js"
+    literal: "addModule("
+    note: "worklets are registered through AudioWorklet.addModule"

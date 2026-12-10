@@ -1,0 +1,18 @@
+# edy-rdp:schema upstream-patch
+id: "0021"
+slug: application-session-flags
+title: Application-alone session flags and the `value|locked` syntax
+why: >-
+  An application session is `--session "<launcher> <app>" --desktop=false|locked --session-switch=false --app-restart=false`
+  plus `--wm --wm-maximize=true|locked` when Selkies' own window manager is used. `|locked` pins the value against the user's saved
+  choice (~/.config/selkies-wm/session). If a flag is renamed or `|locked` stops being understood, an application session shows the
+  full desktop panel or restarts an exited program (the launcher stops the unit itself, so the latter is only a guard).
+kind: behaviour-dependency
+status: active
+tree: server
+implementation:
+  file: selkies/edy-rdp-selkies-start.sh
+probes:
+  - kind: command
+    argv: ["{binary}", "--help"]
+    contains_all: ["--desktop", "--session-switch", "--app-restart", "--wm", "--wm-maximize", "--desktop=false|locked", "(true|locked)"]

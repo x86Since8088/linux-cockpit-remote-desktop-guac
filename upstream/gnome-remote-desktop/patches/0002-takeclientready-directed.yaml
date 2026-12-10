@@ -1,0 +1,15 @@
+# edy-rdp:schema upstream-patch
+id: "0002"
+slug: takeclientready-directed
+title: Emit TakeClientReady directed instead of broadcast (SUPERSEDED, did not work)
+why: >-
+  Earlier attempt: the signal was confirmed directed on the wire but the handover daemon still never received it, because the bus
+  refuses Handover-interface signals whatever the addressing. Kept for the record only; superseded by grd/0001. Not enforced.
+kind: source-diff
+status: superseded
+tree: grd-source
+diff: 0002-takeclientready-directed.patch
+strip: 1
+targets:
+  - file: src/grd-daemon-system.c
+    upstream_sha256: null

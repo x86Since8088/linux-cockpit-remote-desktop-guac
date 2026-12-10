@@ -369,11 +369,11 @@
           Classes (CSS in guac-rdp.css, keyed off the radios above):
             n-ours    code this repository ships and runs
             n-stock   a program this plugin does not modify (distro package, the pinned guacd image, or somebody else's server)
-            n-patched gnome-remote-desktop rebuilt with the handover patch (patches/grd-handover-method-call.patch,
+            n-patched gnome-remote-desktop rebuilt with the handover patch (upstream/gnome-remote-desktop/patches/0001-handover-method-call.patch,
                       apt hold). Not the distro binary, and not a file deploy.sh compiles.
                       The patch edits only the --system and --handover roles; the same file
                       also serves 3389 and --headless, where the patch is not used.
-                      The label is static text (patches/ is not shipped).
+                      The label is static text (upstream/ is not shipped).
             lane-rdp  the FreeRDP bridge and the desktop it reaches
             lane-vnc  Wayland and remote VNC, which never start the bridge
             lane-selkies  the Selkies path (arch-lane-selkies). It never touches the relay, the firewall rule, guacd or the bridge.
@@ -684,6 +684,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.19.2.20261207</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.20.0.20261210</span></footer>
 </body>
 </html>

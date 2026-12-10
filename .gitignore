@@ -43,3 +43,6 @@ cloud-init*.iso
 /venv/
 /venv.env
 /wheels/
+/upstream/*/rebase-report.md
+/upstream/*/rebase-report.json
+/selkies-web.stage/

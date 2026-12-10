@@ -1,0 +1,58 @@
+# edy-rdp:schema upstream-patch
+id: "0022"
+slug: server-flag-set
+title: The command-line flags edy-rdp-selkies-start.sh passes to every session
+why: >-
+  The session hardening and UI trimming is done entirely with server flags (no code patch): transport and listener
+  (--mode, --unix-socket, basic auth), encoder (--use-cpu, --encoder), clipboard/resize, audio device selection, and the features
+  switched off (microphone, webcam, gamepad, printing, file transfer, command channel, sharing, collab, players 2-4, second screen,
+  pelorus, metrics, sidebar and its panels). A flag that disappears is rejected (the session does not start); a flag whose
+  default flips silently re-enables a feature. This probe pins the NAMES; review changed defaults in the release notes.
+kind: behaviour-dependency
+status: active
+tree: server
+implementation:
+  file: selkies/edy-rdp-selkies-start.sh
+probes:
+  - kind: command
+    argv: ["{binary}", "--help"]
+    contains_all:
+      - "--mode"
+      - "--enable-dual-mode"
+      - "--use-cpu"
+      - "--encoder"
+      - "--unix-socket"
+      - "--enable-basic-auth"
+      - "--basic-auth-user"
+      - "--basic-auth-password-file"
+      - "--enable-resize"
+      - "--enable-clipboard"
+      - "--audio-enabled"
+      - "--audio-on-start"
+      - "--audio-device-name"
+      - "--microphone-enabled"
+      - "--webcam-enabled"
+      - "--gamepad-enabled"
+      - "--uinput-gamepad"
+      - "--publish-input-devices"
+      - "--printing-enabled"
+      - "--file-transfers"
+      - "--command-enabled"
+      - "--enable-sharing"
+      - "--enable-collab"
+      - "--enable-shared"
+      - "--enable-player2"
+      - "--enable-player3"
+      - "--enable-player4"
+      - "--second-screen"
+      - "--pelorus"
+      - "--enable-metrics-http"
+      - "--ui-show-sidebar"
+      - "--ui-show-core-buttons"
+      - "--ui-show-logo"
+      - "--ui-sidebar-show-files"
+      - "--ui-sidebar-show-apps"
+      - "--ui-sidebar-show-sharing"
+      - "--ui-sidebar-show-gamepads"
+      - "--ui-sidebar-show-webcam"
+      - "--ui-sidebar-show-audio-settings"

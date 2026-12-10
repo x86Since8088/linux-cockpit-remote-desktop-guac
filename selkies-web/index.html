@@ -30,6 +30,7 @@
     var MAX_MSG = 8 * 1024 * 1024;
 
     // ---- pure helpers (unit-tested in node: tests/js/selkies_shell.test.js) ------------------------
+    // upstream-patch: selkies/0006
     function memStorage() {
         var m = Object.create(null);
         return {
@@ -51,6 +52,7 @@
         });
         return out.join("/");
     }
+    // upstream-patch: selkies/0001
     var IMPORT_RE = /(\bfrom\s*|\bimport\s*\(?\s*)(["'`])(\.{1,2}\/[^"'`\n]+)\2/g;
     function depsOf(name, text) {
         var deps = [], m;
@@ -76,6 +78,7 @@
     // builds from document.baseURI, e.g. new URL(`codecs/libopus-wasm/index.js`, document.baseURI).href. A real URL
     // is refused (script-src allows only the shell hash and blob:), so such an expression is replaced with the
     // blob: URL of that shipped codec file; the codec's own relative imports are rewritten like any module's.
+    // upstream-patch: selkies/0002
     var CODEC_URL_RE = /new URL\(\s*([`"'])(codecs\/[A-Za-z0-9_.\/-]+)\1\s*,\s*document\.baseURI\s*\)\.href/g;
     function rewriteCodecUrls(text, urls) {
         return text.replace(CODEC_URL_RE, function (all, q, name) {
@@ -101,6 +104,7 @@
     //   * the document's own URL    the client's "was the page updated" HEAD probe (a failure means "no")
     //   * /api/websockets           the client's pre-reconnect endpoint probe (a failure means "retry"; the page
     //                               reloads the frame itself when the stream is really gone)
+    // upstream-patch: selkies/0008
     function selfFetchDenied(input, docUrl) {
         try {
             var raw = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : String(input));
@@ -112,10 +116,12 @@
     // The client's @font-face rules point at Inter font files that are not shipped (and could not be loaded: the
     // frame cannot fetch subresources, and font-src is data: only). Dropping them lets the client's own font stack
     // fall back to system fonts and silences one CSP refusal per font file.
+    // upstream-patch: selkies/0003
     function stripFontFaces(css) { return String(css).replace(/@font-face\s*\{[^{}]*\}/g, ""); }
     // The client builds its audio worklets from data:text/javascript URLs, which script-src (hash + blob:) refuses
     // ("Unable to load a worklet's module"). Decode such a URL to its source text so the shim can load it from a
     // blob: URL instead (same code, no CSP widening). null = not that kind of URL.
+    // upstream-patch: selkies/0004
     var DATA_JS = /^data:text\/javascript(?:;charset=utf-8)?,/i;
     function dataJsText(url) {
         var u = String(url);
@@ -127,6 +133,7 @@
     // The server's `cursor,<json>` message carries the remote cursor image; no image (or handle 0) = the
     // remote cursor is HIDDEN, which is what an application does when it grabs the pointer (games, 3D tools).
     // Selkies has no explicit "pointer grabbed" message, so a hidden cursor is the only signal there is.
+    // upstream-patch: selkies/0010
     function cursorHidden(text) {
         if (typeof text !== "string" || text.indexOf("cursor,") !== 0) return null;      // not a cursor message
         try {
@@ -155,6 +162,7 @@
         };
     }
     // Esc held >= holdMs releases the pointer; a shorter Esc is left alone (the client passes it to the remote).
+    // upstream-patch: selkies/0011
     function createEscHold(holdMs, now, setTimer, clearTimer, onRelease) {
         var t0 = null, timer = null;
         function stop() { if (timer !== null) { clearTimer(timer); timer = null; } t0 = null; }
@@ -174,6 +182,7 @@
     // Client-side mute (the application bar's Mute button): the audio keeps streaming, this page just stops playing it. Every
     // AudioContext the client makes is suspended while muted (and kept suspended if the client tries to resume it), <audio>/<video>
     // elements are muted, and unmuting resumes them. Nothing about the session or the host changes.
+    // upstream-patch: selkies/0005
     function createMuter() {
         var muted = false, ctxs = [];
         return {
@@ -195,6 +204,7 @@
         return;
     }
 
+    // upstream-patch: selkies/0006
     // ---- 1. storage stand-ins (the real ones throw SecurityError in an opaque origin) -------------
     function defineAll(name, value) {
         try { Object.defineProperty(window, name, { value: value, configurable: true }); } catch (e) { /* keep going */ }
@@ -206,6 +216,7 @@
     } catch (e) { /* keep going */ }
 
     // ---- 1b. quiet the CSP-refused self requests and the data: worklets (see the helpers above) -----
+    // upstream-patch: selkies/0008
     if (typeof window.fetch === "function") {
         var nativeFetch = window.fetch;
         window.fetch = function (input, init) {
@@ -214,6 +225,7 @@
             return nativeFetch.apply(window, arguments);
         };
     }
+    // upstream-patch: selkies/0004
     try {
         if (window.AudioWorklet && window.AudioWorklet.prototype && window.AudioWorklet.prototype.addModule) {
             var nativeAddModule = window.AudioWorklet.prototype.addModule;
@@ -229,6 +241,7 @@
         }
     } catch (e) { /* no AudioWorklet here: nothing to patch */ }
 
+    // upstream-patch: selkies/0005
     var muter = createMuter();
     try {
         var NativeAC = window.AudioContext || window.webkitAudioContext;
@@ -252,6 +265,7 @@
 
     function send(m, transfer) { if (port) port.postMessage(m, transfer || []); }
 
+    // upstream-patch: selkies/0007
     class BrokerWebSocket extends EventTarget {
         constructor(url, protocols) {
             super();
@@ -350,6 +364,7 @@
             var st = document.createElement("style"); st.textContent = stripFontFaces(css); document.head.appendChild(st);
         });
         document.title = "Selkies";
+        // upstream-patch: selkies/0012
         window.__SELKIES_DEFER_INITIALIZATION = true;           // what the client's own index.html sets inline
         var urls = {};
         // codecs first: the client modules refer to them by URL (rewriteCodecUrls); nothing imports them
@@ -366,6 +381,7 @@
     // origin is the real origin, nonce matches) and this code calls requestPointerLock on the client's input
     // element. Replies go back the same way: {selkiesCapture: nonce, ev}. No data crosses but fixed words.
     var cap = null, capFullscreen = false, overlay = null, pending = false;
+    // upstream-patch: selkies/0009
     function capTarget() {
         return document.getElementById("overlayInput") || document.getElementById("videoCanvas")
             || document.getElementById("videoWorkerCanvas") || document.querySelector("canvas") || document.documentElement;

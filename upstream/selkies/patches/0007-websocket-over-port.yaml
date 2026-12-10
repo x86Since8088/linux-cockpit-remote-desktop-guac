@@ -1,0 +1,26 @@
+# edy-rdp:schema upstream-patch
+id: "0007"
+slug: websocket-over-port
+title: "Replace window.WebSocket with a MessagePort-backed transport"
+why: >-
+  The key, the session handle, the cockpit channel and the broker stay in the parent page; the frame has no
+  network. window.WebSocket is replaced by an object speaking {open, send, close} over one MessagePort, for the
+  one URL the client uses (/api/websockets). Depends on the client's use of the standard WebSocket API: `new
+  WebSocket(url, protocols)`, binaryType = "arraybuffer", onopen/onmessage/onclose/onerror, and the
+  /api/websockets path (also whitelisted in selkies/edy_rdp_selkies_broker.py _PATH_RE).
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["BrokerWebSocket", "Shim", "PATH_OK"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "/api/websockets"
+  - file: "selkies-core.js"
+    regex: "new WebSocket\\("
+  - file: "selkies-core.js"
+    regex: "binaryType\\s*=\\s*`arraybuffer`"

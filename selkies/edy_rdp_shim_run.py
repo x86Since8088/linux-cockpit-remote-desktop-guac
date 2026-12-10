@@ -475,6 +475,7 @@ def _copy_cookie(src, dst):
 
 
 # ------------------------------------------------------------------------------------------------------------------------
+# upstream-patch: selkies/0023
 # THE PER-SESSION X COOKIE FILE. Selkies starts every Xvfb with `-auth $XDG_RUNTIME_DIR/Xauthority` (hardcoded in --host mode): ONE file
 # shared by the desktop and every application session of the uid, rewritten by each new session, with a single FamilyWild entry that
 # python-xlib does not match (it wants FamilyLocal + hostname + display number). So each session derives its OWN file from that one as

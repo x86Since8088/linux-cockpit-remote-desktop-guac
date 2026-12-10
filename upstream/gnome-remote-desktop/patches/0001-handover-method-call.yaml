@@ -1,0 +1,24 @@
+# edy-rdp:schema upstream-patch
+id: "0001"
+slug: handover-method-call
+title: Drive the greeter handover with D-Bus METHOD calls instead of the TakeClientReady signal
+why: >-
+  On this host the bus never delivers Handover-interface signals to the handover daemon (broadcast or directed), so the 3390
+  "Remote Login" greeter handover hung. The patch removes the TakeClientReady signal from the handshake: the handover daemon calls
+  TakeClient proactively right after StartHandover, and the system daemon holds that invocation until the redirected client
+  connects (KNOWN_ISSUES I29; includes the S1 per-cycle reset and the pending-invocation guard). Build and deploy recipe: README.md.
+kind: source-diff
+status: active
+tree: grd-source
+diff: 0001-handover-method-call.patch
+strip: 1
+targets:
+  # upstream_sha256: null = the pristine files were not at hand when this record was written. Run
+  #   upstream-patches rebase --upstream gnome-remote-desktop --new <pristine 50.2 src dir> --write
+  # once to record them (or after the next GNOME bump, against the new source).
+  - file: src/grd-daemon-system.c
+    upstream_sha256: null
+  - file: src/grd-daemon-handover.c
+    upstream_sha256: null
+notes: >-
+  Precondition (documented in README.md): correct for the rdstls case only (use_system_credentials == FALSE).

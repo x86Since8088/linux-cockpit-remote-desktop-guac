@@ -1,0 +1,21 @@
+# edy-rdp:schema upstream-patch
+id: "0026"
+slug: http-surface
+title: Server HTTP surface behind the broker and the refresh crawl
+why: >-
+  The broker speaks to the session's unix socket with HTTP basic auth (user edy, password from a root-owned file) and proxies ONE
+  websocket path, /api/websockets (allow-listed, query restricted). The refresh tool's crawl starts `selkies session --session xterm
+  --use-cpu=true --encoder=h264enc --unix-socket ... --basic-auth-...` and GETs `/` and `selkies-core.js` to mirror the client.
+  We rely on those flags, on the client being served from `/`, and on the websocket path not changing (the client side of the same
+  path is catalogued in selkies/0007).
+kind: behaviour-dependency
+status: active
+tree: server
+implementation:
+  file: selkies/edy-rdp-selkies-client-refresh.py
+probes:
+  - kind: binary-contains
+    contains_all: ["/api/websockets", "basic_auth_password_file", "unix_socket"]
+  - kind: command
+    argv: ["{binary}", "--help"]
+    contains_all: ["--unix-socket", "--basic-auth-user", "--basic-auth-password-file", "--use-cpu", "--encoder"]

@@ -1,0 +1,19 @@
+# edy-rdp:schema upstream-patch
+id: "0024"
+slug: builtin-wm-client-list
+title: Selkies' built-in window manager does not publish _NET_CLIENT_LIST
+why: >-
+  The application launcher (selkies/edy-rdp-selkies-app-exec.py) finds, closes and restarts the application's window itself with
+  python-xlib (WM_CLASS / WM_PROTOCOLS / _NET_WM_PID) instead of reading the window manager's client list, because the built-in
+  WM (--wm) does not publish _NET_CLIENT_LIST on the root window. The window list item of the application bar is disabled for the
+  same reason (docs/APPS.md, phase A1.5c). If a Selkies release starts publishing it, the list can be built on it; if it changes
+  how windows are managed (reparenting, WM_DELETE_WINDOW handling) Close app may stop being polite. Not machine-checkable from the
+  binary (the atom name is a prefix of _NET_CLIENT_LIST_STACKING).
+kind: behaviour-dependency
+status: active
+tree: server
+implementation:
+  file: selkies/edy-rdp-selkies-app-exec.py
+probes:
+  - kind: manual
+    instruction: "In an application session under `--wm`, run `xprop -root _NET_CLIENT_LIST` (the root property is absent today) and close the app through the application bar's Close app: it must exit by WM_DELETE_WINDOW, not by the SIGTERM fallback."
