@@ -725,7 +725,8 @@
             // Fullscreen FIRST (rides the click gesture); lock once it settles.
             if (el.requestFullscreen) {
                 var p; try { p = el.requestFullscreen(); } catch (e) { p = null; }
-                if (p && p.then) p.then(lock, lock); else lock();
+                var settled = function () { lock(); focusStream(); };
+                if (p && p.then) p.then(settled, settled); else settled();
             } else { lock(); }
         } else {
             try { if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); } catch (e) { /* ignore */ }
@@ -745,7 +746,7 @@
             applySpecialKeys(on);
             b.setAttribute("aria-pressed", on ? "true" : "false");
             b.classList.toggle("on", on);
-            try { $("display").focus(); } catch (e) { /* keep keys landing in the session */ }
+            focusStream();   // the Selkies frame (or #display for Guacamole), not the button just clicked
         });
         wrap.appendChild(b); bar.appendChild(wrap);
         // If fullscreen is left by ANY route (Esc, F11, the WM), the browser auto-
@@ -776,7 +777,7 @@
             } else {
                 try { if (document.exitFullscreen) document.exitFullscreen(); } catch (e) { /* ignore */ }
             }
-            try { $("display").focus(); } catch (e) { /* keep keys landing in the session */ }
+            focusStream();
         });
         bar.appendChild(b);
         document.addEventListener("fullscreenchange", function () {
@@ -1456,11 +1457,15 @@
     // The pop-out's control bar is a floating, movable hamburger (hamburger.js): #seatbar is its panel. Applies to every pop-out; the
     // position is remembered per kind (a desktop or an application). Closing the panel gives the keyboard back to the stream.
     var seatMenu = null;
+    // TESTHOOK:FOCUSSTREAM:BEGIN
+    // Selkies: the keyboard must land in the sandboxed frame (the client listens there); the parent's #display is a plain div
+    // that cannot take focus, so $("display").focus() alone leaves the key on the button that was just clicked (see 1.20.1).
     function focusStream() {
         var f = document.getElementById("selkies-frame");
         try { if (f && f.focus) { f.focus(); return; } } catch (e) { /* no frame */ }
         var d = $("display"); if (d && d.focus) { try { d.focus(); } catch (e) { /* not focusable */ } }
     }
+    // TESTHOOK:FOCUSSTREAM:END
     function makeSeatMenu(bar) {
         if (!window.GuacHamburger) return null;
         seatMenu = window.GuacHamburger.create({ win: window, doc: document, storage: window.localStorage, kind: POPOUT_APP ? "app" : "desktop", panel: bar, returnFocus: focusStream });
