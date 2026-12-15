@@ -93,7 +93,8 @@ LIBS=(lib/edy-rdp-env.sh:edy-rdp-env.sh
       selkies/edy_rdp_shims.py:edy_rdp_shims.py
       selkies/edy_rdp_shim_run.py:edy_rdp_shim_run.py
       selkies/edy_rdp_vdf.py:edy_rdp_vdf.py
-      selkies/edy_rdp_mounts.py:edy_rdp_mounts.py)
+      selkies/edy_rdp_mounts.py:edy_rdp_mounts.py
+      selkies/edy_rdp_wintrack.py:edy_rdp_wintrack.py)
 UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        edy-rdp-relay.service edy-rdp-reaper.service edy-rdp-reaper.timer
        edy-rdp-headless@.service edy-rdp-firewall.service
