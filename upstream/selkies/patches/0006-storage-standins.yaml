@@ -7,12 +7,21 @@ why: >-
   and the client uses them for its settings, so in-memory stand-ins are installed before the client boots
   (nothing persists, nothing leaks). Depends on the client reading settings through the window.localStorage
   object (not a cached reference, not IndexedDB).
+
+  Pop-out windows (1.23.0) also SEED that storage from the server's own `server_settings` message before the client reads it:
+  for each boolean the server marks `locked` or `overridden` the announced value is stored under the client's key
+  (`<origin+pathname with [^A-Za-z0-9._-] -> _>_<name>`; `use_css_scaling` is stored as `useCssScaling`). Without it the client
+  finds nothing stored for those settings, counts that as "client disagrees with the server" and sends its whole settings object
+  back ("Client settings were sanitized by server rules"), which restarts the encoder (PIPELINE_RESETTING, a blank until the next
+  keyframe). Depends on: the message `{type:"server_settings", settings:{<name>:{value, locked?, overridden?}}}`, the key format
+  (function Re() = origin + pathname, sanitized), the `Z(name, default)` boolean reader and the sanitizing function's
+  `window.localStorage.getItem(key) === null` test.
 kind: runtime-adapter
 status: active
 tree: web-client
 implementation:
   file: selkies/selkies-shell.js
-  symbols: ["memStorage", "defineAll"]
+  symbols: ["memStorage", "defineAll", "storagePrefix", "settingsSeeds", "seedSettings"]
 targets:
   - file: selkies-core.js
     upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
@@ -21,3 +30,12 @@ anchors:
     literal: "localStorage"
   - file: "assets/*.js"
     literal: "localStorage"
+  - file: "selkies-core.js"
+    literal: "Client settings were sanitized by server rules"
+    note: "the sanitized-settings send-back the seeding avoids"
+  - file: "selkies-core.js"
+    regex: "window\\.localStorage\\.getItem\\(o\\)===null"
+    note: "the 'nothing stored' test of the sanitizing function"
+  - file: "selkies-core.js"
+    literal: "location.origin+window.location.pathname"
+    note: "the storage key prefix (function Re)"

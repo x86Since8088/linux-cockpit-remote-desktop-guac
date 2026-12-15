@@ -1,0 +1,57 @@
+<!doctype html>
+<!-- Pop-out harness page (tests/selkies-popout/harness.js). It plays the part of selkies-ui.js showFrame(): a sandboxed frame, the nonce
+     handshake, one MessagePort handed to the frame, the boot message. The broker is replaced by __hx(), a Playwright binding that bridges
+     to a REAL Selkies server over its unix socket. Query: popout=1|0  hp=<hide_pause_after>  allow=<the iframe allow= attribute>. -->
+<meta charset="utf-8"><title>harness</title>
+<body style="margin:0"><div id="display" style="width:100vw;height:100vh"></div>
+<script src="/selkies-client.js"></script>
+<script>
+(function () {
+    var q = new URLSearchParams(location.search);
+    var popout = q.get("popout") === "1", hp = Number(q.has("hp") ? q.get("hp") : 10);
+    var allow = q.has("allow") ? q.get("allow") : "clipboard-read; clipboard-write; fullscreen; autoplay";
+    var streams = {}, n = 0, enc = new TextEncoder(), dec = new TextDecoder();
+    function b64(u8) { var s = ""; for (var i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); }
+    function unb64(s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+    var ctl = { openStream: function (path, protocols, h) {
+        var id = ++n; streams[id] = h; window.__hx("open", id, path);
+        return { send: function (type, bytes) { window.__hx("send", id, type + ":" + b64(bytes)); }, close: function () { window.__hx("close", id, ""); } };
+    } };
+    window.__opened = function (id) { streams[id] && streams[id].open(); };
+    window.__msg = function (id, type, data) { if (streams[id]) streams[id].message(type, type === 1 ? enc.encode(data) : unb64(data)); };
+    window.__closed = function (id, code, reason) { streams[id] && streams[id].close({ code: code, reason: reason, wasClean: code === 1000 }); };
+    var base = "/cockpit/@localhost/guac-rdp-selkies/";
+    function get(name, bin) { return fetch(base + name).then(function (r) { return bin ? r.arrayBuffer() : r.text(); }); }
+    function loadBoot() {
+        return get("selkies-files.json").then(function (t) {
+            var info = JSON.parse(t), modules = {}, styles = [];
+            return Promise.all(info.modules.concat(info.styles).map(function (nm) { return get(nm).then(function (x) { return [nm, x]; }); })).then(function (p) {
+                var by = {}; p.forEach(function (x) { by[x[0]] = x[1]; });
+                info.modules.forEach(function (nm) { modules[nm] = by[nm]; });
+                info.styles.forEach(function (nm) { styles.push(by[nm]); });
+                var boot = { t: "boot", modules: modules, styles: styles, entry: info.entry };
+                if (popout) { boot.popout = true; boot.hidePauseAfter = hp; }      // what selkies-ui.js adds for a pop-out
+                return boot;
+            });
+        });
+    }
+    var nonce = btoa(String.fromCharCode.apply(null, crypto.getRandomValues(new Uint8Array(24)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+    var f = document.createElement("iframe"), handed = false;
+    f.id = "selkies-frame"; f.style.cssText = "width:100%;height:100%;border:0";
+    f.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
+    if (allow) f.setAttribute("allow", allow);
+    f.setAttribute("referrerpolicy", "no-referrer");
+    window.addEventListener("message", function (ev) {
+        if (handed || ev.source !== f.contentWindow || ev.origin !== "null" || !ev.data || ev.data.selkiesReady !== nonce) return;
+        handed = true;
+        loadBoot().then(function (boot) {
+            var ch = new MessageChannel();
+            window.__bridge = window.GuacSelkiesLib.createPortBridge(ctl, ch.port1, { onViolation: function (w) { console.log("HARNESS violation " + w); } });
+            f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);
+            ch.port1.postMessage(boot);
+        });
+    });
+    f.src = base + "index.html?socket_worker=false#" + nonce;
+    document.getElementById("display").appendChild(f);
+})();
+</script>

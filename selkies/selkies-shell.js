@@ -23,6 +23,11 @@
 //
 // Real localStorage/sessionStorage/document.cookie throw in an opaque origin, and the client uses
 // them for its settings, so in-memory stand-ins are installed first (nothing persists, nothing leaks).
+//
+// POP-OUT ADAPTERS (1.23.0). A pop-out window (an application's or the desktop's own window) tells the shell so in the boot message
+// ({popout: true, hidePauseAfter: <seconds>}); the adapters below marked "pop-out" do nothing otherwise, so the in-page view behaves
+// exactly as before: server-settings seeding (0006), the hide debounce (0013), the classic clipboard worker (0014), the local
+// /api/status answer (0008), the deferred focus and the quiet self-posts (0015).
 (function () {
     "use strict";
 
@@ -88,11 +93,12 @@
     function codecNames(modules) {           // the shipped codec modules (not reachable from the entry scripts)
         return Object.keys(modules).filter(function (n) { return /^codecs\//.test(n); });
     }
-    function rewrite(name, text, urls) {      // replace each relative specifier we know with its blob: URL
-        return rewriteCodecUrls(text.replace(IMPORT_RE, function (all, pre, q, spec) {
+    function rewrite(name, text, urls, opts) {      // replace each relative specifier we know with its blob: URL
+        var out = rewriteCodecUrls(text.replace(IMPORT_RE, function (all, pre, q, spec) {
             var t = resolve(name, spec);
             return t in urls ? pre + q + urls[t] + q : all;
         }), urls);
+        return opts && opts.popout ? classicInlineWorkers(out) : out;
     }
     var PATH_OK = /^\/api\/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?$/;
 
@@ -127,6 +133,103 @@
         var u = String(url);
         if (!DATA_JS.test(u)) return null;
         try { return decodeURIComponent(u.replace(DATA_JS, "")); } catch (e) { return null; }
+    }
+
+    // ---- pop-out helpers (pure; unit-tested in node: tests/js/selkies_popout.test.js) --------------------------------------------
+    // 1. Server settings the client would "sanitize" and send back (each send restarts the encoder: a PIPELINE_RESETTING and a blank
+    //    until the next keyframe). The client keeps its settings in localStorage under `<origin+pathname with [^A-Za-z0-9._-] -> _>_<name>`;
+    //    when the server announces a boolean that is `locked` or `overridden` and nothing is stored, it counts that as "the client disagrees"
+    //    and sends the whole settings object back. Storing the announced value first makes the client agree from the start. The stand-in
+    //    storage lives only in this frame, so nothing persists. Values come from the server's own message, never from a constant here.
+    // upstream-patch: selkies/0006
+    var SERVER_TO_STORAGE = { use_css_scaling: "useCssScaling" };      // the client's only server-name != storage-name settings
+    function storagePrefix(origin, pathname) { return (String(origin) + String(pathname)).replace(/[^a-zA-Z0-9._-]/g, "_"); }
+    function settingsSeeds(text, prefix) {          // -> [[storageKey, "true"|"false"], ...] ([] when this is not the server_settings message)
+        if (typeof text !== "string" || text.charCodeAt(0) !== 123 || text.indexOf("\"server_settings\"") < 0) return [];
+        var m;
+        try { m = JSON.parse(text); } catch (e) { return []; }
+        if (!m || m.type !== "server_settings" || !m.settings || typeof m.settings !== "object") return [];
+        var out = [];
+        Object.keys(m.settings).forEach(function (k) {
+            var v = m.settings[k];
+            if (!v || typeof v !== "object" || typeof v.value !== "boolean" || !(v.locked === true || v.overridden === true)) return;
+            out.push([prefix + "_" + (Object.prototype.hasOwnProperty.call(SERVER_TO_STORAGE, k) ? SERVER_TO_STORAGE[k] : k), String(v.value)]);
+        });
+        return out;
+    }
+    function seedSettings(storage, text, prefix) {  // only where nothing is stored; returns how many it stored
+        var n = 0;
+        settingsSeeds(text, prefix).forEach(function (kv) { if (storage.getItem(kv[0]) === null) { storage.setItem(kv[0], kv[1]); n++; } });
+        return n;
+    }
+
+    // 2. The hide debounce. The client stops the video (STOP_VIDEO, then a PIPELINE_RESETTING and a blank) 250 ms after the page
+    //    becomes hidden and starts it again when it is shown. A pop-out that is hidden for a moment (Alt-Tab, another window in front)
+    //    should not cost a stream restart. wrap(handler) wraps ONE visibilitychange listener of the client:
+    //      secs null  not a pop-out: the client's own behaviour;   0  as upstream (immediate);   -1  never pause;
+    //      N > 0      the client hears about "hidden" only when the page has stayed hidden for N seconds.
+    //    "Visible" always reaches the client (it re-acquires the wake lock and asks for a keyframe; with nothing paused it sends no START).
+    // upstream-patch: selkies/0013
+    function createHideDebounce(getSecs, isHidden, setTimer, clearTimer) {
+        return function wrap(handler) {
+            var timer = null;
+            return function (ev) {
+                var secs = getSecs(), self = this, args = arguments;
+                if (secs === null || secs === 0) { if (timer !== null) { clearTimer(timer); timer = null; } return handler.apply(self, args); }
+                if (isHidden()) {
+                    if (secs < 0 || timer !== null) return;
+                    timer = setTimer(function () { timer = null; if (isHidden()) handler.apply(self, args); }, secs * 1000);
+                    return;
+                }
+                if (timer !== null) { clearTimer(timer); timer = null; }
+                return handler.apply(self, args);
+            };
+        };
+    }
+    function isHideHandler(fn) { return typeof fn === "function" && String(fn).indexOf("STOP_VIDEO") >= 0; }
+
+    // 3. The client asks "which streaming mode does this server run?" with fetch(`${base}/api/status`) and the package CSP refuses the
+    //    request ("Error detecting initial mode"). Our server runs websockets with dual mode off (edy-rdp-selkies-start.sh), so the
+    //    shell answers it locally and never touches the network.
+    // upstream-patch: selkies/0008
+    var STATUS_BODY = JSON.stringify({ current_mode: "websockets", enable_dual_mode: false });
+    function isStatusRequest(input, docUrl) {
+        try {
+            var raw = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : String(input));
+            var u = new URL(raw, docUrl), d = new URL(docUrl);
+            return u.protocol === d.protocol && u.host === d.host && /\/api\/status$/.test(u.pathname);
+        } catch (e) { return false; }
+    }
+
+    // 4. The clipboard Web Worker is built from an inline source string as a MODULE worker whose first line is
+    //    `URL.revokeObjectURL(import.meta.url);` (the bundler's inline-worker helper), with a data: URL fallback. In the sandboxed frame
+    //    a module worker script is fetched in cors mode from an opaque origin; some browsers refuse that ("Refused to cross-origin
+    //    redirects of the top-level worker script") and the client then runs the codec on the page. The source has no import/export,
+    //    so it is started as a classic worker from the same blob: URL (no import.meta, no module fetch).
+    // upstream-patch: selkies/0014
+    var WORKER_PRELUDE = "[`URL.revokeObjectURL(import.meta.url);`,";
+    var WORKER_MODULE_OPT = /\{type:`module`,name:([A-Za-z_$][\w$]*)\?\.name\}/g;
+    function classicInlineWorkers(text) {
+        if (text.indexOf(WORKER_PRELUDE) < 0) return text;
+        return text.split(WORKER_PRELUDE).join("[").replace(WORKER_MODULE_OPT, "{name:$1?.name}");
+    }
+
+    // 5. The client posts to ITSELF with the URL's origin as the target (window.postMessage(msg, location.origin)); in an opaque origin the
+    //    browser refuses every one of them with a console error and drops the message. Dropping it here, silently, changes nothing.
+    // upstream-patch: selkies/0015
+    function isRefusedSelfPost(targetOrigin, ownOrigin) {
+        return typeof targetOrigin === "string" && targetOrigin !== "*" && targetOrigin !== "/" && targetOrigin !== ownOrigin;
+    }
+    // The client's _focusCompositionHost() focuses its input element when input attaches, before any click: a sandboxed cross-origin
+    // frame is not allowed to ("focus-without-user-activation is not allowed", an origin-trial feature that cannot be delegated with
+    // allow=). Such a call is parked and done on the first user click/key inside the frame instead.
+    function createFocusGate(hasActivation) {
+        var parked = null;
+        return {
+            park: function (el) { if (hasActivation()) return false; parked = el; return true; },          // true = parked, do not focus now
+            activated: function (doFocus) { var el = parked; parked = null; if (el) doFocus(el); return !!el; },
+            parked: function () { return parked; }
+        };
     }
 
     // ---- mouse capture helpers (pure; unit-tested in node: tests/js/mouse_capture.test.js) ----------
@@ -198,6 +301,9 @@
 
     var api = { createMuter: createMuter, cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
                 rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
+                storagePrefix: storagePrefix, settingsSeeds: settingsSeeds, seedSettings: seedSettings, createHideDebounce: createHideDebounce,
+                isHideHandler: isHideHandler, isStatusRequest: isStatusRequest, STATUS_BODY: STATUS_BODY, classicInlineWorkers: classicInlineWorkers,
+                isRefusedSelfPost: isRefusedSelfPost, createFocusGate: createFocusGate,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
         if (typeof module !== "undefined" && module.exports) module.exports = api;
@@ -209,7 +315,9 @@
     function defineAll(name, value) {
         try { Object.defineProperty(window, name, { value: value, configurable: true }); } catch (e) { /* keep going */ }
     }
-    defineAll("localStorage", memStorage());
+    var cfg = { popout: false, hidePauseAfter: 10 };       // set by the boot message; every pop-out adapter reads it when it runs
+    var stand = memStorage();
+    defineAll("localStorage", stand);
     defineAll("sessionStorage", memStorage());
     try {
         Object.defineProperty(document, "cookie", { get: function () { return ""; }, set: function () {}, configurable: true });
@@ -220,6 +328,9 @@
     if (typeof window.fetch === "function") {
         var nativeFetch = window.fetch;
         window.fetch = function (input, init) {
+            // upstream-patch: selkies/0008
+            if (cfg.popout && isStatusRequest(input, window.location.href))
+                return Promise.resolve(new Response(STATUS_BODY, { status: 200, headers: { "Content-Type": "application/json" } }));
             if (selfFetchDenied(input, window.location.href))
                 return Promise.reject(new TypeError("Failed to fetch (not available inside the sandboxed frame)"));
             return nativeFetch.apply(window, arguments);
@@ -240,6 +351,50 @@
             };
         }
     } catch (e) { /* no AudioWorklet here: nothing to patch */ }
+
+
+    // ---- 1c. pop-out adapters (cfg.popout, set by the boot message; inert otherwise) -----------------------------------------
+    // upstream-patch: selkies/0013
+    try {
+        var hideWrap = createHideDebounce(
+            function () { return cfg.popout ? cfg.hidePauseAfter : null; },
+            function () { return document.hidden; },
+            function (f, ms) { return setTimeout(f, ms); }, function (t) { clearTimeout(t); });
+        var hideWrapped = new WeakMap();
+        var nativeAdd = document.addEventListener, nativeRemove = document.removeEventListener;
+        document.addEventListener = function (type, fn) {
+            if (type === "visibilitychange" && isHideHandler(fn)) {
+                var w = hideWrapped.get(fn);
+                if (!w) { w = hideWrap(fn); hideWrapped.set(fn, w); }
+                var a = Array.prototype.slice.call(arguments); a[1] = w;
+                return nativeAdd.apply(this, a);
+            }
+            return nativeAdd.apply(this, arguments);
+        };
+        document.removeEventListener = function (type, fn) {
+            var a = Array.prototype.slice.call(arguments);
+            if (type === "visibilitychange" && hideWrapped.has(fn)) a[1] = hideWrapped.get(fn);
+            return nativeRemove.apply(this, a);
+        };
+    } catch (e) { /* no document.addEventListener to wrap: the client keeps its own behaviour */ }
+    // upstream-patch: selkies/0015
+    try {
+        var nativePost = window.postMessage;
+        window.postMessage = function (msg, target) {
+            if (cfg.popout && this === window && isRefusedSelfPost(typeof target === "string" ? target : (target && target.targetOrigin), String(window.origin))) return;
+            return nativePost.apply(this, arguments);
+        };
+        var focusGate = createFocusGate(function () { return !!(navigator.userActivation && navigator.userActivation.hasBeenActive); });
+        var nativeFocus = HTMLElement.prototype.focus;
+        var doFocus = function (el) { try { nativeFocus.call(el, { preventScroll: true }); } catch (e) { /* gone */ } };
+        HTMLElement.prototype.focus = function () {
+            if (cfg.popout && focusGate.park(this)) return;
+            return nativeFocus.apply(this, arguments);
+        };
+        ["pointerdown", "keydown"].forEach(function (t) {
+            window.addEventListener(t, function () { focusGate.activated(doFocus); }, true);
+        });
+    } catch (e) { /* keep going */ }
 
     // upstream-patch: selkies/0005
     var muter = createMuter();
@@ -340,7 +495,13 @@
         if (!s) return;
         if (m.t === "open") { s.readyState = 1; s._emit("open"); }
         else if (m.t === "msg" && s.readyState === 1) {
-            if (m.kind === 1) { var txt = String(m.data); if (cap) cap.cursor(cursorHidden(txt)); s._emit("message", { data: txt }); }
+            if (m.kind === 1) {
+                var txt = String(m.data);
+                if (cap) cap.cursor(cursorHidden(txt));
+                // upstream-patch: selkies/0006
+                if (cfg.popout) seedSettings(stand, txt, storagePrefix(window.location.origin, window.location.pathname));
+                s._emit("message", { data: txt });
+            }
             else {
                 var copy = new Uint8Array(m.data);                       // make it a buffer of THIS realm
                 s._emit("message", { data: s.binaryType === "arraybuffer" ? copy.buffer : new Blob([copy]) });
@@ -359,6 +520,10 @@
         if (booted) return;
         booted = true;
         var modules = m.modules, entry = m.entry;
+        if (m.popout === true) {                                  // a pop-out window (selkies-ui.js): the pop-out adapters switch on
+            cfg.popout = true;
+            if (typeof m.hidePauseAfter === "number" && m.hidePauseAfter >= -1 && m.hidePauseAfter <= 86400 && m.hidePauseAfter === Math.floor(m.hidePauseAfter)) cfg.hidePauseAfter = m.hidePauseAfter;
+        }
         if (!modules || typeof modules !== "object" || !Array.isArray(entry)) throw new Error("bad boot message");
         (m.styles || []).forEach(function (css) {
             var st = document.createElement("style"); st.textContent = stripFontFaces(css); document.head.appendChild(st);
@@ -370,7 +535,7 @@
         // codecs first: the client modules refer to them by URL (rewriteCodecUrls); nothing imports them
         order(modules, codecNames(modules)).concat(order(modules, entry)).forEach(function (n) {
             if (n in urls) return;
-            urls[n] = URL.createObjectURL(new Blob([rewrite(n, String(modules[n]), urls)], { type: "text/javascript" }));
+            urls[n] = URL.createObjectURL(new Blob([rewrite(n, String(modules[n]), urls, { popout: cfg.popout })], { type: "text/javascript" }));
         });
         for (var i = 0; i < entry.length; i++) await import(urls[entry[i]]);
     }

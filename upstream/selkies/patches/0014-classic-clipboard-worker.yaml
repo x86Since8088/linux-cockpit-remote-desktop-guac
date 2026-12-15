@@ -1,0 +1,29 @@
+# edy-rdp:schema upstream-patch
+id: "0014"
+slug: classic-clipboard-worker
+title: "Pop-out: start the clipboard Web Worker as a classic blob: worker"
+why: >-
+  The client builds its clipboard worker from an inline source string as a MODULE worker whose first line is
+  `URL.revokeObjectURL(import.meta.url);`, with a data: URL fallback. In the sandboxed (opaque-origin) frame that module worker fails
+  to start (an error event on the worker; Chrome logs "Refused to cross-origin redirects of the top-level worker script") and the
+  client then runs the codec on the page. The worker source has no import/export, so in a pop-out the shell rewrites the client
+  module text (like patch 0001) to drop that first line and the `type:`module`` option: a classic worker from the same blob: URL.
+  Only the worker starts; the clipboard synchronisation itself is not touched. Depends on the bundler's inline-worker helper keeping
+  this shape and on the worker source staying free of import/export/import.meta.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["classicInlineWorkers", "WORKER_PRELUDE", "WORKER_MODULE_OPT"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "[`URL.revokeObjectURL(import.meta.url);`,"
+  - file: "selkies-core.js"
+    regex: "new Worker\\(t,\\{type:`module`,name:[A-Za-z_$][\\w$]*\\?\\.name\\}\\)"
+    min: 1
+  - file: "selkies-core.js"
+    literal: "Clipboard Web Worker initialized."

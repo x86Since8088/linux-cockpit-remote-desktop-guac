@@ -299,6 +299,11 @@
             });
         });
     }
+    // The boot message for a pop-out window: the same client files plus {popout, hidePauseAfter} (selkies-shell.js switches its pop-out adapters on).
+    function popoutBoot(boot) {
+        var v = env.hidePauseAfter ? parseInt(env.hidePauseAfter(), 10) : NaN;
+        return Object.assign({}, boot, { popout: true, hidePauseAfter: isFinite(v) && v >= -1 && v <= 86400 ? v : 10 });
+    }
     function randomNonce() {
         var a = new Uint8Array(24); global.crypto.getRandomValues(a);
         return btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
@@ -374,7 +379,10 @@
         f.className = "selkies-frame"; f.id = "selkies-frame";
         f.title = W().frameTitle;
         f.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
-        f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen; autoplay");
+        // A pop-out also delegates screen-wake-lock (the client keeps the screen on while it streams; the default allowlist is 'self', so the
+        // sandboxed frame is refused without it). focus-without-user-activation cannot be delegated (an origin-trial feature): the frame parks that call.
+        var popout = !!(env.isPopout && env.isPopout());
+        f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen; autoplay" + (popout ? "; screen-wake-lock" : ""));
         f.setAttribute("referrerpolicy", "no-referrer");
         capNonce = nonce;
         msgListener = function (ev) {
@@ -391,7 +399,7 @@
                     onViolation: function (why) { setBar("The Selkies frame misbehaved (" + why + "); connection closed."); env.setStatus("Selkies frame closed: " + why, "err"); }
                 });
                 f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);   // "*": an opaque origin cannot be named
-                ch.port1.postMessage(boot);
+                ch.port1.postMessage(popout ? popoutBoot(boot) : boot);
             }).catch(function (e) { env.setStatus("Could not load the Selkies client: " + (e && e.message), "err"); finish(true); });
         };
         global.addEventListener("message", msgListener);

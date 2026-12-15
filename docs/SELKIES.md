@@ -590,3 +590,38 @@ reserves nothing (`--seatbar-h: 0px`): the display fills the window. Click opens
 dragged with pointer events (mouse, pen, touch), clamped to the viewport and re-clamped on resize, remembered per window kind in `localStorage`; a drag is
 not a click; events on the button and the panel never reach the session; a mouse press does not take keyboard focus from the stream. All element ids the
 other code uses are unchanged. `tests/js/hamburger.test.js`.
+
+## Pop-out stream delays: fewer encoder restarts, quieter console (1.23.0)
+
+Scope: **pop-out windows only** (an application's or the desktop's own window: a top-level Cockpit plugin document hosting the
+sandboxed Selkies frame). The page tells the frame in the boot message (`{popout: true, hidePauseAfter: <seconds>}`, built by
+`popoutBoot()` in `selkies-ui.js`); without that flag the shell's pop-out adapters do nothing, so the in-page view is unchanged.
+Every restart of the encoder shows up as a `PIPELINE_RESETTING` from the server and a blank picture until the next keyframe.
+
+| what | adapter (`docs/UPSTREAM-PATCHES.md`) | effect |
+|---|---|---|
+| The client "sanitized" its settings and sent them all back about a second after connecting | `selkies/0006` (extended): the shell stores the announced value of every boolean the server marks `locked`/`overridden` in its stand-in storage before the client reads it | no second `SETTINGS,` message, no second reset. The values come from the server's own `server_settings` message, so a flag change in `edy-rdp-selkies-start.sh` needs no edit here |
+| The picture blanked and restarted on every hide/show | `selkies/0013` + the session field `hide_pause_after` | the client hears "hidden" only after the pop-out stayed hidden that many seconds; a quick hide/show sends no STOP/START at all |
+| `screen-wake-lock` refused ("Could not acquire Wake Lock") | the pop-out frame's `allow=` gets `; screen-wake-lock` (`selkies-ui.js`) | the client's wake lock works. Cockpit sends no `Permissions-Policy` header (measured on 9090, 2026-12-14), so only the iframe delegation was missing |
+| `focus-without-user-activation` violation | `selkies/0015` | that policy is an origin-trial feature that cannot be delegated with `allow=` (Chrome: "Origin trial controlled feature not enabled"), so a `focus()` made before any click is parked and done on the first click/key inside the frame |
+| `Error detecting initial mode` (CSP refused `/api/status`) | `selkies/0008` (extended): answered locally with `{"current_mode":"websockets","enable_dual_mode":false}` | no network request, no CSP error; matches `--mode=websockets --enable-dual-mode=false` |
+| The clipboard Web Worker never started (`error` event on the module worker) | `selkies/0014`: the inline worker source starts as a classic blob worker | the worker runs (the client no longer falls back to the page). The clipboard synchronisation itself is a separate follow-up |
+| 9-13 `Failed to execute 'postMessage' ... ('null')` | `selkies/0015` | the client's refused self-posts are dropped before the browser logs them (same outcome, no error) |
+
+### Session field `hide_pause_after`
+
+`schema/session-types.json` (`properties.hide_pause_after`, `x-fields.hide_pause_after`, element `opt-hidepause` in `index.html`; the
+Applications editor and `schema/app-profile.json` carry it as `session.hide_pause_after`). Values in seconds: `10` (default), `5`, `30`,
+`60`, `300`, `0` = pause at once (Selkies' own behaviour), `-1` = never pause. Visible only for the Isolated desktop with Selkies; it is
+carried into a pop-out through the URL control `hp=` like the other Session fields. Only the hidden half is delayed: the **show** always
+reaches the client (it re-acquires the wake lock and asks for a keyframe), and when nothing was paused it sends no `START_VIDEO`.
+
+### Measuring it: `tests/selkies-popout/harness.js`
+
+A manual end-to-end (not in `run_tests.sh`): serves `selkies-web/` with the package CSP, loads it in a sandboxed frame and bridges the
+frame's WebSocket to a REAL Selkies server over its unix socket, so the client's outgoing messages and the server's answers are counted
+unmodified. Each scenario runs "before" (no pop-out flag = 1.22.1 behaviour) and "after".
+`PW_MODULE=<playwright> node tests/selkies-popout/harness.js --sock <selkies.sock> --pw <basic-auth password> [--repeat 5] [--only connect|quick-hide-show|long-hide-show|clipboard|probes] [--out DIR]`.
+The server can be a throwaway `selkies session --host --session "sleep 3000" ...` with the flags of `edy-rdp-selkies-start.sh` on a socket under a scratch directory.
+Limits: visibility is simulated (`document.hidden` + a `visibilitychange` event in the frame; a headless page cannot be hidden), headless Chromium
+refuses a real wake lock ("permission request denied") although the policy now allows it, and the harness serves plain http, not Cockpit.

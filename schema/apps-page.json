@@ -126,6 +126,9 @@
     "open_in": {
       "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/open_in"
     },
+    "hide_pause_after": {
+      "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/hide_pause_after"
+    },
     "keep": {
       "$ref": "edy-rdp:schema:app-profile#/properties/session/properties/keep"
     },
@@ -158,6 +161,7 @@
     "audio",
     "clipboard",
     "open_in",
+    "hide_pause_after",
     "keep",
     "tdisc",
     "tinput",
@@ -195,6 +199,7 @@
         "audio",
         "clipboard",
         "open_in",
+        "hide_pause_after",
         "keep",
         "tdisc",
         "tinput",
@@ -567,6 +572,29 @@
       "path": "session.open_in",
       "label": "Open in",
       "assist": "A drop-down (the Session window's). Applications open in a pop-out window unless you choose This page.",
+      "manageEnabled": true,
+      "base": {
+        "rules": [
+          {
+            "if": {
+              "readonly": true
+            },
+            "then": {
+              "enabled": false
+            }
+          }
+        ],
+        "visible": true
+      }
+    },
+    "hide_pause_after": {
+      "$ref": "edy-rdp:schema:session-types#/x-fields/hide_pause_after",
+      "id": "ap-hidepause",
+      "wrap": "ap-hidepause-wrap",
+      "noteId": "ap-hidepause-note",
+      "path": "session.hide_pause_after",
+      "label": "Pause video when hidden",
+      "assist": "A drop-down (the Session window's). How long the application's pop-out may stay hidden before its video is paused; 10 seconds unless you choose another.",
       "manageEnabled": true,
       "base": {
         "rules": [
