@@ -621,7 +621,28 @@ reaches the client (it re-acquires the wake lock and asks for a keyframe), and w
 A manual end-to-end (not in `run_tests.sh`): serves `selkies-web/` with the package CSP, loads it in a sandboxed frame and bridges the
 frame's WebSocket to a REAL Selkies server over its unix socket, so the client's outgoing messages and the server's answers are counted
 unmodified. Each scenario runs "before" (no pop-out flag = 1.22.1 behaviour) and "after".
-`PW_MODULE=<playwright> node tests/selkies-popout/harness.js --sock <selkies.sock> --pw <basic-auth password> [--repeat 5] [--only connect|quick-hide-show|long-hide-show|clipboard|probes] [--out DIR]`.
+`PW_MODULE=<playwright> node tests/selkies-popout/harness.js --sock <selkies.sock> --pw <basic-auth password> [--repeat 5] [--only connect|quick-hide-show|long-hide-show|clipboard|probes|clip-roundtrip|clip-off|clip-denied|clip-pending] [--display :N] [--out DIR]`.
 The server can be a throwaway `selkies session --host --session "sleep 3000" ...` with the flags of `edy-rdp-selkies-start.sh` on a socket under a scratch directory.
 Limits: visibility is simulated (`document.hidden` + a `visibilitychange` event in the frame; a headless page cannot be hidden), headless Chromium
 refuses a real wake lock ("permission request denied") although the policy now allows it, and the harness serves plain http, not Cockpit.
+
+## Pop-out clipboard (1.24.0)
+
+Scope: **pop-out windows only** (the in-page view has no clipboard bridge). Text both ways between the browser and the Selkies session.
+
+**Why a bridge.** The client runs in a sandboxed opaque-origin frame; the browser gives such a frame no usable `navigator.clipboard`, and the client's own
+engine (reads on focus/paste, writes on a remote copy) failed there. The pop-out's top document is the Cockpit origin and can be granted clipboard access,
+so it does the I/O and the frame's shell (`selkies/selkies-shell.js`, patch `selkies/0016`) moves text over the one MessagePort the frame already has. In a
+pop-out the shell hides `navigator.clipboard` from the client, so its own engine stays quiet (the frame's `allow=` still lists the clipboard; it no longer matters).
+
+| direction | trigger | path |
+|---|---|---|
+| session -> browser | the session's X clipboard changes (the server pushes `clipboard,<b64>`, or `clipboard_start,<mime>,<n>` / `clipboard_data,<b64>`... / `clipboard_finish`; texts of 512+ characters arrive as a gzip binary frame, byte `5` + gzip) | shell reassembles `text/plain` -> `{t:"clip-out"}` -> `createClipboardSync.out()` -> `writeText` while the pop-out is focused; else pending until the window's `focus` or a click/key in the frame (`{t:"clip-gesture"}`) |
+| browser -> session | Ctrl/Cmd+V or Shift+Insert in the frame (prefetch on the Ctrl/Meta key and on window focus) | shell holds the key (and the events behind it), `{t:"clip-need",seq}` -> page `readText` -> `{t:"clip-set"}` -> `cw,<b64>` (`cws/cwd/cwe` chunks from 192 KiB) + `cr`; `clipboard_reply,cr` or 150 ms acknowledges; the held keys are replayed as copies flagged `__selkiesClipReplay` (the flag the client's own paste hold ignores). Hold ends at 450 ms at the latest (a permission prompt must not freeze the keyboard) |
+
+- **Setting.** The session's Clipboard checkbox (`#opt-clipboard`, URL `clip=1`, Applications editor `clipboard`) switches the whole bridge (`env.clipboardOn()`); un-ticking it while connected is live (`{t:"clip-state"}` to the frame). Off: nothing is read, written or sent. The server runs with `--enable-clipboard=true` regardless (`edy-rdp-selkies-start.sh`).
+- **Hamburger status** (`#selkies-clip-status` in `#seatbar`): `on`, `off`, `permission denied` (Chrome refused `readText` for the Cockpit origin: allow clipboard access in the site settings, then click the window; shown with one toast), `not available` (no `navigator.clipboard`, e.g. an insecure origin).
+- **Limits.** Text only (an image copied in the session stays in the session; `clipboard_binary` is untouched), 1 MiB per direction in bytes (more is dropped, not truncated), no echo (the session repeats its clipboard after each `cr`; the same text within 3 s is not written again, the same local text is not sent twice). A write needs the pop-out focused (Chrome) or a gesture (Firefox): until then the newest remote text waits and wins on focus. The remote clipboard is replaced by the browser's when the browser's text changed and a paste intent or window focus follows.
+- **Never logged.** No code of the bridge logs, traces or reports clipboard contents, only the state word (a unit test fails on a log call in the three sources). The only server-visible record is the session's own.
+- **Proof.** `tests/selkies-popout/harness.js` scenarios `clip-roundtrip`, `clip-off`, `clip-denied`, `clip-pending` (the frame's `allow=` has no clipboard, so only the page's I/O can pass), helper `tests/selkies-popout/xclip_gtk.py` (needs python3-gi: it owns / reads the X clipboard of the session's display; `GDK_BACKEND=x11`, `DISPLAY`/`SELKIES_DISPLAY`, `XAUTHORITY`); unit tests `tests/js/selkies_clipboard.test.js`.
+

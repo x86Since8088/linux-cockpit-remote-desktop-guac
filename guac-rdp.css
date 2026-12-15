@@ -444,3 +444,7 @@ html.fs-noscroll, body.fs-noscroll { overflow: hidden !important; }
 #apps-editor .hint.err { color:var(--err); }
 .apps-installed { max-height:50vh; overflow:auto; }
 .app-installed-row { padding:.2rem 0; border-bottom:1px solid var(--line); }
+
+/* the pop-out clipboard bridge status line in the hamburger panel (selkies-ui.js showClipState) */
+.seat-clip { font-size:.8125rem; padding:.25rem .5rem; max-width:22rem; }
+.seat-clip[data-state="denied"] { color:#b00020; font-weight:600; }

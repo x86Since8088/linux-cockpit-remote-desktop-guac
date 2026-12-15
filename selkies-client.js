@@ -438,6 +438,7 @@
     var PATH_RE = /^\/api\/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?$/;
     var PROTO_RE = /^[A-Za-z0-9_.=+\/, -]{0,512}$/;
     var MAX_MSG = 8 * 1024 * 1024;
+    var CLIP_MAX = 1024 * 1024;        // bytes of clipboard text forwarded either way (a pop-out's clipboard bridge)
 
     // ctl: a controller from create() (only .openStream is used). port: a MessagePort-like {postMessage,
     // onmessage, close}. opts.maxStreams, opts.onStream{Open,Close}(info).
@@ -486,14 +487,90 @@
                 else return bad("bad send");
             } else if (m.t === "close") {
                 if (streams[id]) streams[id].close();
+            } else if (opts.onClip && (m.t === "clip-out" || m.t === "clip-need" || m.t === "clip-gesture")) {
+                // The pop-out clipboard bridge (createClipboardSync): fixed message types, text only, size-capped; a bigger text is
+                // dropped, not a violation (the session may legitimately hold more than the bridge forwards).
+                if (m.t === "clip-out") { if (typeof m.text !== "string") return bad("bad clip"); if (m.text.length > CLIP_MAX) return; }
+                else if (m.t === "clip-need") { if (typeof m.seq !== "number" || m.seq !== (m.seq | 0) || m.seq < 1) return bad("bad clip"); }
+                opts.onClip(m.t.slice(5), m);
             } else {
                 return bad("unknown message type");
             }
         };
-        return { close: function () { kill("closed by the page", true); }, streams: function () { return count; } };
+        return { close: function () { kill("closed by the page", true); }, streams: function () { return count; },
+                 post: function (m) { if (!dead) { try { port.postMessage(m); } catch (e) { /* closed */ } } } };
     }
 
-    var api = { create: create, createIdleWatcher: createIdleWatcher, createPortBridge: createPortBridge, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
+    // ---- the pop-out clipboard bridge (page side) ------------------------------------------------------
+    // The Selkies client runs in a sandboxed frame that has no clipboard access; this page (the Cockpit origin) does. The frame's shell
+    // (selkies-shell.js, patch selkies/0016) forwards the session's clipboard text here ("out") and asks for the browser's clipboard on paste
+    // intent ("need"); this object does the navigator.clipboard I/O and answers over the port ({t:"clip-set"|"clip-none", seq}).
+    //   o.enabled()    the session's Clipboard setting (off = nothing moves either way)
+    //   o.nav          navigator.clipboard (readText/writeText), o.perms navigator.permissions (optional)
+    //   o.hasFocus()   document.hasFocus(): the browser refuses clipboard I/O to an unfocused document, so a write waits for focus
+    //   o.post(m)      to the frame;   o.onState(s)   "on" | "off" | "denied" | "unsupported", on change
+    // Clipboard CONTENTS are never logged, traced or put in an error message here (only lengths are looked at).
+    function utf8Len(t) { return enc.encode(t).length; }
+    function createClipboardSync(o) {
+        var max = o.max || CLIP_MAX, last = null, lastAt = -1e12, pending = null, denied = false, state = null, needBusy = false, now = o.now || Date.now;
+        function eff() {
+            if (!o.enabled()) return "off";
+            if (!o.nav || typeof o.nav.readText !== "function" || typeof o.nav.writeText !== "function") return "unsupported";
+            return denied ? "denied" : "on";
+        }
+        function refresh() { var s = eff(); if (s !== state) { state = s; if (o.onState) o.onState(s); } return s; }
+        function big(t) { return t.length > max || utf8Len(t) > max; }
+        function isDenial(e) { return !!e && (e.name === "NotAllowedError" || e.name === "SecurityError"); }
+        function flush(gesture) {
+            if (pending === null || !o.enabled() || state === "unsupported" || !o.hasFocus()) return Promise.resolve(false);
+            var t = pending;
+            return Promise.resolve().then(function () { return o.nav.writeText(t); }).then(function () {
+                if (pending === t) pending = null;
+                return true;
+            }, function (e) {
+                if (isDenial(e) && gesture && o.hasFocus()) { denied = true; pending = null; refresh(); }   // refused even inside a gesture: permission
+                return false;                                                                             // else kept for the next focus / click
+            });
+        }
+        function out(text) {                                  // the session's clipboard changed
+            if (!o.enabled() || typeof text !== "string" || text === "" || big(text)) return Promise.resolve(false);
+            // the session repeats its clipboard after each "set" we send (the acknowledgement round trip): the same text again, soon, is that echo
+            if (text === last && pending === null && now() - lastAt < 3000) return Promise.resolve(false);
+            last = text; lastAt = now(); pending = text;
+            return flush(false);
+        }
+        function none(seq, why) { o.post({ t: "clip-none", seq: seq, why: why || "" }); }
+        function need(seq) {                                  // the frame wants the browser's clipboard (paste intent / focus)
+            if (!o.enabled()) { none(seq, "off"); return Promise.resolve(); }
+            if (state === "unsupported" || needBusy) { none(seq, state === "unsupported" ? "unsupported" : "busy"); return Promise.resolve(); }
+            needBusy = true;
+            return Promise.resolve().then(function () { return o.nav.readText(); }).then(function (text) {
+                needBusy = false;
+                if (denied) { denied = false; refresh(); }
+                if (typeof text !== "string" || text === "" || big(text) || text === last) { none(seq, "same"); return; }
+                last = text; lastAt = now();
+                o.post({ t: "clip-set", seq: seq, text: text });
+            }, function (e) {
+                needBusy = false;
+                if (isDenial(e) && o.hasFocus()) { denied = true; refresh(); none(seq, "denied"); }
+                else none(seq, "unfocused");
+            });
+        }
+        function watchPermission() {                          // the browser's clipboard-read state, when it can be asked
+            if (!o.perms || typeof o.perms.query !== "function") return;
+            try {
+                o.perms.query({ name: "clipboard-read" }).then(function (st) {
+                    function upd() { denied = st.state === "denied"; refresh(); if (st.state === "granted") flush(false); }
+                    upd(); st.onchange = upd;
+                }, function () { /* no such permission name (Firefox) */ });
+            } catch (e) { /* not supported */ }
+        }
+        return { onFrame: function (kind, m) { if (kind === "out") out(m.text); else if (kind === "need") need(m.seq); else if (kind === "gesture") flush(true); },
+                 out: out, need: need, focus: function () { return flush(true); }, refresh: refresh, watchPermission: watchPermission,
+                 state: function () { return state; }, pending: function () { return pending !== null; } };
+    }
+
+    var api = { create: create, createIdleWatcher: createIdleWatcher, createPortBridge: createPortBridge, createClipboardSync: createClipboardSync, CLIP_MAX: CLIP_MAX, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
     if (typeof module !== "undefined" && module.exports) module.exports = api;
     else global.GuacSelkiesLib = api;
 })(typeof window !== "undefined" ? window : globalThis);

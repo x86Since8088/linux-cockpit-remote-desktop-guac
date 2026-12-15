@@ -27,7 +27,9 @@
 // POP-OUT ADAPTERS (1.23.0). A pop-out window (an application's or the desktop's own window) tells the shell so in the boot message
 // ({popout: true, hidePauseAfter: <seconds>}); the adapters below marked "pop-out" do nothing otherwise, so the in-page view behaves
 // exactly as before: server-settings seeding (0006), the hide debounce (0013), the classic clipboard worker (0014), the local
-// /api/status answer (0008), the deferred focus and the quiet self-posts (0015).
+// /api/status answer (0008), the deferred focus and the quiet self-posts (0015), and the clipboard bridge (0016: the sandboxed frame has
+// no clipboard access, so the page does the navigator.clipboard I/O; this file moves text and holds a paste keystroke until the page's
+// clipboard has reached the session).
 (function () {
     "use strict";
 
@@ -232,6 +234,119 @@
         };
     }
 
+    // 6. The clipboard bridge (pop-out). The session's clipboard protocol (Selkies 2.3.0, text/plain only here):
+    //      server -> client   `clipboard,<base64>`                                  one message
+    //                         `clipboard_start,<mime>,<bytes>` `clipboard_data,<b64>`... `clipboard_finish`   chunked
+    //      client -> server   `cw,<base64>`                                        one message
+    //                         `cws,<id>,<bytes>` `cwd,<id>,<b64>`... `cwe,<id>`      chunked
+    //                         `cr` -> `clipboard_reply,cr` (answered after everything sent before it: used as the "set" acknowledgement)
+    //    Everything else (images, `clipboard_binary`) is left to the client alone. Contents are never logged.
+    // upstream-patch: selkies/0016
+    var CLIP_MAX = 1024 * 1024, CLIP_CHUNK = 192 * 1024;        // bytes of text per direction / raw bytes per chunk (a multiple of 3)
+    function b64ToBytes(b64) {
+        try {
+            var bin = atob(b64), u = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+            return u;
+        } catch (e) { return null; }
+    }
+    function bytesToText(u) { try { return new TextDecoder("utf-8", { fatal: true }).decode(u); } catch (e) { return null; } }
+    function b64ToText(b64) { var u = b64ToBytes(b64); return u === null ? null : bytesToText(u); }
+    function bytesToB64(u8) {
+        var s = "";
+        for (var i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+        return btoa(s);
+    }
+    // text -> the messages that set the session's clipboard ([] when empty or over the cap)
+    function clipSetMessages(text, tid) {
+        if (typeof text !== "string" || text === "") return [];
+        var u = new TextEncoder().encode(text);
+        if (u.length > CLIP_MAX) return [];
+        if (u.length < CLIP_CHUNK) return ["cw," + bytesToB64(u)];
+        var out = ["cws," + tid + "," + u.length];
+        for (var o = 0; o < u.length; o += CLIP_CHUNK) out.push("cwd," + tid + "," + bytesToB64(u.subarray(o, o + CLIP_CHUNK)));
+        out.push("cwe," + tid);
+        return out;
+    }
+    // Feed every server text message; returns the clipboard text when one has just completed, else null. Tracks only text/plain.
+    function createClipAssembler() {
+        var cur = null;                                            // {parts: [Uint8Array...], len}
+        return {
+            feed: function (t) {
+                if (typeof t !== "string") return null;
+                if (t.indexOf("clipboard,") === 0) { cur = null; var x = t.length > CLIP_MAX * 2 ? null : b64ToText(t.slice(10)); return x === null || x === "" ? null : x; }
+                if (t.indexOf("clipboard_start,") === 0) {
+                    var f = t.split(","), n = parseInt(f[2], 10);
+                    cur = f[1] === "text/plain" && n >= 0 && n <= CLIP_MAX ? { parts: [], len: 0 } : null;
+                    return null;
+                }
+                if (t.indexOf("clipboard_data,") === 0) {
+                    if (cur) {
+                        var b = b64ToBytes(t.slice(15));                  // each chunk on its own (a chunk need not end on a base64 quantum boundary)
+                        if (b === null) cur = null;
+                        else { cur.len += b.length; if (cur.len > CLIP_MAX) cur = null; else cur.parts.push(b); }
+                    }
+                    return null;
+                }
+                if (t === "clipboard_finish") {
+                    var c = cur; cur = null;
+                    if (!c) return null;
+                    var all = new Uint8Array(c.len), at = 0;
+                    c.parts.forEach(function (b) { all.set(b, at); at += b.length; });
+                    var y = bytesToText(all);
+                    return y === null || y === "" ? null : y;
+                }
+                return null;
+            }
+        };
+    }
+    // Paste intent: Ctrl/Cmd+V (Shift allowed) or Shift+Insert, never with Alt.
+    function isPasteKey(ev) {
+        if (!ev || ev.type !== "keydown" || ev.altKey) return false;
+        if (ev.code === "KeyV") return !!(ev.ctrlKey || ev.metaKey);
+        return ev.code === "Insert" && !!ev.shiftKey && !ev.ctrlKey && !ev.metaKey;
+    }
+    // Holds a paste keystroke (and the key events behind it, in order) until the browser's clipboard has reached the session, or maxMs.
+    //   o.request()   -> Promise settled when the clipboard (if changed) is in the session; o.replay(ev) delivers one held event
+    //   o.now(), o.setTimer(fn, ms), o.clearTimer(t)
+    // A request already running (started by a modifier key or the window focus: prefetch()) is simply waited for; one that finished
+    // within freshMs lets the keystroke straight through.
+    function createPasteGate(o) {
+        var holding = false, queue = [], inflight = null, lastDone = -1e12, timer = null, freshMs = o.freshMs || 400, maxMs = o.maxMs || 400;
+        function start() {
+            if (inflight) return inflight;
+            var first;
+            try { first = o.request(); } catch (e) { first = Promise.reject(e); }                  // asked at once: the page's answer is the only wait
+            var p = inflight = Promise.resolve(first).catch(function () { /* the key goes through */ }).then(function () {
+                if (inflight === p) inflight = null;
+                lastDone = o.now();
+            });
+            return p;
+        }
+        function release() {
+            if (!holding) return;
+            holding = false;
+            if (timer !== null) { o.clearTimer(timer); timer = null; }
+            var q = queue; queue = [];
+            q.forEach(function (ev) { o.replay(ev); });
+        }
+        return {
+            prefetch: function () { if (!inflight && o.now() - lastDone >= 150) start(); },
+            // true = the event is held (the caller stops it); false = let it through
+            key: function (ev) {
+                if (holding) { queue.push(ev); return true; }
+                if (!isPasteKey(ev)) return false;
+                if (!inflight && o.now() - lastDone < freshMs) return false;
+                var p = start();
+                holding = true; queue = [ev];
+                timer = o.setTimer(release, maxMs);
+                p.then(release);
+                return true;
+            },
+            holding: function () { return holding; }
+        };
+    }
+
     // ---- mouse capture helpers (pure; unit-tested in node: tests/js/mouse_capture.test.js) ----------
     // The server's `cursor,<json>` message carries the remote cursor image; no image (or handle 0) = the
     // remote cursor is HIDDEN, which is what an application does when it grabs the pointer (games, 3D tools).
@@ -304,6 +419,7 @@
                 storagePrefix: storagePrefix, settingsSeeds: settingsSeeds, seedSettings: seedSettings, createHideDebounce: createHideDebounce,
                 isHideHandler: isHideHandler, isStatusRequest: isStatusRequest, STATUS_BODY: STATUS_BODY, classicInlineWorkers: classicInlineWorkers,
                 isRefusedSelfPost: isRefusedSelfPost, createFocusGate: createFocusGate,
+                createClipAssembler: createClipAssembler, clipSetMessages: clipSetMessages, isPasteKey: isPasteKey, createPasteGate: createPasteGate, b64ToText: b64ToText, CLIP_MAX: CLIP_MAX,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
         if (typeof module !== "undefined" && module.exports) module.exports = api;
@@ -315,7 +431,7 @@
     function defineAll(name, value) {
         try { Object.defineProperty(window, name, { value: value, configurable: true }); } catch (e) { /* keep going */ }
     }
-    var cfg = { popout: false, hidePauseAfter: 10 };       // set by the boot message; every pop-out adapter reads it when it runs
+    var cfg = { popout: false, hidePauseAfter: 10, clip: false };       // set by the boot message; every pop-out adapter reads it when it runs
     var stand = memStorage();
     defineAll("localStorage", stand);
     defineAll("sessionStorage", memStorage());
@@ -491,6 +607,7 @@
         var m = ev.data;
         if (!m || typeof m !== "object") return;
         if (m.t === "boot") { boot(m).catch(function (e) { fail("could not start the client: " + (e && e.message)); }); return; }
+        if (m.t === "clip-state" || m.t === "clip-set" || m.t === "clip-none") { onClipMessage(m); return; }      // upstream-patch: selkies/0016
         var s = sockets[m.id];
         if (!s) return;
         if (m.t === "open") { s.readyState = 1; s._emit("open"); }
@@ -498,12 +615,15 @@
             if (m.kind === 1) {
                 var txt = String(m.data);
                 if (cap) cap.cursor(cursorHidden(txt));
+                // upstream-patch: selkies/0016
+                if (cfg.popout && cfg.clip && clipIn(txt)) return;                // our own "cr" answer: not the client's
                 // upstream-patch: selkies/0006
                 if (cfg.popout) seedSettings(stand, txt, storagePrefix(window.location.origin, window.location.pathname));
                 s._emit("message", { data: txt });
             }
             else {
                 var copy = new Uint8Array(m.data);                       // make it a buffer of THIS realm
+                if (cfg.popout && cfg.clip) clipInBinary(copy);          // upstream-patch: selkies/0016
                 s._emit("message", { data: s.binaryType === "arraybuffer" ? copy.buffer : new Blob([copy]) });
             }
         } else if (m.t === "close") s._closed(m.code, m.reason, m.wasClean);
@@ -522,6 +642,10 @@
         var modules = m.modules, entry = m.entry;
         if (m.popout === true) {                                  // a pop-out window (selkies-ui.js): the pop-out adapters switch on
             cfg.popout = true;
+            cfg.clip = m.clip === true;
+            // The frame has no clipboard (the page owns it, selkies/0016). With none exposed the client's own clipboard engine takes its
+            // "no clipboard" branch quietly instead of failing (and logging) on every focus, copy and paste.
+            try { Object.defineProperty(navigator, "clipboard", { get: function () { return undefined; }, configurable: true }); } catch (e) { /* keep it */ }
             if (typeof m.hidePauseAfter === "number" && m.hidePauseAfter >= -1 && m.hidePauseAfter <= 86400 && m.hidePauseAfter === Math.floor(m.hidePauseAfter)) cfg.hidePauseAfter = m.hidePauseAfter;
         }
         if (!modules || typeof modules !== "object" || !Array.isArray(entry)) throw new Error("bad boot message");
@@ -538,6 +662,96 @@
             urls[n] = URL.createObjectURL(new Blob([rewrite(n, String(modules[n]), urls, { popout: cfg.popout })], { type: "text/javascript" }));
         });
         for (var i = 0; i < entry.length; i++) await import(urls[entry[i]]);
+    }
+
+    // ---- 3a. the clipboard bridge (pop-out; cfg.clip = the session's Clipboard setting, kept current by the page) -------------------
+    // The page (selkies-ui.js, selkies-client.js createClipboardSync) owns navigator.clipboard. Here: (remote -> local) every text clipboard
+    // message of the session is forwarded to the page as {t:"clip-out", text}; the client still receives it unchanged. (local -> remote) on
+    // paste intent the page is asked for the browser's clipboard ({t:"clip-need", seq}); an answer {t:"clip-set", text} is sent to the
+    // session as `cw,...`, then `cr` is sent and its `clipboard_reply,cr` (or 150 ms) counts as "the session has it"; only then is the
+    // held paste keystroke delivered (replayed as a copy the client accepts: the same flag its own paste hold uses).
+    // upstream-patch: selkies/0016
+    var clipAsm = createClipAssembler(), clipSeq = 0, clipWait = {}, clipAcks = [], clipTid = 900000, clipGesture = 0;
+    var CLIP_READ_MAX = 300, CLIP_ACK_MS = 150;
+    function openSocket() { var k; for (k in sockets) if (sockets[k].readyState === 1) return sockets[k]; return null; }
+    // The session gzips a text message of 512 characters or more when the client announced `_gz,1`: a binary frame, byte 5 then gzip.
+    // Those are inflated here (in order with the plain ones) only to look for clipboard text; the client still gets the original frame.
+    var clipChain = Promise.resolve(), clipGz = 0;
+    function clipFeed(txt) {
+        var text = clipAsm.feed(txt);
+        if (text !== null) send({ t: "clip-out", text: text });
+    }
+    function clipIn(txt) {                                       // true = swallow (our acknowledgement)
+        if (txt === "clipboard_reply,cr" && clipAcks.length) { var a = clipAcks.shift(); a(); return true; }
+        if (clipGz > 0) clipChain = clipChain.then(function () { clipFeed(txt); });
+        else clipFeed(txt);
+        return false;
+    }
+    function clipInBinary(u8) {
+        if (u8.length < 2 || u8[0] !== 5 || typeof DecompressionStream === "undefined") return;
+        var body = u8.slice(1);
+        clipGz++;
+        clipChain = clipChain.then(function () {
+            return new Response(new Blob([body]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+        }).then(function (t) { clipFeed(t); }, function () { /* not ours to report */ }).then(function () { clipGz--; });
+    }
+    function clipToSession(text) {                               // -> Promise: settled when the session has acknowledged (or 150 ms)
+        var s = openSocket(), msgs = clipSetMessages(text, ++clipTid);
+        if (!s || !msgs.length) return Promise.resolve();
+        return new Promise(function (resolve) {
+            var done = false;
+            function fin() { if (!done) { done = true; resolve(); } }
+            msgs.forEach(function (x) { s.send(x); });
+            clipAcks.push(fin); s.send("cr");
+            setTimeout(function () { var i = clipAcks.indexOf(fin); if (i >= 0) clipAcks.splice(i, 1); fin(); }, CLIP_ACK_MS);
+        });
+    }
+    function clipRequest() {                                     // -> Promise: the page answered and any new text is in the session
+        if (!cfg.popout || !cfg.clip || !port) return Promise.resolve();
+        return new Promise(function (resolve) {
+            var seq = ++clipSeq;
+            clipWait[seq] = resolve;
+            send({ t: "clip-need", seq: seq });
+            setTimeout(function () { if (clipWait[seq]) { delete clipWait[seq]; resolve(); } }, CLIP_READ_MAX);
+        });
+    }
+    function onClipMessage(m) {
+        if (m.t === "clip-state") { cfg.clip = m.on === true; return; }
+        var w = clipWait[m.seq];
+        if (m.t === "clip-none") { if (w) { delete clipWait[m.seq]; w(); } return; }
+        if (!cfg.clip || typeof m.text !== "string") { if (w) { delete clipWait[m.seq]; w(); } return; }
+        clipToSession(m.text).then(function () { delete clipWait[m.seq]; if (w) w(); });
+    }
+    var pasteGate = createPasteGate({
+        request: clipRequest, now: function () { return performance.now(); },
+        setTimer: function (f, ms) { return setTimeout(f, ms); }, clearTimer: function (t) { clearTimeout(t); }, maxMs: 450, freshMs: 300,
+        replay: function (ev) {
+            try {
+                var c = new KeyboardEvent(ev.type, ev);
+                c.__selkiesClipReplay = true; c.__edyClipReplay = true;     // the client's own paste hold ignores it; so does this gate
+                (ev.target && ev.target.dispatchEvent ? ev.target : window).dispatchEvent(c);
+            } catch (e) { /* the page is gone */ }
+        }
+    });
+    function setupClipboard() {
+        window.addEventListener("keydown", function (ev) {
+            if (!cfg.popout || !cfg.clip || ev.__edyClipReplay || !ev.isTrusted) return;
+            if (!ev.repeat && (ev.code === "ControlLeft" || ev.code === "ControlRight" || ev.code === "MetaLeft" || ev.code === "MetaRight")) pasteGate.prefetch();
+            if (pasteGate.key(ev)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+        }, true);
+        window.addEventListener("keyup", function (ev) {
+            if (!cfg.popout || !cfg.clip || ev.__edyClipReplay || !ev.isTrusted) return;
+            if (pasteGate.holding() && pasteGate.key(ev)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+        }, true);
+        window.addEventListener("focus", function () { if (cfg.popout && cfg.clip) pasteGate.prefetch(); });
+        // a click or key inside the frame is the user gesture the page may need to finish a write the browser deferred
+        ["pointerdown", "keydown"].forEach(function (t) {
+            window.addEventListener(t, function (ev) {
+                var n = performance.now();
+                if (!cfg.popout || !cfg.clip || !ev.isTrusted || n - clipGesture < 500) return;
+                clipGesture = n; send({ t: "clip-gesture" });
+            }, true);
+        });
     }
 
     // ---- 3b. mouse capture (Pointer Lock) inside the frame ------------------------------------------
@@ -644,6 +858,7 @@
     });
     if (/^[A-Za-z0-9_-]{16,64}$/.test(nonce) && window.parent !== window) {
         setupCapture();
+        setupClipboard();
         window.addEventListener("message", onCapMessage);
         window.parent.postMessage({ selkiesReady: nonce }, parentOrigin);
     } else {
