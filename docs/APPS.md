@@ -240,7 +240,7 @@ Opened, closed and retitled windows are written to the app log (the bar's **Logs
 and title only, by the broker whenever it lists the windows. The broker ops `app-windows`, `app-win-focus` and `app-win-close` act on the caller's own
 session by sid, like the other `app-*` ops.
 
-The hamburger's **Windows** submenu lists them (dialogs nested under their parent): a click switches to the window in the session; **Open in new window**
+The hamburger's **Windows** list (expanded by default since 1.23.1: shown whenever the menu opens, refreshed at once, and polled every `refreshMs` only while the menu is open and the list expanded; the **Windows** button collapses/expands it and the collapse is remembered for that pop-out's page only; schema fields `expanded` and `button` on the `windowlist` item) lists them (dialogs nested under their parent): a click switches to the window in the session; **Open in new window**
 opens a browser window for that one window (`#seat&...&sid=<sid>&win=<key>`; the click is the user gesture, so no pop-up blocker); **Close** asks it to
 close politely. A window pop-out raises its window when it attaches and closes itself when the window closes (`target-closed` with `target.win`, `why`
 `window-closed`); a window it never finds is shown as closed.

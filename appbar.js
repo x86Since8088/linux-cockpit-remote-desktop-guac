@@ -145,7 +145,28 @@
         // asks that window to close politely. opts.windows = {list() -> Promise<[{key,title,class,type,parent}]>, focus(key), close(key), popout(key)}.
         function buildWindows(item) {
             var p = openPanelOf(item), T = item.texts, ul = el(doc, "ul", { "class": "appbar-windows", id: item.id + "-list" }), msg = el(doc, "div", { "class": "appbar-msg", role: "status" });
-            var close = el(doc, "button", { type: "button", "class": "sec", id: item.id + "-close" }, T.close), timer = null;
+            var close = el(doc, "button", { type: "button", "class": "sec", id: item.id + "-close" }, T.close), timer = null, menuOpen = false;
+            var memo = opts.state || (opts.state = {}), btnItem = item.button ? items[item.button] : null;
+            // item.expanded (schema): the list is shown whenever the menu opens; the Windows button then collapses / expands it. A collapse is
+            // remembered for this page only (opts.state, never stored).
+            var expanded = has(memo, "winExpanded") ? !!memo.winExpanded : !!item.expanded;
+            p._sticky = !!item.expanded; p.hidden = !expanded;
+            function active() { return menuOpen && !p.hidden && !destroyed; }
+            function paint() {
+                var b = btnItem && btnItem.el;
+                if (!b || !item.expanded) return;
+                b.textContent = expanded ? (T.hide || btnItem.item.label) : btnItem.item.label;
+                b.setAttribute("aria-expanded", expanded ? "true" : "false");
+            }
+            p._expanded = function () { return expanded; };
+            p._toggle = function () {
+                expanded = !expanded; memo.winExpanded = expanded; p.hidden = !expanded; paint();
+                if (!expanded) { if (timer) { global.clearTimeout(timer); timer = null; } } else if (active()) load();
+            };
+            p._menu = function (on) {
+                menuOpen = on;
+                if (!on) { if (timer) { global.clearTimeout(timer); timer = null; } } else if (active()) load();
+            };
             p.appendChild(ul); p.appendChild(msg); p.appendChild(close);
             function say(t, err) { msg.textContent = t || ""; msg.className = "appbar-msg" + (err ? " err" : ""); }
             function label(w) { return (w.title || T.untitled) + (w["class"] ? " \u2014 " + w["class"] : ""); }
@@ -183,15 +204,16 @@
                 if (!opts.windows) { say(T.none, true); return Promise.resolve(); }
                 return Promise.resolve(opts.windows.list()).then(function (list) {
                     say(""); render(list || []);
-                    if (!p.hidden && opts.setTimeout !== false) {                 // while the submenu is open the list follows the session (a few seconds)
-                        if (timer) global.clearTimeout(timer);
-                        timer = global.setTimeout(function () { timer = null; if (!p.hidden && !destroyed) load(); }, T.refreshMs || 3000);
+                    if (timer) { global.clearTimeout(timer); timer = null; }
+                    if (active() && opts.setTimeout !== false) {                  // while the menu is open and the list shown it follows the session (a few seconds)
+                        timer = global.setTimeout(function () { timer = null; if (active()) load(); }, T.refreshMs || 3000);
                         if (timer && typeof timer.unref === "function") timer.unref();
                     }
                 }, function (e) { ul.textContent = ""; say(fill(T.failed, { why: e && e.message ? e.message : e }), true); });
             }
-            close.addEventListener("click", function () { api.closePanel(); });
+            close.addEventListener("click", function () { if (item.expanded) p._toggle(); else api.closePanel(); });
             p._load = load; p._list = ul;
+            paint();
             return p;
         }
         function buildPicker(item) {
@@ -275,11 +297,13 @@
             panel: function (name) { return panels[name] || []; },
             openPanel: function (name) {
                 api.closePanel();
-                (panels[name] || []).forEach(function (p) { p.hidden = false; if (p._load) p._load(); });
+                (panels[name] || []).forEach(function (p) { if (p._sticky) { if (p.hidden) p._toggle(); else if (p._load) p._load(); return; } p.hidden = false; if (p._load) p._load(); });
                 openName = name;
                 return panels[name] ? panels[name][0] : null;
             },
-            closePanel: function () { Object.keys(panels).forEach(function (k) { panels[k].forEach(function (p) { p.hidden = true; }); }); openName = null; },
+            closePanel: function () { Object.keys(panels).forEach(function (k) { panels[k].forEach(function (p) { if (!p._sticky) p.hidden = true; }); }); openName = null; },
+            // The pop-out's hamburger panel opened / closed (selkies-ui.js forwards it): the expanded Windows list is shown and polled only while it is open.
+            setMenuOpen: function (on) { Object.keys(panels).forEach(function (k) { panels[k].forEach(function (p) { if (p._menu) p._menu(!!on); }); }); },
             openName: function () { return openName; },
             say: function (text, err) { note.textContent = text || ""; note.className = "appbar-note" + (err ? " err" : ""); },
             destroy: function () { destroyed = true; if (root.parentNode) root.parentNode.removeChild(root); }
@@ -314,7 +338,11 @@
                 return call("Restart", "app-restart", {}, function () { env.say(fill(T.restarted, { name: name() })); });
             },
             newcopy: function () { /* disabled by the schema until phase A1.5b */ },
-            windows: function (item, api) { api.openPanel("windows"); },
+            windows: function (item, api) {
+                var p = api.panel ? api.panel("windows")[0] : null;
+                if (p && p._sticky && p._toggle) p._toggle();             // an expanded list: the button collapses / expands it
+                else api.openPanel("windows");
+            },
             keep: function () {
                 var want = !(env.session() && env.session().keep);
                 return Promise.resolve(env.setTimers({ keep: want })).then(function (r) {

@@ -405,6 +405,31 @@ test('windows panel: dialogs nest under their parent; click focuses, Open in new
   assert.match(r.bar.panel('windows')[0].all('div').map((d) => d.textContent).join('|'), /Asked Second image to close/);
   r.bar.closePanel();
 });
+test('windows list: expanded by default, the button collapses/expands it, polling only while the menu is open AND the list shown', async () => {
+  assert.strictEqual(byId('ab-winlist').expanded, true); assert.strictEqual(byId('ab-winlist').button, 'ab-windows');
+  let n = 0; const fast = JSON.parse(JSON.stringify(BAR)); fast.groups.forEach((g) => g.items.forEach((i) => { if (i.kind === 'windowlist') i.texts.refreshMs = 15; }));
+  const state = {}, acts = AB.createActions({ texts: {}, app: {}, view: {}, op() {}, say() {}, session() {} }); const r = mk({ schema: fast, state, actions: acts, windows: { list: async () => (n++, WINS), focus: async () => {}, close: async () => {}, popout: () => ({}) } });
+  r.bar.setFacts(FACTS);
+  const p = r.bar.panel('windows')[0], btn = r.bar.item('ab-windows');
+  assert.strictEqual(p.hidden, false, 'shown without any click'); assert.strictEqual(btn.getAttribute('aria-expanded'), 'true'); assert.strictEqual(btn.textContent, 'Hide windows');
+  await tick(60); assert.strictEqual(n, 0, 'no list call and no polling while the menu is closed');
+  r.bar.setMenuOpen(true); await tick(2); assert.strictEqual(n, 1, 'refreshed at once on open');
+  assert.strictEqual(p.all('li').filter((li) => li.getAttribute('data-key')).length, 3);
+  await tick(70); assert.ok(n >= 3, 'polls while open: ' + n);
+  r.bar.openPanel('log'); assert.strictEqual(p.hidden, false, 'opening another panel does not collapse the list'); r.bar.closePanel(); assert.strictEqual(p.hidden, false);
+  r.bar.click('ab-windows'); await tick(2);                                  // collapse
+  assert.strictEqual(p.hidden, true); assert.strictEqual(btn.getAttribute('aria-expanded'), 'false'); assert.strictEqual(btn.textContent, 'Windows\u2026');
+  const c = n; await tick(60); assert.strictEqual(n, c, 'collapsed: no polling');
+  r.bar.click('ab-windows'); await tick(2); assert.strictEqual(p.hidden, false); assert.ok(n > c, 'expanding refreshes at once'); assert.strictEqual(btn.textContent, 'Hide windows');
+  r.bar.setMenuOpen(false); await tick(5); const d = n; await tick(60); assert.strictEqual(n, d, 'menu closed: polling stops');
+  r.bar.setMenuOpen(true); await tick(2); assert.ok(n > d, 'reopen refreshes at once');
+  r.bar.click('ab-windows'); await tick(2); r.bar.setMenuOpen(false); r.bar.setMenuOpen(true); await tick(2);
+  assert.strictEqual(p.hidden, true, 'a collapse survives closing and reopening the menu'); const e = n; await tick(40); assert.strictEqual(n, e);
+  const r2 = mk({ schema: fast, state, actions: acts, windows: { list: async () => WINS } }); r2.bar.setFacts(FACTS);
+  assert.strictEqual(r2.bar.panel('windows')[0].hidden, true, 'the page state (not storage) keeps the collapse over a re-mount');
+  const r3 = mk({ schema: fast, windows: { list: async () => WINS } }); assert.strictEqual(r3.bar.panel('windows')[0].hidden, false, 'a new page starts expanded');
+  r.bar.setMenuOpen(true); r.bar.click('ab-windows'); r.bar.destroy(); const f = n; await tick(40); assert.strictEqual(n, f);
+});
 test('windows panel: a failure is said, an empty list is said, and the actions call the broker ops by window key', async () => {
   const r = mk({ windows: { list: async () => [], focus: async () => { throw new Error('This window was closed.'); }, close: async () => {} } });
   r.bar.setFacts(FACTS); const p = r.bar.openPanel('windows'); await tick(5);

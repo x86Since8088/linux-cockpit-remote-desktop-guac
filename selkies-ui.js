@@ -555,7 +555,7 @@
     }
 
     // ---- the application bar (appbar.js, schema/apps-page.json x-appbar): shown only in an APPLICATION pop-out -----------------------
-    var barSchema = null, bar = null, barPollTimer = null, barTickTimer = null, sessRow = null, muted = false, barSeq = 0;
+    var barSchema = null, bar = null, barPollTimer = null, barTickTimer = null, sessRow = null, muted = false, barSeq = 0, menuOpen = false, barState = {};
     function barTexts() { return (barSchema && barSchema.texts) || {}; }
     function loadBarSchema() {
         if (barSchema) return Promise.resolve(barSchema);
@@ -656,7 +656,7 @@
             var transfer = global.GuacAppBar.createTransfer(function (name, extra) { return ctl.appOp(name, extra, 60000); });
             var e = barEnv(transfer);
             bar = global.GuacAppBar.create({
-                schema: sc, doc: global.document, host: host, S: global.GuacSessionForm, actions: global.GuacAppBar.createActions(e), transfer: transfer, save: saveBlob,
+                schema: sc, doc: global.document, host: host, S: global.GuacSessionForm, state: barState, actions: global.GuacAppBar.createActions(e), transfer: transfer, save: saveBlob,
                 confirm: function (t) { return env.confirm ? env.confirm(t) : global.confirm(t); },
                 iconNode: function (ic) { return global.GuacAppsUI && global.GuacAppsUI.iconNode ? global.GuacAppsUI.iconNode(ic) : null; },
                 windows: { list: windowsList, focus: function (k) { return windowsOp("app-win-focus", k); }, close: function (k) { return windowsOp("app-win-close", k); },
@@ -664,6 +664,7 @@
                 readLog: function (n) { return ctl.appOp("app-log", { lines: n }).then(function (r) { if (!r || !r.ok) throw new Error((r && (r.message || r.reason)) || "failed"); return r.lines || []; }); }
             });
             bar.setFacts(barFacts());
+            bar.setMenuOpen(menuOpen);
             pollSession();
             startWinWatch(po);
             barPollTimer = global.setInterval(pollSession, 10000);
@@ -990,7 +991,7 @@
         });
     }
 
-    global.GuacSelkiesUI = { whenProbed: function () { return probed; }, connectPopoutApp: connectPopoutApp, init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
+    global.GuacSelkiesUI = { menuToggled: function (on) { menuOpen = !!on; if (bar) bar.setMenuOpen(menuOpen); }, whenProbed: function () { return probed; }, connectPopoutApp: connectPopoutApp, init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
                              _wording: wording, _onStreamClose: onStreamClose, _seed: function (o) { if (o.curApp !== undefined) curApp = o.curApp; if (o.active !== undefined) { isActive = !!o.active; intentional = !o.active; } }, _onTargetClosed: onTargetClosed, _onWindowMessage: onWindowMessage, _openWindowPopout: openWindowPopout, _startWinWatch: startWinWatch, _popoutHash: popoutHash, whenBarSchema: loadBarSchema, mountAppBar: mountAppBar, unmountAppBar: unmountAppBar, appBar: function () { return bar; }, connectApp: connectApp, openApp: openApp, appOpenIn: appOpenIn, appPopoutName: appPopoutName, _takeHandoff: takeHandoff, stopSession: stopSession, currentApp: function () { return curApp; },

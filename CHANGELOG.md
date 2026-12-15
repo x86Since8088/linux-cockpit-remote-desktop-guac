@@ -1,3 +1,9 @@
+## 1.23.1.20261214 - 2026-12-14
+
+- **The Windows list is expanded by default.** In an application pop-out the hamburger menu now shows the window list as soon as it opens (no click on "Windows…" first); the list is refreshed at once on open. The button became a collapse/expand toggle ("Hide windows" / "Windows…", `aria-expanded`); a collapse is remembered for that pop-out's page only (page state, nothing stored, other windows start expanded). Schema-driven: `windowlist` items in `schema/apps-page.json` `x-appbar` take `expanded` (bool) and `button` (id of the toggle button), and the text `hide`.
+- **Polling only while it is visible.** The list is polled (`refreshMs`, 3 s) only while the hamburger panel is open AND the list is expanded; closing the panel or collapsing stops it. `appbar.js` `setMenuOpen(on)`; `hamburger.js` `onToggle` is forwarded by `guac-rdp.js` to `GuacSelkiesUI.menuToggled`. Opening another submenu (Logs, Timers, ...) no longer collapses the list.
+- Tests: `tests/js/app_bar.test.js` (default expanded, toggle, polling start/stop on open/close/collapse, collapse memory).
+
 ## 1.23.0.20261214 - 2026-12-14
 
 Scope (owner 2026-12-14): **Selkies pop-out windows only**; the in-page view is unchanged. Details and the measuring harness: docs/SELKIES.md "Pop-out stream delays".
