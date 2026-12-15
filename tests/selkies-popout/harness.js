@@ -88,7 +88,7 @@ const WORKER_HOOK = () => {
 };
 async function run(srv, browser, label, query, scenario) {
     const port = srv.address().port, log = [], cons = [];
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, permissions: /clip=/.test(query) && !/perm=0/.test(query) ? ["clipboard-read", "clipboard-write"] : [] });
     await ctx.addInitScript(WORKER_HOOK);
     const page = await ctx.newPage();
     const T0 = Date.now(), conns = {};
@@ -170,6 +170,115 @@ const clipboard = async (ctx) => {
                           clipboard_logs: ctx.cons.filter((c) => /lipboard/.test(c.text)).map((c) => c.text.slice(0, 160)) } };
 };
 
+// ---- text clipboard round trip (remote <-> local), selkies/0016 -------------------------------------------------------
+// X-side helper: tests/selkies-popout/xclip_gtk.py on the session's own display (GDK_BACKEND=x11, DISPLAY = --display, XAUTHORITY from the env).
+const { spawnSync, spawn } = require("child_process");
+const xenv = () => Object.assign({}, process.env, { GDK_BACKEND: "x11", DISPLAY: arg("display", process.env.SELKIES_DISPLAY || ":5") });
+const xset = (text, ms) => {
+    const p = spawn("python3", [path.join(__dirname, "xclip_gtk.py"), "set", "-", String(ms || 4000)], { env: xenv(), stdio: ["pipe", "ignore", "ignore"] });
+    p.stdin.end(text); return p;
+};
+const xget = () => spawnSync("python3", [path.join(__dirname, "xclip_gtk.py"), "get"], { env: xenv(), timeout: 8000, maxBuffer: 16 << 20 }).stdout.toString();
+const setLocal = async (ctx, t) => { await ctx.page.evaluate((x) => navigator.clipboard.writeText(x), t); await ctx.sleep(500); };   // 500 ms: past the paste gate's "fresh" window
+const readLocal = (top) => top.evaluate(() => navigator.clipboard.readText().catch((e) => "ERR " + e.name));
+const sent = (ctx, re, from) => ctx.log.slice(from || 0).filter((e) => e.dir === "c2s" && re.test(e.text));
+// the server's text clipboard messages are set on the X side by a throwaway owner process; the page then gets them via the real socket
+async function remoteToLocal(ctx, text) {
+    const p = xset(text, 3500); await ctx.sleep(1800); p.kill();
+    return readLocal(ctx.page);
+}
+async function focusStream(ctx) { await ctx.page.mouse.click(600, 400); await ctx.sleep(400); }
+const keyOrder = (ctx, from, key) => {       // index of the first `cw,`/`cws,` and of the first key event for `key` (a keysym) after `from`
+    const l = ctx.log.slice(from).filter((e) => e.dir === "c2s");
+    const w = l.findIndex((e) => /^cw[s,]/.test(e.text)), k = l.findIndex((e) => new RegExp("^kd," + key + "$").test(e.text));
+    return { cw_index: w, key_index: k, cw_before_key: w >= 0 && k >= 0 && w < k, cw_to_key_ms: w >= 0 && k >= 0 ? l[k].t - l[w].t : null };
+};
+const SECRET_A = "round-trip A \u00e9\u4e2d\ud83d\ude00 ", SECRET_B = "local B \u00fc\u00df ";
+const NOCLIP = "fullscreen; autoplay; screen-wake-lock";      // the iframe allow= without clipboard-read/-write: the frame itself can never touch the clipboard
+const clipRoundtrip = async (ctx) => {
+    const top = ctx.page, out = {};
+    await top.bringToFront(); await focusStream(ctx);
+    // remote -> local
+    const a = SECRET_A + Date.now();
+    out.remote_to_local = { ok: (await remoteToLocal(ctx, a)) === a };
+    // local -> remote by Ctrl+V
+    await focusStream(ctx);
+    const b = SECRET_B + Date.now();
+    await setLocal(ctx, b);
+    let n0 = ctx.log.length; const t0 = Date.now();
+    await top.keyboard.press("Control+V"); await ctx.sleep(1200);
+    out.ctrl_v = Object.assign({ remote_has_it: xget() === b, cw_sent: sent(ctx, /^cw,/, n0).length, key_events: sent(ctx, /^k[du],/, n0).map((e) => e.text) }, keyOrder(ctx, n0, "(86|118)"));
+    // the same text again: nothing is sent twice, the keystroke still goes through
+    n0 = ctx.log.length; await top.keyboard.press("Control+V"); await ctx.sleep(800);
+    out.ctrl_v_again = { cw_sent: sent(ctx, /^cw[s,]/, n0).length, key_events: sent(ctx, /^kd,/, n0).length };
+    // Shift+Insert
+    const c = "shift-insert C " + Date.now();
+    await setLocal(ctx, c);
+    n0 = ctx.log.length; await top.keyboard.press("Shift+Insert"); await ctx.sleep(1000);
+    out.shift_insert = Object.assign({ remote_has_it: xget() === c }, keyOrder(ctx, n0, 65379));
+    // a text over the chunk size, both ways (600 KB of 2-byte characters + ASCII)
+    const big = ("\u00e9abcdefg".repeat(60000)).slice(0, 600000) + Date.now();
+    await setLocal(ctx, big);
+    n0 = ctx.log.length; await top.keyboard.press("Control+V"); await ctx.sleep(2500);
+    out.big_local_to_remote = { ok: xget() === big, chunked: sent(ctx, /^cws,/, n0).length === 1 && sent(ctx, /^cwe,/, n0).length === 1 };
+    const big2 = "R".repeat(500000) + "\u4e2d" + Date.now();
+    out.big_remote_to_local = { ok: (await remoteToLocal(ctx, big2)) === big2 };
+    // over the cap (1 MiB): not forwarded either way
+    const huge = "H".repeat(1100000);
+    await setLocal(ctx, "before-huge");
+    const keep = await remoteToLocal(ctx, huge);
+    out.huge_remote_to_local_dropped = keep === "before-huge";
+    await setLocal(ctx, huge);
+    n0 = ctx.log.length; await top.keyboard.press("Control+V"); await ctx.sleep(1000);
+    out.huge_local_to_remote_dropped = sent(ctx, /^cw[sd,]/, n0).length === 0;
+    // never in a log line
+    const secrets = [SECRET_A, SECRET_B, "shift-insert C", "RRRRRRRR"];
+    out.console_leaks = ctx.cons.filter((x) => secrets.some((s) => x.text.indexOf(s) >= 0)).length;
+    out.console_clip = ctx.cons.filter((x) => /lipboard|aste/.test(x.text)).map((x) => x.text.slice(0, 160));
+    out.states = await top.evaluate(() => window.__clipStates);
+    out.s2c_clip = ctx.log.filter((e) => e.dir === "s2c" && /^clipboard/.test(e.text)).reduce((m, e) => { const k = e.text.split(",")[0]; m[k] = (m[k] || 0) + 1; return m; }, {});
+    return { clip_roundtrip: out };
+};
+const clipOff = async (ctx) => {          // clip=0: the Clipboard setting is off; nothing moves; then switched on live
+    const top = ctx.page, out = {};
+    await top.bringToFront();
+    await setLocal(ctx, "untouched-local");
+    const a = "off-remote " + Date.now();
+    out.remote_to_local_blocked = (await remoteToLocal(ctx, a)) === "untouched-local";
+    await focusStream(ctx);
+    await setLocal(ctx, "off-local " + Date.now());
+    const n0 = ctx.log.length; await top.keyboard.press("Control+V"); await ctx.sleep(800);
+    out.local_to_remote_blocked = sent(ctx, /^cw[sd,]/, n0).length === 0 && sent(ctx, /^kd,(86|118)$/, n0).length === 1;
+    out.states_off = await top.evaluate(() => window.__clipStates.slice());
+    await top.evaluate(() => window.__setClip(true)); await ctx.sleep(300);
+    const b = "now-on " + Date.now();
+    out.after_switch_on = (await remoteToLocal(ctx, b)) === b;
+    out.states_on = await top.evaluate(() => window.__clipStates.slice());
+    return { clip_off: out };
+};
+const clipDenied = async (ctx) => {       // the browser refuses clipboard-read: the page says so; the keystroke still goes through
+    const top = ctx.page, out = {};
+    await top.bringToFront(); await focusStream(ctx);
+    const n0 = ctx.log.length; const t0 = Date.now();
+    await top.keyboard.press("Control+V"); await ctx.sleep(1500);
+    out.states = await top.evaluate(() => window.__clipStates.slice());
+    out.cw_sent = sent(ctx, /^cw[sd,]/, n0).length;
+    out.key_delivered = sent(ctx, /^kd,(86|118)$/, n0).length === 1;
+    return { clip_denied: out };
+};
+const clipPending = async (ctx) => {      // a write while the page is not focused waits for focus
+    const top = ctx.page, out = {};
+    await top.bringToFront();
+    await top.evaluate(() => navigator.clipboard.writeText("old-local"));
+    await top.evaluate(() => { window.__realHasFocus = document.hasFocus.bind(document); document.hasFocus = () => false; });
+    const a = "pending " + Date.now();
+    out.while_unfocused = await remoteToLocal(ctx, a);
+    await top.evaluate(() => { document.hasFocus = window.__realHasFocus; window.dispatchEvent(new Event("focus")); });
+    await ctx.sleep(500);
+    out.after_focus_ok = (await readLocal(top)) === a;
+    return { clip_pending: out };
+};
+
 (async () => {
     const srv = await serve();
     const browser = await chromium.launch({ args: ["--autoplay-policy=no-user-gesture-required"] });
@@ -184,6 +293,10 @@ const clipboard = async (ctx) => {
         ["long-hide-show", "after", "popout=1&hp=3&allow=" + encodeURIComponent(wide), hideShow(5000)],
         ["clipboard", "before", "popout=0", clipboard],
         ["clipboard", "after", "popout=1&hp=10", clipboard],
+        ["clip-roundtrip", "after", "popout=1&hp=10&clip=1&allow=" + encodeURIComponent(NOCLIP), clipRoundtrip],
+        ["clip-off", "after", "popout=1&hp=10&clip=0&allow=" + encodeURIComponent(NOCLIP), clipOff],
+        ["clip-denied", "after", "popout=1&hp=10&clip=1&perm=0&allow=" + encodeURIComponent(NOCLIP), clipDenied],
+        ["clip-pending", "after", "popout=1&hp=10&clip=1&allow=" + encodeURIComponent(NOCLIP), clipPending],
         ["probes", "before", "popout=0", probes],
         ["probes", "after", "popout=1&hp=10&allow=" + encodeURIComponent(wide), probes]
     ];

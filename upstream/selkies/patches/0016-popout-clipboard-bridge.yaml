@@ -1,0 +1,48 @@
+# edy-rdp:schema upstream-patch
+id: "0016"
+slug: popout-clipboard-bridge
+title: "Pop-out: clipboard text both ways through the page (the sandboxed frame has no clipboard)"
+why: >-
+  The client runs in a sandboxed opaque-origin frame; navigator.clipboard there is unusable (no clipboard-read/-write grant for an opaque
+  origin; the client's own engine failed on every focus, copy and paste). The Cockpit-origin page can use the clipboard, so in a pop-out
+  the shell is the adapter between the client's session socket and the page, over the existing MessagePort. (1) Remote -> local: every
+  text clipboard message of the session (`clipboard,<b64>`, or `clipboard_start,text/plain,<n>` + `clipboard_data,<b64>`... +
+  `clipboard_finish`, also inside the gzip frame the session uses for texts of 512+ characters: a binary frame, byte 5 then gzip) is
+  reassembled and sent to the page as {t:"clip-out"}; the client still receives the original. (2) Local -> remote: on paste intent
+  (Ctrl/Cmd+V, Shift+Insert; and the Ctrl/Meta key or the window focus as a prefetch) the page is asked for the browser clipboard
+  ({t:"clip-need"}); an answer is sent to the session as `cw,<b64>` (`cws,`/`cwd,`/`cwe,` chunks from 192 KiB), followed by `cr`, whose
+  `clipboard_reply,cr` (or 150 ms) acknowledges it. The paste keystroke is held until then (at most 450 ms) and replayed as a copy
+  flagged `__selkiesClipReplay`, the flag the client's own paste hold ignores. (3) In a pop-out navigator.clipboard is hidden from the
+  frame so the client's own engine takes its "no clipboard" branch quietly. Text only, 1 MiB cap per direction, nothing logged. Depends
+  on the client keeping these message names and the `__selkiesClipReplay` flag, on the session answering `cr` with `clipboard_reply,cr`
+  after processing earlier messages, and on the client still checking navigator.clipboard before using it.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["createClipAssembler", "clipSetMessages", "isPasteKey", "createPasteGate", "clipIn", "clipInBinary", "clipToSession", "clipRequest", "setupClipboard"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "a.data.startsWith(`clipboard,`)"
+  - file: "selkies-core.js"
+    literal: "a.data.startsWith(`clipboard_start,`)"
+  - file: "selkies-core.js"
+    literal: "a.data.startsWith(`clipboard_data,`)"
+  - file: "selkies-core.js"
+    literal: "a.data===`clipboard_finish`"
+  - file: "selkies-core.js"
+    literal: "a.data.startsWith(`clipboard_reply,`)"
+  - file: "selkies-core.js"
+    literal: "r(s?`cw,${i}`:`cb,${t},${i}`)"
+  - file: "selkies-core.js"
+    literal: "r(s?`cws,${l},${c}`:`cbs,${l},${t},${c}`)"
+  - file: "selkies-core.js"
+    literal: "m.send(`cr`)"
+  - file: "selkies-core.js"
+    literal: "__selkiesClipReplay"
+  - file: "selkies-core.js"
+    literal: "new Uint8Array(t,0,1)[0]===5"

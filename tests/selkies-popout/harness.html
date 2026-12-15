@@ -1,7 +1,8 @@
 <!doctype html>
 <!-- Pop-out harness page (tests/selkies-popout/harness.js). It plays the part of selkies-ui.js showFrame(): a sandboxed frame, the nonce
      handshake, one MessagePort handed to the frame, the boot message. The broker is replaced by __hx(), a Playwright binding that bridges
-     to a REAL Selkies server over its unix socket. Query: popout=1|0  hp=<hide_pause_after>  allow=<the iframe allow= attribute>. -->
+     to a REAL Selkies server over its unix socket. Query: popout=1|0  hp=<hide_pause_after>  allow=<the iframe allow= attribute>  clip=1|0 (the session's Clipboard setting; with it the page side of
+     the clipboard bridge, selkies-client.js createClipboardSync, is wired the way selkies-ui.js does it). -->
 <meta charset="utf-8"><title>harness</title>
 <body style="margin:0"><div id="display" style="width:100vw;height:100vh"></div>
 <script src="/selkies-client.js"></script>
@@ -9,6 +10,9 @@
 (function () {
     var q = new URLSearchParams(location.search);
     var popout = q.get("popout") === "1", hp = Number(q.has("hp") ? q.get("hp") : 10);
+    var clipOn = q.get("clip") === "1", hasClip = q.has("clip");
+    window.__clipOn = clipOn; window.__clipStates = [];
+    var sync = null;
     var allow = q.has("allow") ? q.get("allow") : "clipboard-read; clipboard-write; fullscreen; autoplay";
     var streams = {}, n = 0, enc = new TextEncoder(), dec = new TextDecoder();
     function b64(u8) { var s = ""; for (var i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); }
@@ -30,7 +34,7 @@
                 info.modules.forEach(function (nm) { modules[nm] = by[nm]; });
                 info.styles.forEach(function (nm) { styles.push(by[nm]); });
                 var boot = { t: "boot", modules: modules, styles: styles, entry: info.entry };
-                if (popout) { boot.popout = true; boot.hidePauseAfter = hp; }      // what selkies-ui.js adds for a pop-out
+                if (popout) { boot.popout = true; boot.hidePauseAfter = hp; if (hasClip) boot.clip = window.__clipOn; }      // what selkies-ui.js adds for a pop-out
                 return boot;
             });
         });
@@ -46,11 +50,20 @@
         handed = true;
         loadBoot().then(function (boot) {
             var ch = new MessageChannel();
-            window.__bridge = window.GuacSelkiesLib.createPortBridge(ctl, ch.port1, { onViolation: function (w) { console.log("HARNESS violation " + w); } });
+            if (popout && hasClip) {
+                sync = window.GuacSelkiesLib.createClipboardSync({ enabled: function () { return window.__clipOn; }, nav: navigator.clipboard, perms: navigator.permissions,
+                    hasFocus: function () { return document.hasFocus(); }, post: function (m) { if (window.__bridge) window.__bridge.post(m); },
+                    onState: function (st) { window.__clipStates.push(st); } });
+                sync.refresh(); sync.watchPermission();
+                window.addEventListener("focus", function () { sync.focus(); });
+                window.__sync = sync;
+            }
+            window.__bridge = window.GuacSelkiesLib.createPortBridge(ctl, ch.port1, { onClip: sync ? sync.onFrame : null, onViolation: function (w) { console.log("HARNESS violation " + w); } });
             f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);
             ch.port1.postMessage(boot);
         });
     });
+    window.__setClip = function (on) { window.__clipOn = !!on; if (sync) { sync.refresh(); window.__bridge.post({ t: "clip-state", on: !!on }); } };
     f.src = base + "index.html?socket_worker=false#" + nonce;
     document.getElementById("display").appendChild(f);
 })();

@@ -4408,6 +4408,7 @@
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
             idleToast: showActionToast,
             popoutApp: function () { return POPOUT_APP; },
+            clipboardOn: function () { var e = $("opt-clipboard"); return !e || e.checked; },                                                  // the session's Clipboard setting (#opt-clipboard / URL clip=): off = no clipboard bridge either way
             isPopout: function () { return !!(SEAT_MODE || POPOUT_APP); },                                  // a window of its own (desktop or application): the stream-delay adapters apply
             hidePauseAfter: function () { var e = $("opt-hidepause"); return e ? e.value : null; },        // session field hide_pause_after (seconds; -1 never, 0 at once)
             appBarHost: function () { return POPOUT_APP ? $("appbar-host") : null; },          // the application bar lives in the pop-out's menu panel, nowhere else

@@ -302,13 +302,55 @@
     // The boot message for a pop-out window: the same client files plus {popout, hidePauseAfter} (selkies-shell.js switches its pop-out adapters on).
     function popoutBoot(boot) {
         var v = env.hidePauseAfter ? parseInt(env.hidePauseAfter(), 10) : NaN;
-        return Object.assign({}, boot, { popout: true, hidePauseAfter: isFinite(v) && v >= -1 && v <= 86400 ? v : 10 });
+        return Object.assign({}, boot, { popout: true, hidePauseAfter: isFinite(v) && v >= -1 && v <= 86400 ? v : 10, clip: clipEnabled() });
+    }
+    // ---- the clipboard of a pop-out (selkies-client.js createClipboardSync; the frame's side is selkies-shell.js, patch selkies/0016) ----
+    // The sandboxed frame cannot touch the clipboard; this page can. The session's Clipboard setting (#opt-clipboard, URL clip=) switches it
+    // both ways. Status in the hamburger panel: on / off / permission denied. Contents are never logged.
+    var clipSync = null, clipOff = null, clipNotified = false;
+    var CLIP_TEXT = {
+        on: "Clipboard: on (text, both ways; the window must be focused)",
+        off: "Clipboard: off (the Clipboard box in the Session window is not ticked)",
+        denied: "Clipboard: permission denied. Allow clipboard access for this site in the browser's site settings, then click in this window.",
+        unsupported: "Clipboard: not available (the browser offers no clipboard to this page)"
+    };
+    function clipEnabled() { return env && env.clipboardOn ? !!env.clipboardOn() : true; }
+    function showClipState(st) {
+        var doc = global.document, host = doc && doc.getElementById("seatbar");
+        if (!host) return;
+        var el = doc.getElementById("selkies-clip-status");
+        if (!el) {
+            el = doc.createElement("div"); el.id = "selkies-clip-status"; el.className = "muted seat-clip"; el.setAttribute("role", "status"); el.setAttribute("aria-live", "polite");
+            host.appendChild(el);
+        }
+        el.textContent = CLIP_TEXT[st] || ""; el.setAttribute("data-state", st);
+        if (st === "denied" && !clipNotified) { clipNotified = true; if (env.appToast) env.appToast(CLIP_TEXT.denied); }     // one notice, then the status line stays
+    }
+    function startClipSync() {
+        stopClipSync();
+        var nav = global.navigator || {}, doc = global.document;
+        clipSync = lib.createClipboardSync({
+            enabled: clipEnabled, nav: nav.clipboard, perms: nav.permissions, hasFocus: function () { return !!doc.hasFocus(); },
+            post: function (m) { if (bridge) bridge.post(m); }, onState: showClipState
+        });
+        clipSync.refresh(); clipSync.watchPermission();
+        var onFocus = function () { if (clipSync) clipSync.focus(); };
+        global.addEventListener("focus", onFocus);
+        clipOff = function () { global.removeEventListener("focus", onFocus); };
+        return clipSync;
+    }
+    function stopClipSync() { if (clipOff) { clipOff(); clipOff = null; } clipSync = null; }
+    function clipSettingChanged() {          // the Clipboard box was (un)ticked while connected
+        if (!clipSync) return;
+        clipSync.refresh();
+        if (bridge) bridge.post({ t: "clip-state", on: clipEnabled() });
     }
     function randomNonce() {
         var a = new Uint8Array(24); global.crypto.getRandomValues(a);
         return btoa(String.fromCharCode.apply(null, a)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
     }
     function closeBridge() {
+        stopClipSync();
         if (msgListener) { global.removeEventListener("message", msgListener); msgListener = null; }
         if (bridge) { bridge.close(); bridge = null; }
     }
@@ -382,6 +424,7 @@
         // A pop-out also delegates screen-wake-lock (the client keeps the screen on while it streams; the default allowlist is 'self', so the
         // sandboxed frame is refused without it). focus-without-user-activation cannot be delegated (an origin-trial feature): the frame parks that call.
         var popout = !!(env.isPopout && env.isPopout());
+        var clip = popout ? startClipSync() : null;
         f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen; autoplay" + (popout ? "; screen-wake-lock" : ""));
         f.setAttribute("referrerpolicy", "no-referrer");
         capNonce = nonce;
@@ -395,7 +438,7 @@
                 if (frame !== f || !isActive) return;
                 var ch = new MessageChannel();
                 bridge = lib.createPortBridge(ctl, ch.port1, {
-                    onStreamOpen: onStreamOpen, onStreamClose: onStreamClose,
+                    onStreamOpen: onStreamOpen, onStreamClose: onStreamClose, onClip: clip ? clip.onFrame : null,
                     onViolation: function (why) { setBar("The Selkies frame misbehaved (" + why + "); connection closed."); env.setStatus("Selkies frame closed: " + why, "err"); }
                 });
                 f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);   // "*": an opaque origin cannot be named
@@ -963,6 +1006,8 @@
         global.document.addEventListener("fullscreenchange", onFsChange);
         global.document.addEventListener("webkitfullscreenchange", onFsChange);
         if (en) en.addEventListener("click", endSession);
+        var oc = $("opt-clipboard");
+        if (oc) oc.addEventListener("change", clipSettingChanged);
         var dc = $("selkies-disconnect");
         if (dc) dc.addEventListener("click", disconnect);
         // the Streaming and companion fields' change events are bound by the Session form (env.form.bind)
