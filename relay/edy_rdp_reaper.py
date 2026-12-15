@@ -94,7 +94,14 @@ def greeter_connection_marks(sessions, now, ttl):
     for s in sessions:
         if s.get("scenario") != "greeter":
             continue
-        connected = s.get("live") or s.get("state") in ("connecting", "active")
+        # `live` (a data connection is open in the relay NOW) is authoritative
+        # when present. A stale state=active entry left from before a relay
+        # restart has live=False and must not protect anything. Only a relay
+        # too old to report `live` falls back to the recorded state.
+        if "live" in s:
+            connected = s["live"] is True
+        else:
+            connected = s.get("state") in ("connecting", "active")
         if not connected and now - (s.get("last_seen") or 0) >= ttl:
             continue
         marks.append(s.get("created") or 0)

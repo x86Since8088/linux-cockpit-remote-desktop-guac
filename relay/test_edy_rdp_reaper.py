@@ -36,12 +36,22 @@ class ReapGreeters(unittest.TestCase):
 
     def test_connected_greeter_older_than_ttl_is_kept(self):
         # session c8 started 89 s ago, relay conn created 91 s ago and still active
-        self.assertEqual(self.run_reap([entry("active", NOW - 91)], {"c8": 89}), set())
+        self.assertEqual(self.run_reap([entry("active", NOW - 91, live=True)], {"c8": 89}), set())
 
     def test_connecting_and_live_are_kept(self):
-        self.assertEqual(self.run_reap([entry("connecting", NOW - 91)], {"c8": 89}), set())
+        self.assertEqual(self.run_reap([entry("connecting", NOW - 91, live=True)], {"c8": 89}), set())
         self.assertEqual(self.run_reap([entry("disconnected", NOW - 500, NOW - 400, live=True)],
                                        {"c8": 450}), set())
+
+    def test_stale_active_not_live_entry_does_not_protect(self):
+        # left over from before a relay restart: state=active, live=False, hours old
+        stale = [entry("active", NOW - 21600, NOW - 21000), entry("active", NOW - 9000, NOW - 9000)]
+        self.assertEqual(self.run_reap(stale, {"c8": 120}), {"c8"})
+
+    def test_state_fallback_when_live_key_absent(self):
+        e = entry("active", NOW - 91)
+        del e["live"]
+        self.assertEqual(self.run_reap([e], {"c8": 89}), set())
 
     def test_disconnected_over_ttl_is_reaped(self):
         s = [entry("disconnected", NOW - 300, NOW - 200)]
@@ -59,7 +69,7 @@ class ReapGreeters(unittest.TestCase):
 
     def test_older_leftover_reaped_while_newer_connection_active(self):
         # leftover started 600 s ago; the live connection began 90 s ago
-        got = self.run_reap([entry("active", NOW - 90)], {"old": 600, "c8": 88})
+        got = self.run_reap([entry("active", NOW - 90, live=True)], {"old": 600, "c8": 88})
         self.assertEqual(got, {"old"})
 
     def test_control_socket_down_only_hard_cap(self):

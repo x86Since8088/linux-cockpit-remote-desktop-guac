@@ -188,7 +188,8 @@ class SessionRegistry:
               greeter_ttl=GREETER_DISCONNECT_TTL,
               session_ttl=SESSION_DISCONNECT_TTL,
               connecting_ttl=CONNECTING_TTL,
-              ephemeral_ttl=EPHEMERAL_DISCONNECT_TTL):
+              ephemeral_ttl=EPHEMERAL_DISCONNECT_TTL,
+              is_live=None):
         """Return a list of (uuid, uid, scenario, reason) that should be reaped,
         and remove them from the registry. Policy:
           * DISCONNECTED session in an EPHEMERAL scenario (console/mirror, remote,
@@ -202,6 +203,10 @@ class SessionRegistry:
             (I29), a real desktop -- NOT the deprecated 3390 bare greeter, so it is
             NOT reaped at 60s. Actual GDM greeter *OS* sessions are reaped
             separately by the reaper's loginctl pass using greeter_ttl.
+          * ACTIVE whose connection is gone (is_live(uuid) False, e.g. left over
+            from before a relay restart; nothing refreshes last_seen of an active
+            entry) and idle > session_ttl -> reap. Only when is_live is given:
+            without it the registry cannot tell a long-lived live session apart.
           * CONNECTING that never became active -> reap after connecting_ttl.
         """
         reap = []
@@ -216,6 +221,9 @@ class SessionRegistry:
                                 s.scenario, ephemeral_ttl)
                     elif age > session_ttl:
                         reason = "session idle >%ds" % session_ttl
+                elif s.state == ACTIVE and is_live is not None:
+                    if age > session_ttl and not is_live(uuid):
+                        reason = "active but no live connection, idle >%ds" % session_ttl
                 elif s.state == CONNECTING:
                     if age > connecting_ttl:
                         reason = "stuck connecting >%ds" % connecting_ttl
