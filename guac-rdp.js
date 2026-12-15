@@ -1468,7 +1468,8 @@
     // TESTHOOK:FOCUSSTREAM:END
     function makeSeatMenu(bar) {
         if (!window.GuacHamburger) return null;
-        seatMenu = window.GuacHamburger.create({ win: window, doc: document, storage: window.localStorage, kind: POPOUT_APP ? "app" : "desktop", panel: bar, returnFocus: focusStream });
+        seatMenu = window.GuacHamburger.create({ win: window, doc: document, storage: window.localStorage, kind: POPOUT_APP ? "app" : "desktop", panel: bar, returnFocus: focusStream,
+            onToggle: function (on) { if (window.GuacSelkiesUI && window.GuacSelkiesUI.menuToggled) window.GuacSelkiesUI.menuToggled(on); } });
         return seatMenu;
     }
 

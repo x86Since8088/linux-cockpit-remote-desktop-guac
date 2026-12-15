@@ -1088,7 +1088,10 @@
             "id": "ab-winlist",
             "kind": "windowlist",
             "open": "windows",
+            "expanded": true,
+            "button": "ab-windows",
             "texts": {
+              "hide": "Hide windows",
               "empty": "The application has no window open yet.",
               "none": "The window list is not available.",
               "untitled": "(untitled)",
