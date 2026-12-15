@@ -5,7 +5,7 @@
 #
 #   * Prunes the relay's session registry (removes stale/closed entries).
 #   * Terminates GDM greeter logind sessions that have been disconnected for
-#     >60s WITHOUT a logon (KNOWN_ISSUES I13; the "greeters closed after 60s
+#     >60s WITHOUT a logon AND with no client connected (KNOWN_ISSUES I13; the "greeters closed after 60s
 #     unless a logon occurred" requirement). A greeter that became a real user
 #     session (logged_on) is left alone until the longer session TTL.
 #
@@ -74,12 +74,72 @@ def session_prop(sid, prop):
     return _run(["loginctl", "show-session", sid, "-p", prop, "--value"]).strip()
 
 
-def reap_greeters(ttl=GREETER_DISCONNECT_TTL, dry_run=False):
-    """Terminate seatless Class=greeter gdm-greeter* sessions older than ttl
-    (RDP Remote-Login leftovers). NEVER reap:
+# A logind greeter session starts a moment AFTER the relay registers its
+# connection (observed 1-4 s: relay conn 01:20:10, gdm-greeter session 01:20:11).
+# A session counts as belonging to a connection when it started no earlier than
+# the connection's registry `created` minus this slack.
+GREETER_START_SLACK = 15
+# FAIL-SAFE cap: with no registry view we cannot tell a greeter somebody is
+# looking at from a leftover, so only a greeter older than this is reaped.
+GREETER_HARD_CAP = 1800
+
+
+def greeter_connection_marks(sessions, now, ttl):
+    """From the relay's `list` reply, return the `created` times of every
+    scenario=greeter registry entry that still holds a greeter open: a client
+    attached (state connecting/active, or `live`), or disconnected for LESS than
+    ttl (still inside its grace period). A greeter older than ttl whose entry is
+    gone or disconnected > ttl is not marked, i.e. it is a leftover."""
+    marks = []
+    for s in sessions:
+        if s.get("scenario") != "greeter":
+            continue
+        # `live` (a data connection is open in the relay NOW) is authoritative
+        # when present. A stale state=active entry left from before a relay
+        # restart has live=False and must not protect anything. Only a relay
+        # too old to report `live` falls back to the recorded state.
+        if "live" in s:
+            connected = s["live"] is True
+        else:
+            connected = s.get("state") in ("connecting", "active")
+        if not connected and now - (s.get("last_seen") or 0) >= ttl:
+            continue
+        marks.append(s.get("created") or 0)
+    return marks
+
+
+def greeter_is_protected(start, marks, slack=GREETER_START_SLACK):
+    """The registry has no logind session id, so a greeter session is mapped to a
+    connection by time: it is held open when it started at or after the START of
+    ANY greeter connection that is still connected (or in grace) minus `slack`.
+    Deliberately conservative: it can keep a stale greeter that began after a
+    live connection (reaped on a later tick once that connection ends), but it
+    never kills the greeter under a connected client."""
+    return any(start >= m - slack for m in marks)
+
+
+def reap_greeters(ttl=GREETER_DISCONNECT_TTL, dry_run=False, control_path=None,
+                  now=None, hard_cap=GREETER_HARD_CAP):
+    """Terminate seatless Class=greeter gdm-greeter* sessions (RDP Remote-Login
+    leftovers) that no client is connected to and that have been disconnected (or
+    never connected) for more than ttl. NEVER reap:
       * a greeter that owns a Seat (physical GDM login screen on seat0)
       * manager / manager-early sessions (the greeter uid's user manager)
-    Killing either blanks the local Ubuntu display."""
+      * a greeter a connected client is using (registry says so; see
+        greeter_is_protected) - its age is irrelevant
+    Killing the first two blanks the local Ubuntu display; killing the last drops
+    the owner's live connection (grd ERRINFO_RPC_INITIATED_DISCONNECT).
+    FAIL-SAFE: if the relay registry is unavailable, only greeters older than
+    hard_cap seconds are reaped."""
+    now = time.time() if now is None else now
+    marks = None
+    if control_path:
+        resp = _control_call(control_path, {"op": "list"})
+        if resp and resp.get("ok"):
+            marks = greeter_connection_marks(resp.get("sessions", []), now, ttl)
+    if marks is None:
+        print("  greeter reap: registry unavailable, only reaping greeters older than %ds"
+              % hard_cap)
     reaped = 0
     seen_uids = set()
     for sid, uid, user in greeter_sessions():
@@ -89,6 +149,13 @@ def reap_greeters(ttl=GREETER_DISCONNECT_TTL, dry_run=False):
             continue
         age = session_age_seconds(sid)
         if age < ttl:
+            continue
+        if marks is None:
+            if age < hard_cap:
+                continue
+        elif greeter_is_protected(now - age, marks):
+            print("  kept greeter session %s (%s, age %.0fs): a client is connected"
+                  % (sid, user, age))
             continue
         if dry_run:
             print("  DRY-RUN would reap greeter session %s (%s, age %.0fs)" % (sid, user, age))
@@ -260,7 +327,8 @@ def main(argv=None):
         print("  registry prune: %s uid=%s scenario=%s (%s)" %
               (str(r.get("uuid"))[:12], r.get("uid"), r.get("scenario"), r.get("reason")))
 
-    g = reap_greeters(ttl=args.greeter_ttl, dry_run=args.dry_run)
+    g = reap_greeters(ttl=args.greeter_ttl, dry_run=args.dry_run,
+                      control_path=args.control, now=now)
     h = reap_idle_headless(args.control, dry_run=args.dry_run)
     w = reap_idle_waylandvnc(args.control, dry_run=args.dry_run)
     print("reaper: pruned %d registry entries, terminated %d greeters, "
