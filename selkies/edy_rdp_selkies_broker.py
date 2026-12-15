@@ -729,6 +729,8 @@ TARGET_WHY = {"stopped": "stopped", "logoff": "logoff", "idle": "idle", "input-i
 WIN_KEY_RE = re.compile(r"^w[0-9a-f]{1,8}-[0-9]{1,9}\Z")     # the window tracker's key (edy_rdp_wintrack)
 WIN_MAX = 200
 LIFECYCLE_WHY = ("last-window-closed", "dbus-name-lost")      # the launcher's lifecycle shim ended the session (docs/SHIMS.md)
+APP_END_REASONS = LIFECYCLE_WHY + ("exited",)                # what the launcher may push with `app-ended` ("exited" = the program ended by itself)
+APP_ENDED_MAX, APP_ENDED_WINDOW = 30, 60.0                   # `app-ended` calls per uid per window (failures count too)
 
 
 def target_closed_event(sess, why, keep=False):
@@ -865,6 +867,7 @@ class Broker:
         self._fails = collections.defaultdict(collections.deque)
         self._locked_until = {}
         self._issues = collections.defaultdict(collections.deque)
+        self._ended_hits = collections.defaultdict(collections.deque)    # `app-ended` rate limit
         self._last_start = {}
         self._last_companion = {}
         self._probe_cache = None
@@ -1957,6 +1960,69 @@ class Broker:
             return parts[0], parts[1:] == ["keep"]
         return None, False
 
+    @staticmethod
+    def unit_of_pid(pid):
+        """(user uid, unit name) a process belongs to, read from /proc/<pid>/cgroup (cgroup v2 `0::/user.slice/user-N.slice/user@N.service/
+        app.slice/<unit>`), or (None, None). Only the user manager's own units count: a path not under user@N.service is refused."""
+        try:
+            with open("/proc/%d/cgroup" % pid) as fh:
+                lines = fh.read().splitlines()
+        except (OSError, ValueError):
+            return None, None
+        for ln in lines:
+            if not ln.startswith("0::"):
+                continue
+            parts = [x for x in ln[3:].split("/") if x]
+            for i, x in enumerate(parts):
+                m = re.match(r"^user@([0-9]+)\.service\Z", x)
+                if m and i + 1 < len(parts):
+                    unit = next((y for y in parts[i + 1:] if y.endswith(".service")), None)
+                    return int(m.group(1)), unit
+        return None, None
+
+    def app_ended(self, uid, pid, req):
+        """The launcher of application instance `app` says the program ended (or its lifecycle ended it): end the session NOW, so the pop-out
+        closes at once, and let the unit teardown (seconds) go on in the background. The caller is the peer of the socket: its uid must be the
+        session's run uid AND its pid must sit in that session's own unit (edy-rdp-selkies-app@<app>.service of that user's manager) -- nothing
+        in the body names who is asking. `reason` is one of APP_END_REASONS. Rate limited; every call is audited. The 2 s sweep remains the
+        fallback: a session already ended here is no longer in the table, so its later unit-gone pass is a no-op (no second event)."""
+        app, reason, keep = req.get("app"), req.get("reason"), req.get("keep", False)
+        with self._lock:
+            now = self.now()
+            dq = self._ended_hits[uid]
+            while dq and dq[0] < now - APP_ENDED_WINDOW:
+                dq.popleft()
+            if len(dq) >= APP_ENDED_MAX:
+                self.audit("app-ended", uid, "denied", why="rate-limited")
+                return dict(DENIED)
+            dq.append(now)
+        if not (isinstance(app, str) and AP.APP_ID_RE.match(app)) or reason not in APP_END_REASONS or not isinstance(keep, bool):
+            self.audit("app-ended", uid, "denied", why="bad-request")
+            return dict(DENIED)
+        unit_uid, unit = self.unit_of_pid(pid)
+        if unit_uid != uid or unit != APP_UNIT % app:
+            self.audit("app-ended", uid, "denied", why="not-the-unit", pid=pid)
+            return dict(DENIED)
+        with self._lock:
+            sess = next((s for s in self.sessions.values() if s.app == app and s.run_uid == uid), None)
+            if sess is None:
+                self.audit("app-ended", uid, "noop", why="no-session", pid=pid)
+                return {"ok": True, "ended": False}
+            self._lifecycle_end(sess)                               # consume the end-reason file the launcher also left (the body is what counts)
+            self._end_locked(sess, "unit-gone" if reason == "exited" else reason, keep)
+        self.audit("app-ended", uid, "ok", pub=sess.public, why=reason, pid=pid)
+        threading.Thread(target=self._finish_ended, args=(sess,), daemon=True).start()
+        return {"ok": True, "ended": True}
+
+    def _finish_ended(self, s):
+        """The slow half of an application ending (the same as _reap_if_gone's): stop the unit, remove the instance's files and the linger."""
+        try:
+            with self._start_locks[s.run_uid]:
+                if (s.uid, s.mode, s.app) not in self.by_app:
+                    self._stop_unit(s.run_uid, s.app)
+        except Exception:                                           # noqa: BLE001
+            log.exception("app-ended cleanup failed")
+
     def _reap_if_gone(self, s):
         """If the unit of session `s` is gone (or is another invocation), end the session and, for an application that exited, remove
         its files. True when it was gone."""
@@ -2245,6 +2311,10 @@ class Server:
     def _dispatch(self, op, uid, bridge, req):
         b = self.b
         mode = req.get("mode")
+        if op == "app-ended":
+            # pushed by the application's own launcher (runs as the session's run uid, so a companion account too); authenticated by
+            # SO_PEERCRED and the unit cgroup of the peer, never by the body
+            return b.app_ended(uid, bridge[0], req)
         if mode is not None and mode not in MODES:
             return dict(DENIED)
         if b.companions.owner_of(uid) is not None:

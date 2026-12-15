@@ -1,8 +1,10 @@
 # edy-rdp:schema shim
 # Virtual Machine Manager (virt-manager) keeps running in the background or the tray after its window is closed, and can fork or hand
 # off to a running instance. The session must end with its WINDOW, not with the process: `--no-fork` keeps the program in the
-# foreground (defensive: a direct child of the launcher today), and the session ends 3 s after its last window closed. The pop-out
-# closes itself (docs/SHIMS.md, lifecycle).
+# foreground (defensive: a direct child of the launcher today), and the session ends 1 s after its last window closed. The pop-out
+# closes itself (docs/SHIMS.md, lifecycle). grace is 1 s (was 3 s: the owner saw a multi-second delay after closing): the watcher only
+# counts a window it has SEEN first (a slow first map never ends the session) and any window coming back resets the clock, and
+# virt-manager maps a replacement window (connection / details dialog hand-off) in the same X event burst, well inside 1 s.
 #
 # Other candidates, not shipped (add them the same way when they show the symptom):
 #   * gnome-text-editor, ptyxis and other GNOME single-instance apps: a second launch hands over to the running instance over D-Bus
@@ -19,4 +21,4 @@ lifecycle:
     args_append: ["--no-fork"]
   end_when: last-window-closed
   on_end: close-popout
-  grace: 3
+  grace: 1
