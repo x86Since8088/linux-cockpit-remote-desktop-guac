@@ -87,6 +87,7 @@ entry. **Mitigation:** installer notes; uninstall guidance; don't leave supersed
 Closing the channel does not reap the greeter behind a Remote-Login connection; 22 accumulated this
 cycle. **Mitigation:** a reaper (systemd timer) that terminates idle `gdm-greeter` sessions with no
 attached RDP client; or a session-idle policy. Owner: Task 5.
+**Update 1.23.2 (2026-12-15):** the reaper itself was killing greeters under a CONNECTED client (it tested session age only). It now reaps only greeters with no connected client and disconnected/never connected > TTL, using the relay registry (time-mapped, 15 s slack); registry unavailable -> 30 min hard cap only.
 
 ## Platform facts that constrain the design (not bugs)
 

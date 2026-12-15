@@ -91,6 +91,22 @@ class EphemeralReap(unittest.TestCase):
         self.assertEqual(len(self.r.prune(now=40, ephemeral_ttl=30)), 1)   # past override
 
 
+class ActiveNotLiveReap(unittest.TestCase):
+    def test_stale_active_pruned_only_when_not_live_and_idle(self):
+        r = SR.SessionRegistry()
+        for u in ("gone", "live", "fresh"):
+            r.open(u, 1000, "greeter", now=0)
+            r.mark_active(u, now=0)
+        r.mark_active("fresh", now=SR.SESSION_DISCONNECT_TTL)  # recent
+        now = SR.SESSION_DISCONNECT_TTL + 10
+        # without is_live nothing active is touched
+        self.assertEqual(r.prune(now), [])
+        out = r.prune(now, is_live=lambda u: u == "live")
+        self.assertEqual([x[0] for x in out], ["gone"])
+        self.assertEqual(r.owner("live"), 1000)
+        self.assertEqual(r.owner("fresh"), 1000)
+
+
 class Reconnect(unittest.TestCase):
     def setUp(self):
         self.r = SR.SessionRegistry()

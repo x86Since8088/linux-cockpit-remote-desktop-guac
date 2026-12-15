@@ -390,7 +390,7 @@ def handle_control(request, peer_uid, registry, live, is_admin, tokens=None,
             v = request.get(k)
             if v is not None:
                 kwargs[k] = v
-        reaped = registry.prune(now, **kwargs)
+        reaped = registry.prune(now, is_live=live.has, **kwargs)
         for uuid, _uid, _scn, _reason in reaped:
             live.terminate(uuid)  # drop any lingering live conn (normally none)
         return {"ok": True, "reaped": [
