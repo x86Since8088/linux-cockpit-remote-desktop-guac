@@ -37,6 +37,7 @@ import edy_rdp_apps as A  # noqa: E402
 import edy_rdp_appctl as CT  # noqa: E402
 import edy_rdp_shims as SH  # noqa: E402
 import edy_rdp_shim_run as SR  # noqa: E402
+import edy_rdp_wintrack as WT  # noqa: E402
 
 LIBEXEC = os.environ.get("EDY_RDP_SELKIES_LIBEXEC") or os.path.dirname(os.path.abspath(__file__))
 SECRET_DIR = os.environ.get("EDY_RDP_SELKIES_SECRET_DIR", "/run/edy-rdp-selkies-secret")
@@ -197,31 +198,12 @@ def _client_windows(d, X, marks):
     return wins
 
 
-def x_window_count(env=None, why=None):
-    """How many viewable top-level windows the session's display has (the same set x_close_windows closes), or None when python-xlib or
-    the display is unavailable (the reason is appended to `why`). Used by the lifecycle watcher (end_when: last-window-closed)."""
-    try:
-        from Xlib import X, display
-    except ImportError:
-        if why is not None:
-            why.append("python3-xlib is not installed")
-        return None
-    try:
-        d = _open_display(display, env)
-    except Exception as e:                              # noqa: BLE001
-        if why is not None:
-            why.append("the display refused the connection (%s: %s)" % (type(e).__name__, e))
-        return None
-    try:
-        marks = {d.intern_atom(n) for n in ("WM_CLASS", "WM_NAME", "_NET_WM_NAME", "WM_PROTOCOLS", "WM_STATE", "_NET_WM_PID")}
-        return len(_client_windows(d, X, marks))
-    except Exception:                                   # noqa: BLE001
-        return None
-    finally:
-        try:
-            d.close()
-        except Exception:                               # noqa: BLE001
-            pass
+def open_display_for(env):
+    """The opener the window tracker and the window commands use: a python-xlib Display on the application's own DISPLAY/XAUTHORITY."""
+    def opener():
+        from Xlib import display
+        return _open_display(display, env)
+    return opener
 
 
 def dbus_name_has_owner(name, env=None):
@@ -408,14 +390,22 @@ class AppRun:
 
 
 class LifecycleWatcher:
-    """end_when of the matching shims (docs/SHIMS.md, lifecycle): last-window-closed / dbus-name-lost. `tick()` is one look (the thread
-    calls it every `poll` seconds; tests call it with a fake clock). The condition must first have been seen true (a window appeared,
-    the name had an owner), then false for `grace` seconds in a row, so a program that is slow to map its window never ends at once.
-    Returns the reason once, then None. The default process-group-exit needs no watcher: the launcher's wait() is it."""
+    """end_when of the matching shims (docs/SHIMS.md, lifecycle): last-window-closed / dbus-name-lost. `tick()` is one look at the state;
+    the driver thread runs it when the window tracker reports a change (X events) and again when the grace period is up, so there is no
+    periodic polling of windows (a D-Bus name has no event here and is looked at every `poll` seconds). The condition must first have been
+    seen true (a window appeared, the name had an owner), then false for `grace` seconds in a row: a program that is slow to map its
+    window, or shows only a tiny leader window for a while, never ends at once. Returns the reason once, then None. The default
+    process-group-exit needs no watcher: the launcher's wait() is it. `count(env, why)` -> windows now or None (unknown)."""
 
-    def __init__(self, run, lifecycle, env, count=x_window_count, has_owner=dbus_name_has_owner, now=time.monotonic, poll=1.0):
-        self.run, self.lc, self.env, self.count, self.has_owner, self.now, self.poll = run, lifecycle, env, count, has_owner, now, poll
+    def __init__(self, run, lifecycle, env, count=None, has_owner=dbus_name_has_owner, now=time.monotonic, poll=1.0):
+        self.run, self.lc, self.env, self.has_owner, self.now, self.poll = run, lifecycle, env, has_owner, now, poll
+        self.count = count or (lambda env, why: None)
         self.seen, self.gone_since, self.done, self.warned = False, None, False, False
+        self.wake = threading.Event()
+
+    def notify(self):
+        """The window tracker saw a window open or close."""
+        self.wake.set()
 
     def active(self):
         return self.lc.get("end_when") in ("last-window-closed", "dbus-name-lost")
@@ -425,7 +415,7 @@ class LifecycleWatcher:
         if self.lc["end_when"] == "last-window-closed":
             why = []
             n = self.count(self.env, why)
-            if n is None and not self.warned:
+            if n is None and why and not self.warned:
                 self.warned = True
                 self.run.log("lifecycle: cannot look at the windows (%s); the session ends only when the program exits" % (why[0] if why else "unknown"))
             return None if n is None else n > 0
@@ -452,11 +442,18 @@ class LifecycleWatcher:
             return reason
         return None
 
+    def next_wait(self):
+        """Seconds to sleep before the next look: until the grace period is up, forever (an event wakes us) for windows, `poll` for D-Bus."""
+        if self.gone_since is not None:
+            return max(0.05, self.lc.get("grace", 3) - (self.now() - self.gone_since) + 0.05)
+        return None if self.lc["end_when"] == "last-window-closed" else self.poll
+
     def start(self):
         def loop():
             while not self.done and not self.run.stopping:
                 self.tick()
-                time.sleep(self.poll)
+                self.wake.wait(timeout=self.next_wait() if self.next_wait() is not None else 5.0)   # 5 s only so a stop is noticed
+                self.wake.clear()
         t = threading.Thread(target=loop, daemon=True)
         t.start()
         return t
@@ -475,7 +472,7 @@ def write_end_reason(runtime, app, reason, on_end):
         print("edy-rdp-selkies-app-exec: cannot record the end reason (%s)" % e, file=sys.stderr)
 
 
-def make_handler(run, ring, root, max_upload=CT.DEFAULT_MAX_UPLOAD):
+def make_handler(run, ring, root, max_upload=CT.DEFAULT_MAX_UPLOAD, tracker=None, open_display=None):
     """The control channel's command table. `root` is the working folder every file operation is confined to."""
     def handle(req):
         cmd = req.get("cmd")
@@ -489,6 +486,17 @@ def make_handler(run, ring, root, max_upload=CT.DEFAULT_MAX_UPLOAD):
             return run.restart()
         if cmd == "log":
             return {"ok": True, "lines": ring.tail(req.get("lines") or 200)}
+        if cmd == "windows":
+            if tracker is None or tracker.ok is not True:
+                return {"ok": True, "windows": [], "tracking": False, "message": (tracker.why if tracker is not None else "") or "windows are not tracked"}
+            return {"ok": True, "windows": tracker.list(), "tracking": True}
+        if cmd in ("win-focus", "win-close"):
+            xid = tracker.xid_of(req.get("key")) if tracker is not None else None
+            if xid is None:
+                return {"ok": False, "error": "gone", "message": "This window was closed."}
+            r = (WT.focus_window if cmd == "win-focus" else WT.close_window)(open_display, xid)
+            run.log("%s: key=%s -> %s" % (cmd, req.get("key"), "ok" if r.get("ok") else r.get("error")))
+            return r
         if cmd == "ls":
             entries, more = CT.list_dir(root, req.get("dir") or "")
             return {"ok": True, "entries": entries, "truncated": more, "dir": req.get("dir") or ""}
@@ -582,11 +590,17 @@ def main(argv):
         except OSError:
             pass
     watcher = LifecycleWatcher(run, lc, env)
+    tracker = WT.WindowTracker(open_display_for(env), log=run.log, on_change=watcher.notify)
+    watcher.count = lambda e, why: (why.append(tracker.why) if tracker.ok is False else None, tracker.count())[1]
+    if server is not None:
+        server.handler = make_handler(run, ring, os.path.realpath(cwd), tracker=tracker, open_display=open_display_for(env))
+    tracker.start()
     if watcher.active():
         watcher.start()
     try:
         rc = supervise(run, ring, lambda: build_argv(prof, schemas, LIBEXEC, plan), env, cwd, prof)
     finally:
+        tracker.stop()
         if server is not None:
             server.stop()
         ring.close()

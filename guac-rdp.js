@@ -1512,7 +1512,8 @@
             n = (location.hash.match(/[#&]appname=([^&]{1,200})(?=&|$)/) || [])[1], nm = null;
         try { nm = n ? decodeURIComponent(n).slice(0, 64) : null; } catch (e) { nm = null; }
         var sid = (location.hash.match(/[#&]sid=([0-9a-f]{16})(?=&|$)/) || [])[1];     // the session this window shows (its public id)
-        return a ? { app: a, mode: m || "login", name: nm, sid: sid || null } : null;
+        var win = (location.hash.match(/[#&]win=(w[0-9a-f]{1,8}-[0-9]{1,9})(?=&|$)/) || [])[1];     // ONE window of the session (design 9.10), else the whole application
+        return a ? { app: a, mode: m || "login", name: nm, sid: sid || null, win: win || null } : null;
     })();
     // edy-rdp:schema apps-page -- the profile's session fields (the same ones the Session window has) applied to that window's fields when an application is launched.
     function applyAppSession(sess) {

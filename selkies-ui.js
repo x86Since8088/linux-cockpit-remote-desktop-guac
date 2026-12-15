@@ -510,8 +510,9 @@
         var app = curApp, po = env.popoutApp ? env.popoutApp() : null, name = app ? app.name : (po ? po.name || po.app : "");
         var info = { id: app ? app.id : po && po.app, name: name, mode: app ? app.mode : po && po.mode };
         lastTarget = { target: target, name: name };
-        notifyOpener(target, app || (po && { id: po.app, name: name }));
+        if (!target.win) notifyOpener(target, app || (po && { id: po.app, name: name }));     // one window going away is not the application ending
         unmountAppBar();
+        stopWinWatch();
         finish(false);
         if (!po) {                                                             // not a pop-out: the page shows what happened
             var text = fill(barTexts().targetClosed || "{name} closed ({why}).", { name: name || "The session", why: whyText(target.why) });
@@ -650,17 +651,56 @@
                 schema: sc, doc: global.document, host: host, S: global.GuacSessionForm, actions: global.GuacAppBar.createActions(e), transfer: transfer, save: saveBlob,
                 confirm: function (t) { return env.confirm ? env.confirm(t) : global.confirm(t); },
                 iconNode: function (ic) { return global.GuacAppsUI && global.GuacAppsUI.iconNode ? global.GuacAppsUI.iconNode(ic) : null; },
+                windows: { list: windowsList, focus: function (k) { return windowsOp("app-win-focus", k); }, close: function (k) { return windowsOp("app-win-close", k); },
+                           popout: openWindowPopout },
                 readLog: function (n) { return ctl.appOp("app-log", { lines: n }).then(function (r) { if (!r || !r.ok) throw new Error((r && (r.message || r.reason)) || "failed"); return r.lines || []; }); }
             });
             bar.setFacts(barFacts());
             pollSession();
+            startWinWatch(po);
             barPollTimer = global.setInterval(pollSession, 10000);
             barTickTimer = global.setInterval(function () { if (bar) bar.tick(); }, 1000);
             return bar;
         }, function (err) { env.setStatus("The application bar could not be loaded: " + (err && err.message ? err.message : err), "err"); return null; });
     }
+    // ---- the session's windows (design 9.10): the bar's Windows list, "Open in new window", and the pop-out of ONE window ----------------------
+    function windowsOp(op, key) {
+        return ctl.appOp(op, key ? { key: key } : {}).then(function (r) { if (!r || !r.ok) { var e = new Error((r && (r.message || r.reason)) || "failed"); e.reply = r; throw e; } return r; });
+    }
+    function windowsList() { return windowsOp("app-windows").then(function (r) { return r.windows || []; }); }
+    // A new browser window for ONE window of this session. Called from the click on "Open in new window" (the user's gesture), so no
+    // pop-up blocker. Named <app window name>-<key>, registered in the central pop-out registry (popout-close.js).
+    function openWindowPopout(key) {
+        if (!curApp || !curApp.sid || typeof key !== "string" || !/^w[0-9a-f]{1,8}-[0-9]{1,9}$/.test(key) || typeof global.open !== "function") return null;
+        var url = global.location.href.split("#")[0] + popoutHash({ id: curApp.id, name: curApp.name, mode: curApp.mode, sid: curApp.sid, win: key });
+        var w = PC().get(appPopoutName(curApp.sid + "-" + key));
+        if (w) { try { w.focus(); } catch (e) { /* ignore */ } return w; }
+        w = PC().open(url, appPopoutName(curApp.sid + "-" + key), POPOUT_FEATURES);
+        if (w) { try { w.focus(); } catch (e) { /* ignore */ } }
+        return w;
+    }
+    var winWatchTimer = null, winSeen = false;
+    function stopWinWatch() { if (winWatchTimer) { global.clearInterval(winWatchTimer); winWatchTimer = null; } winSeen = false; }
+    // A pop-out of ONE window: raise that window when attached, and close the pop-out when the window closes (target-closed with target.win).
+    // The window list comes from the launcher's tracker; a window that never shows up within the first looks is reported as already closed.
+    function startWinWatch(po) {
+        if (!po || !po.win || winWatchTimer || !curApp || !curApp.sid) return;
+        var key = po.win, looks = 0, sid = curApp.sid;
+        function look() {
+            if (!curApp || !isActive) return;
+            windowsList().then(function (list) {
+                looks++;
+                var here = list.some(function (w) { return w.key === key; });
+                if (here) { if (!winSeen) { winSeen = true; windowsOp("app-win-focus", key).catch(function () { /* the next look decides */ }); } return; }
+                if (winSeen || looks >= 3) onTargetClosed({ sid: sid, win: key, why: "window-closed" });
+            }, function () { /* the next look */ });
+        }
+        winWatchTimer = global.setInterval(look, 2000);
+        look();
+    }
     function unmountAppBar() {
         barSeq++;
+        stopWinWatch();
         if (barPollTimer) { global.clearInterval(barPollTimer); barPollTimer = null; }
         if (barTickTimer) { global.clearInterval(barTickTimer); barTickTimer = null; }
         if (bar) { bar.destroy(); bar = null; }
@@ -770,7 +810,7 @@
     }
     function popoutHash(info) {
         return "#seat&target=isolated&stream=selkies&app=" + encodeURIComponent(info.id) + "&appmode=" + (info.mode || "login")
-            + "&appname=" + encodeURIComponent(String(info.name || info.id).slice(0, 64)) + (info.sid ? "&sid=" + encodeURIComponent(info.sid) : "") + "&go=1";
+            + "&appname=" + encodeURIComponent(String(info.name || info.id).slice(0, 64)) + (info.sid ? "&sid=" + encodeURIComponent(info.sid) : "") + (info.win ? "&win=" + encodeURIComponent(info.win) : "") + "&go=1";
     }
     // openIn: "popout" opens (or focuses) the application's window; anything else, and a call from inside a pop-out, connects in this page.
     // Returns a Promise; with a pop-out it resolves at once ({popout: window} or {blocked: true}), the window does the rest.
@@ -830,7 +870,7 @@
                 curApp.sid = sid;
                 if (env.popoutApp && env.popoutApp()) {
                     if (env.setSid) env.setSid(sid);
-                    try { global.name = appPopoutName(sid); } catch (e) { /* ignore */ }
+                    if (!(env.popoutApp() && env.popoutApp().win)) { try { global.name = appPopoutName(sid); } catch (e) { /* ignore */ } }   // a window pop-out keeps its own name
                 }
             }
             showFrame();
@@ -945,7 +985,7 @@
     global.GuacSelkiesUI = { whenProbed: function () { return probed; }, connectPopoutApp: connectPopoutApp, init: init, refresh: refresh, wants: wants, usable: usable, connect: connect, disconnect: disconnect,
                              active: function () { return isActive; }, _onCapEvent: onCapEvent, capture: forceCapture, renderDeps: renderDeps,
                              reprobe: function () { return ctl ? ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; refresh($("target").value); return loadCompanion(); }) : Promise.resolve(); },
-                             _wording: wording, _onStreamClose: onStreamClose, _seed: function (o) { if (o.curApp !== undefined) curApp = o.curApp; if (o.active !== undefined) { isActive = !!o.active; intentional = !o.active; } }, _onTargetClosed: onTargetClosed, _onWindowMessage: onWindowMessage, whenBarSchema: loadBarSchema, mountAppBar: mountAppBar, unmountAppBar: unmountAppBar, appBar: function () { return bar; }, connectApp: connectApp, openApp: openApp, appOpenIn: appOpenIn, appPopoutName: appPopoutName, _takeHandoff: takeHandoff, stopSession: stopSession, currentApp: function () { return curApp; },
+                             _wording: wording, _onStreamClose: onStreamClose, _seed: function (o) { if (o.curApp !== undefined) curApp = o.curApp; if (o.active !== undefined) { isActive = !!o.active; intentional = !o.active; } }, _onTargetClosed: onTargetClosed, _onWindowMessage: onWindowMessage, _openWindowPopout: openWindowPopout, _startWinWatch: startWinWatch, _popoutHash: popoutHash, whenBarSchema: loadBarSchema, mountAppBar: mountAppBar, unmountAppBar: unmountAppBar, appBar: function () { return bar; }, connectApp: connectApp, openApp: openApp, appOpenIn: appOpenIn, appPopoutName: appPopoutName, _takeHandoff: takeHandoff, stopSession: stopSession, currentApp: function () { return curApp; },
                              runningApps: function () { return probeInfo && probeInfo.apps ? probeInfo.apps : []; },
                              hostFacts: function () {
                                  var w = (probeInfo && probeInfo.app_wms) || {};

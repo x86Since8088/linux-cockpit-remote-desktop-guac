@@ -50,7 +50,9 @@ test('holder: closes the registered handle of any plugin pop-out kind; refuses o
   const before = n;
   for (const d of [{ name: 'other-window' }, { name: 'edy-rdp-app-s2', sid: 's1' }, { name: 'edy-rdp-app-s1', sid: 5 }, { name: '../x' }, null]) assert.strictEqual(PC.handleCloseRequest(d), false);
   PC.onMessage({ origin: 'https://evil.example', data: { edyRdp: 'app-close-me', name: 'edy-seat-5' } }); assert.strictEqual(n, before);
-  PC = fresh(); PC.install({ popout: true }); PC.register('edy-seat-9', mk()); assert.strictEqual(PC.handleCloseRequest({ name: 'edy-seat-9' }), false, 'a pop-out never closes another window');
+  PC = fresh(); PC.install({ popout: true }); global.open = () => { throw new Error('a pop-out never re-acquires by name'); };
+  assert.strictEqual(PC.handleCloseRequest({ name: 'edy-seat-9' }), false, 'a pop-out closes only windows of its own registry');
+  const own = mk(); PC.register('edy-rdp-app-s1-w3-1', own); assert.ok(PC.handleCloseRequest({ name: 'edy-rdp-app-s1-w3-1', sid: 's1' }) && own.closed, 'its own per-window pop-out, named <sid>-<window key>');
   delete global.open;
 });
 test('holder: re-acquires by name after a reload; a blank window that call created is closed again and reported as not found', () => {

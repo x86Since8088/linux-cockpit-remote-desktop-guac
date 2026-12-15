@@ -101,9 +101,10 @@
             case "form": e = buildForm(item); break;
             case "filepicker": e = buildPicker(item); break;
             case "logview": e = buildLog(item); break;
+            case "windowlist": e = buildWindows(item); break;
             default: return null;
             }
-            if (item.title && item.kind !== "form" && item.kind !== "filepicker" && item.kind !== "logview") e.setAttribute("title", item.title);
+            if (item.title && item.kind !== "form" && item.kind !== "filepicker" && item.kind !== "logview" && item.kind !== "windowlist") e.setAttribute("title", item.title);
             items[item.id] = { item: item, el: e };
             return e;
         }
@@ -137,6 +138,60 @@
             refresh.addEventListener("click", load); close.addEventListener("click", function () { api.closePanel(); });
             p.appendChild(pre); p.appendChild(refresh); p.appendChild(close);
             p._load = load;
+            return p;
+        }
+        // The Windows submenu (design 9.10): the session's top-level windows, dialogs nested under their parent. A click focuses and raises the
+        // window in the session; "Open in new window" opens a browser window for that one window (the click is the user gesture); "Close"
+        // asks that window to close politely. opts.windows = {list() -> Promise<[{key,title,class,type,parent}]>, focus(key), close(key), popout(key)}.
+        function buildWindows(item) {
+            var p = openPanelOf(item), T = item.texts, ul = el(doc, "ul", { "class": "appbar-windows", id: item.id + "-list" }), msg = el(doc, "div", { "class": "appbar-msg", role: "status" });
+            var close = el(doc, "button", { type: "button", "class": "sec", id: item.id + "-close" }, T.close), timer = null;
+            p.appendChild(ul); p.appendChild(msg); p.appendChild(close);
+            function say(t, err) { msg.textContent = t || ""; msg.className = "appbar-msg" + (err ? " err" : ""); }
+            function label(w) { return (w.title || T.untitled) + (w["class"] ? " \u2014 " + w["class"] : ""); }
+            function act(fn, key, okText) {
+                return Promise.resolve().then(function () { return fn(key); }).then(function () { if (okText) say(okText); },
+                    function (e) { say(fill(T.failed, { why: e && e.message ? e.message : e }), true); load(); });
+            }
+            function row(w, depth) {
+                var li = el(doc, "li", { "class": "appbar-window" + (depth ? " nested" : ""), "data-key": w.key });
+                var pick = el(doc, "button", { type: "button", "class": "sec appbar-win-pick", title: T.focusTitle }, label(w));
+                pick.addEventListener("click", function () { act(opts.windows.focus, w.key, fill(T.focused, { title: w.title || T.untitled })); });
+                var pop = el(doc, "button", { type: "button", "class": "sec appbar-win-pop", title: T.popoutTitle }, T.popout);
+                pop.addEventListener("click", function () {                  // synchronous: the click is the gesture the browser needs for window.open
+                    var w2 = opts.windows.popout ? opts.windows.popout(w.key) : null;
+                    say(w2 ? fill(T.popped, { title: w.title || T.untitled }) : T.blocked, !w2);
+                });
+                var cl = el(doc, "button", { type: "button", "class": "sec appbar-win-close", title: T.closeTitle }, T.closeWindow);
+                cl.addEventListener("click", function () { act(opts.windows.close, w.key, fill(T.closing, { title: w.title || T.untitled })); });
+                li.appendChild(pick); li.appendChild(pop); li.appendChild(cl);
+                return li;
+            }
+            function render(list) {
+                ul.textContent = "";
+                var byKey = {}, kids = {};
+                list.forEach(function (w) { byKey[w.key] = w; });
+                list.forEach(function (w) { if (w.parent && byKey[w.parent]) (kids[w.parent] = kids[w.parent] || []).push(w); });
+                function add(w, depth, into) {
+                    var li = row(w, depth); into.appendChild(li);
+                    if (kids[w.key]) { var sub = el(doc, "ul", { "class": "appbar-windows nested" }); li.appendChild(sub); kids[w.key].forEach(function (c) { add(c, depth + 1, sub); }); }
+                }
+                list.filter(function (w) { return !(w.parent && byKey[w.parent]); }).forEach(function (w) { add(w, 0, ul); });
+                if (!list.length) say(T.empty);
+            }
+            function load() {
+                if (!opts.windows) { say(T.none, true); return Promise.resolve(); }
+                return Promise.resolve(opts.windows.list()).then(function (list) {
+                    say(""); render(list || []);
+                    if (!p.hidden && opts.setTimeout !== false) {                 // while the submenu is open the list follows the session (a few seconds)
+                        if (timer) global.clearTimeout(timer);
+                        timer = global.setTimeout(function () { timer = null; if (!p.hidden && !destroyed) load(); }, T.refreshMs || 3000);
+                        if (timer && typeof timer.unref === "function") timer.unref();
+                    }
+                }, function (e) { ul.textContent = ""; say(fill(T.failed, { why: e && e.message ? e.message : e }), true); });
+            }
+            close.addEventListener("click", function () { api.closePanel(); });
+            p._load = load; p._list = ul;
             return p;
         }
         function buildPicker(item) {
@@ -186,7 +241,7 @@
         function applyFacts() {
             Object.keys(items).forEach(function (id) {
                 var it = items[id], item = it.item, e = it.el, st = evalItem(item, facts, S);
-                if (item.kind === "form" || item.kind === "filepicker" || item.kind === "logview") return;
+                if (item.kind === "form" || item.kind === "filepicker" || item.kind === "logview" || item.kind === "windowlist") return;
                 e.hidden = !st.visible;
                 if (item.kind === "text") e.textContent = fill(S.interp(item.text, facts));
                 if (item.kind === "icon") {
@@ -259,7 +314,7 @@
                 return call("Restart", "app-restart", {}, function () { env.say(fill(T.restarted, { name: name() })); });
             },
             newcopy: function () { /* disabled by the schema until phase A1.5b */ },
-            windows: function () { /* disabled by the schema until phase A1.5c */ },
+            windows: function (item, api) { api.openPanel("windows"); },
             keep: function () {
                 var want = !(env.session() && env.session().keep);
                 return Promise.resolve(env.setTimers({ keep: want })).then(function (r) {

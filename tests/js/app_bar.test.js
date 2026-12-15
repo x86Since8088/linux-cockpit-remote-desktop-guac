@@ -20,7 +20,7 @@ const byId = (id) => items.find((i) => i.id === id);
 
 // ---- schema drift -----------------------------------------------------------------------------------------------------
 test('drift: every item has a known kind, a unique id that is not an id of another page element, and a handler for its action', () => {
-  const kinds = new Set(['icon', 'text', 'badge', 'countdown', 'toggle', 'button', 'form', 'filepicker', 'logview']);
+  const kinds = new Set(['icon', 'text', 'badge', 'countdown', 'toggle', 'button', 'form', 'filepicker', 'logview', 'windowlist']);
   const ids = items.map((i) => i.id);
   assert.strictEqual(new Set(ids).size, ids.length);
   const html = read('index.html'), fieldIds = Object.values(PAGE['x-fields']).map((f) => f.id);
@@ -47,9 +47,10 @@ test('drift: every fact a rule, a toggle or a text names is declared in x-facts 
   named.forEach((k) => assert.ok(declared.has(k), 'undeclared fact ' + k));
   const ui = read('selkies-ui.js'); declared.forEach((k) => { if (/^(app|session|keep|audio|view)\./.test(k)) assert.ok(ui.includes('"' + k + '"'), 'selkies-ui.js supplies ' + k); });
 });
-test('drift: every disabled-by-default item says why; the two phased items carry the reasons from the design', () => {
+test('drift: every disabled-by-default item says why; New copy carries the reason from the design; Windows waits for the session', () => {
   assert.strictEqual(byId('ab-newcopy').rules[0].then.reason, 'Multiple copies arrive in phase A1.5b');
-  assert.strictEqual(byId('ab-windows').rules[0].then.reason, 'Window list arrives in phase A1.5c');
+  assert.strictEqual(byId('ab-windows').rules[0].then.reason, 'Waiting for the session to answer.');
+  assert.strictEqual(byId('ab-winlist').open, 'windows');
   items.forEach((i) => (i.rules || []).forEach((r) => { if (r.then.enabled === false) assert.ok(r.then.reason, i.id + ' disabled without a reason'); }));
   ['ab-force', 'ab-restart'].forEach((id) => assert.ok(byId(id).confirm, id + ' asks first'));
   assert.deepStrictEqual(BAR.groups.map((g) => g.id), ['identity', 'session', 'app', 'windows', 'files', 'view', 'settings']);
@@ -77,15 +78,15 @@ test('render: identity, session, app, windows, files, view and settings groups c
   assert.strictEqual(r.bar.item('ab-keep').getAttribute('aria-pressed'), 'true');
   assert.strictEqual(r.bar.item('ab-restart').textContent, 'Restart app');
 });
-test('render: New copy and Windows are disabled with their reasons; everything waits for the session to answer', () => {
+test('render: New copy is disabled with its reason; Windows and everything else wait for the session to answer', () => {
   const r = mk(); r.bar.setFacts(FACTS);
   const nc = r.bar.item('ab-newcopy'), wn = r.bar.item('ab-windows');
   assert.strictEqual(nc.disabled, true); assert.strictEqual(nc.title, 'Multiple copies arrive in phase A1.5b'); assert.strictEqual(nc.getAttribute('data-reason'), 'Multiple copies arrive in phase A1.5b');
-  assert.strictEqual(wn.disabled, true); assert.strictEqual(wn.title, 'Window list arrives in phase A1.5c');
-  nc.click(); wn.click(); assert.deepStrictEqual(r.calls, [], 'a disabled item does nothing');
+  assert.strictEqual(wn.disabled, false);
+  nc.click(); assert.deepStrictEqual(r.calls, [], 'a disabled item does nothing');
   assert.strictEqual(r.bar.item('ab-close').disabled, false);
   r.bar.setFacts({ 'session.known': false });
-  ['ab-close', 'ab-force', 'ab-restart', 'ab-keep', 'ab-timers', 'ab-upload', 'ab-download', 'ab-log'].forEach((id) => { assert.strictEqual(r.bar.item(id).disabled, true, id); assert.match(r.bar.item(id).title, /Waiting for the session/); });
+  ['ab-close', 'ab-force', 'ab-restart', 'ab-windows', 'ab-keep', 'ab-timers', 'ab-upload', 'ab-download', 'ab-log'].forEach((id) => { assert.strictEqual(r.bar.item(id).disabled, true, id); assert.match(r.bar.item(id).title, /Waiting for the session/); });
   assert.strictEqual(r.bar.item('ab-fullscreen').disabled, false, 'view controls need no session');
   r.bar.setFacts({ 'session.known': true, 'keep.allowed': false });
   assert.match(r.bar.item('ab-keep').title, /does not allow Keep Running/);
@@ -283,11 +284,11 @@ test('target-closed: every reason closes the application pop-out (window.close),
     await tick(20); assert.deepStrictEqual(p.h.ended, [], 'closed: no ended view');
   }
 });
-test('target-closed: a per-window target (win=) closes the same way', () => {
-  const p = page(); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP' }; p.h.closedNow = true; p.ui._seed({ curApp: APP, active: true });
+test('target-closed: a per-window target (win=) closes that pop-out only and does not tell the opener the application ended', () => {
+  const p = page(); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP', win: 'w7-3' }; p.h.closedNow = true; p.ui._seed({ curApp: APP, active: true });
   global.opener = { closed: false, postMessage: (m) => p.h.posted.push(m) };
-  p.ui._onTargetClosed({ sid: SID, win: 'w7-3', why: 'app-exited' });
-  assert.strictEqual(p.h.closeCalls, 1); assert.strictEqual(p.h.posted[0].win, 'w7-3');
+  p.ui._onTargetClosed({ sid: SID, win: 'w7-3', why: 'window-closed' });
+  assert.strictEqual(p.h.closeCalls, 1); assert.deepStrictEqual(p.h.posted, [], 'one window closing is not "GIMP closed"');
 });
 test('target-closed: a browser that refuses window.close() and has no opener gets the ended view', async () => {
   const p = page({ openerCloseMs: 5 }); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP' }; p.h.closedNow = false;
@@ -382,4 +383,60 @@ test('close: opener asked but the window stays -> the ended view after the secon
   global.opener = { closed: false, postMessage: (m) => p.h.posted.push([m]) };
   p.ui._seed({ curApp: APP, active: true }); p.ui._onTargetClosed({ sid: SID, why: 'stopped' }); await tick(40);
   assert.strictEqual(p.h.ended.length, 1);
+});
+
+// ---- the Windows submenu and the pop-out of ONE window (design 9.10) ----------------------------------------------------------
+const WINS = [{ key: 'w1a-1', title: 'Untitled', class: 'Gimp', type: 'normal', parent: null }, { key: 'w1b-2', title: 'Open file', class: 'Gimp', type: 'dialog', parent: 'w1a-1' },
+              { key: 'w1c-3', title: 'Second image', class: 'Gimp', type: 'normal', parent: null }];
+test('windows panel: dialogs nest under their parent; click focuses, Open in new window pops out synchronously, Close asks politely', async () => {
+  const calls = []; let list = WINS;
+  const r = mk({ windows: { list: async () => list, focus: async (k) => calls.push(['focus', k]), close: async (k) => calls.push(['close', k]), popout: (k) => { calls.push(['popout', k]); return {}; } } });
+  r.bar.setFacts(FACTS);
+  const p = r.bar.openPanel('windows'); await tick(5);
+  const rows = p.all('li').filter((li) => li.getAttribute('data-key'));
+  assert.deepStrictEqual(rows.map((li) => li.getAttribute('data-key')), ['w1a-1', 'w1b-2', 'w1c-3']);
+  const top = p.all('ul')[0].children.map((li) => li.getAttribute('data-key')); assert.deepStrictEqual(top, ['w1a-1', 'w1c-3'], 'the dialog is not a top-level row');
+  const row = (k) => rows.find((li) => li.getAttribute('data-key') === k);
+  row('w1a-1').all('button')[0].click(); await tick(2);
+  row('w1b-2').all('button')[1].click();                                    // the pop-out is called inside the click, not after an await
+  assert.deepStrictEqual(calls.slice(-1), [['popout', 'w1b-2']]);
+  row('w1c-3').all('button')[2].click(); await tick(2);
+  assert.deepStrictEqual(calls, [['focus', 'w1a-1'], ['popout', 'w1b-2'], ['close', 'w1c-3']]);
+  assert.match(r.bar.panel('windows')[0].all('div').map((d) => d.textContent).join('|'), /Asked Second image to close/);
+  r.bar.closePanel();
+});
+test('windows panel: a failure is said, an empty list is said, and the actions call the broker ops by window key', async () => {
+  const r = mk({ windows: { list: async () => [], focus: async () => { throw new Error('This window was closed.'); }, close: async () => {} } });
+  r.bar.setFacts(FACTS); const p = r.bar.openPanel('windows'); await tick(5);
+  assert.match(p.all('div').map((d) => d.textContent).join('|'), /no window open yet/); r.bar.closePanel();
+  const ops = []; const env = { texts: {}, app: { id: 'gimp', name: 'GIMP' }, view: {}, say() {}, session() {}, op: async (n, x) => (ops.push([n, x]), { ok: true }) };
+  const acts = AB.createActions(env); let opened = null; acts.windows({}, { openPanel: (n) => { opened = n; } }); assert.strictEqual(opened, 'windows');
+});
+test('page: Open in new window names the window <app window>-<key>, registers it centrally and focuses an existing one', () => {
+  const p = page(); p.h.popout = null; p.ui._seed({ curApp: APP, active: true });
+  const opens = []; global.open = (url, name, feat) => { opens.push({ url, name }); return { closed: false, focus() { opens.focus = (opens.focus || 0) + 1; }, close() {} }; };
+  const w = p.ui._openWindowPopout('w1b-2');
+  assert.ok(w); assert.strictEqual(opens[0].name, 'edy-rdp-app-' + SID + '-w1b-2');
+  assert.match(opens[0].url, /#seat&target=isolated&stream=selkies&app=gimp&appmode=login&appname=GIMP&sid=a1b2c3d4e5f60718&win=w1b-2&go=1$/);
+  assert.strictEqual(global.GuacPopoutClose.get('edy-rdp-app-' + SID + '-w1b-2'), w);
+  assert.strictEqual(p.ui._openWindowPopout('w1b-2'), w); assert.strictEqual(opens.length, 1, 'the second click focuses, no second window');
+  assert.strictEqual(p.ui._openWindowPopout('../x'), null, 'only a tracker key becomes a window name');
+  delete global.open;
+});
+test('page: a window pop-out raises its window once it is listed and closes itself when that window is gone', async () => {
+  const p = page(); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP', win: 'w1a-1', sid: SID }; p.h.closedNow = true; p.ui._seed({ curApp: APP, active: true });
+  const ops = []; let list = [{ key: 'w1a-1' }];
+  p.ctl.appOp = async (n, x) => { ops.push([n, x && x.key]); return n === 'app-windows' ? { ok: true, windows: list } : { ok: true }; };
+  const timers = []; global.setInterval = (f) => { timers.push(f); return timers.length; }; global.clearInterval = () => {};
+  p.ui._startWinWatch(p.h.popout); await tick(5);
+  assert.deepStrictEqual(ops, [['app-windows', undefined], ['app-win-focus', 'w1a-1']]);
+  list = []; await timers[0](); await tick(5);
+  assert.strictEqual(p.h.closeCalls, 1, 'the window closed: this pop-out closes');
+});
+test('page: the pop-out URL carries win= only for a window pop-out, and a window pop-out keeps its own name', () => {
+  const p = page();
+  assert.ok(!/win=/.test(p.ui._popoutHash({ id: 'gimp', name: 'GIMP', mode: 'login', sid: SID })));
+  assert.match(p.ui._popoutHash({ id: 'gimp', name: 'GIMP', mode: 'login', sid: SID, win: 'w1a-1' }), /&win=w1a-1&go=1$/);
+  assert.match(read('selkies-ui.js'), /popoutApp\(\)\.win\)\) \{ try \{ global\.name = appPopoutName/);
+  assert.match(read('guac-rdp.js'), /\[#&\]win=\(w\[0-9a-f\]\{1,8\}-\[0-9\]\{1,9\}\)/);
 });

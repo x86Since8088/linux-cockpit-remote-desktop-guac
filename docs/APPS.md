@@ -228,3 +228,21 @@ into the stream closes it. A mouse press on the button does not focus it, so the
 the panel and closing gives it back. Drag the button with the mouse, a pen or a finger: it stays inside the window, remembers its place per kind of window
 (`localStorage` `edy-rdp-hamburger-desktop` / `-app`) and is re-clamped when the window is resized; the click that ends a drag is ignored. Nothing done on
 the button or the panel is sent to the remote session. In fullscreen the button hides until the pointer reaches it.
+
+
+## Windows of an application session (1.22.0, design 9.10 first slice)
+
+The launcher tracks the session's top-level windows from X events (python3-xlib, no polling) and keeps, per window, a key (`w<xid>-<n>`; the counter
+makes a reused X id a new window), title, class, pid, type (normal/dialog/menu/tooltip/other), the parent it is transient for and fullscreen state.
+Opened, closed and retitled windows are written to the app log (the bar's **Logs**) and, as `window-open` / `window-close` audit lines with key, class
+and title only, by the broker whenever it lists the windows. The broker ops `app-windows`, `app-win-focus` and `app-win-close` act on the caller's own
+session by sid, like the other `app-*` ops.
+
+The hamburger's **Windows** submenu lists them (dialogs nested under their parent): a click switches to the window in the session; **Open in new window**
+opens a browser window for that one window (`#seat&...&sid=<sid>&win=<key>`; the click is the user gesture, so no pop-up blocker); **Close** asks it to
+close politely. A window pop-out raises its window when it attaches and closes itself when the window closes (`target-closed` with `target.win`, `why`
+`window-closed`); a window it never finds is shown as closed.
+
+Not in this slice: per-window cropping and zoom (a window pop-out shows the whole application display, with its window raised), automatic pop-out of every
+new window (`app_windows: popout-each`), and pushing window events to the page (the page asks the broker every few seconds while the submenu or a window
+pop-out is open).
