@@ -97,7 +97,7 @@ lifecycle:
 * `last-window-closed`: for programs that stay running in a tray or background after their window closes. The launcher's window tracker (X events, docs/APPS.md "Windows") counts the session's
   viewable top-level windows; the watcher wakes on its change events, there is no polling. The end is declared when a first window was seen and then none for
   `grace` seconds; a window coming back (a dialog) resets it; a display it cannot read never ends the session. Then the program's process group
-  gets SIGTERM (SIGKILL after 5 s) and the unit stops.
+  gets SIGTERM (SIGKILL after 5 s) and the unit stops. The launcher tells the broker (`app-ended`, docs/APPS.md) BEFORE the SIGTERM, so the pop-out closes at once, not after the program has exited.
 * `dbus-name-lost`: for programs started through D-Bus single-instance activation (the launched process may exit at once, the instance lives on):
   ends when `dbus_name` had an owner on the session bus and has none for `grace` seconds. Needs `dbus_name`.
 * The broker's `target-closed` event gets `why` = `last-window-closed` / `dbus-name-lost` (the launcher leaves the reason in

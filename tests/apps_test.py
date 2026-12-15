@@ -500,6 +500,41 @@ class LifecycleWatcherTests(unittest.TestCase):
         self.assertEqual(run.end_reason, "last-window-closed"); self.assertFalse(run.take_restart()); self.assertEqual(sent[:1], [self.x.signal.SIGTERM])
 
 
+    def fake_broker(self, d, answer=True):
+        import socket as sk, struct as st
+        path = os.path.join(d, "b.sock"); got = []
+        ls = sk.socket(sk.AF_UNIX); ls.bind(path); ls.listen(1)
+
+        def serve():
+            c, _ = ls.accept()
+            n, = st.unpack(">I", c.recv(4)); c.recv(1)
+            got.append((__import__("time").monotonic(), json.loads(c.recv(n - 1))))
+            if answer:
+                c.sendall(st.pack(">IB", 3, 0) + b"{}")
+            c.close(); ls.close()
+        threading.Thread(target=serve, daemon=True).start()
+        return path, got
+
+    def test_push_ended_sends_app_ended_and_waits_for_the_answer(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, got = self.fake_broker(d)
+            self.assertTrue(self.x.push_ended("gimp", "exited", True, sock_path=path))
+            self.assertEqual(got[0][1], {"op": "app-ended", "app": "gimp", "reason": "exited", "keep": True})
+            self.assertFalse(self.x.push_ended("gimp", "exited", sock_path=os.path.join(d, "none.sock")), "no broker: best effort, the sweep is the fallback")
+
+    def test_the_lifecycle_end_pushes_before_the_sigterm_and_a_failing_push_changes_nothing(self):
+        run = self.x.AppRun(self.ring, x_close=lambda *a: (0, 0), grace=1, term_grace=1)
+        order = []; run._signal_group = lambda sig, gen=None: order.append("signal") or True
+        run.on_end = lambda reason: order.append("push:" + reason)
+        run.end_for("last-window-closed")
+        self.assertEqual(order, ["push:last-window-closed", "signal"])
+        run2 = self.x.AppRun(self.ring, x_close=lambda *a: (0, 0), grace=1, term_grace=1)
+        run2._signal_group = lambda sig, gen=None: order.append("signal2") or True
+        run2.on_end = lambda reason: 1 / 0
+        run2.end_for("dbus-name-lost")
+        self.assertEqual(order[-1], "signal2")
+
+
 def xvfb():
     r, w = os.pipe()
     xv = subprocess.Popen(["Xvfb", "-displayfd", str(w), "-screen", "0", "640x480x24", "-nolisten", "tcp"], pass_fds=(w,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

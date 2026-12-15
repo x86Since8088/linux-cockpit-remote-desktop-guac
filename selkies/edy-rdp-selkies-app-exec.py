@@ -151,6 +151,28 @@ def stop_unit(app):
         pass
 
 
+BROKER_SOCK = os.environ.get("EDY_RDP_BROKER_SOCK", "/run/edy-rdp/selkies.sock")
+
+
+def push_ended(app, reason, keep=False, sock_path=None, timeout=1.5):
+    """Tell the broker NOW that this application ended (reason: exited | last-window-closed | dbus-name-lost), so the pop-out closes at
+    once instead of when the 2 s sweep sees the unit go. The broker authenticates this by SO_PEERCRED and this process's unit cgroup,
+    not by anything in the message. Best effort: on any failure the broker's sweep is the fallback. Returns True when the broker answered ok."""
+    import json
+    import socket
+    import struct
+    payload = json.dumps({"op": "app-ended", "app": app, "reason": reason, "keep": bool(keep)}).encode()
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(timeout)
+            s.connect(sock_path or BROKER_SOCK)
+            s.sendall(struct.pack(">IB", len(payload) + 1, 0) + payload)
+            head = s.recv(5)                                    # the answer (its content is not needed); waiting keeps the order: ended, then stopped
+            return len(head) == 5
+    except (OSError, ValueError):
+        return False
+
+
 _XENV_LOCK = threading.Lock()
 
 
@@ -277,6 +299,7 @@ class AppRun:
         self.stopping = False
         self.restarts = []
         self.end_reason = None                              # set by the lifecycle watcher (docs/SHIMS.md): why this session ends
+        self.on_end = None                                  # callable(reason) run the moment the lifecycle ends the session (before the SIGTERM)
         self.lock = threading.Lock()
 
     def log(self, text):
@@ -368,6 +391,11 @@ class AppRun:
             self.end_reason, self.stopping = reason, True
             gen = self.gen
         self.log("lifecycle: %s; ending the session" % reason)
+        if self.on_end is not None:
+            try:
+                self.on_end(reason)                         # the pop-out closes now, not when the program has finished exiting
+            except Exception:                               # noqa: BLE001
+                pass
         self._signal_group(signal.SIGTERM, gen)
 
         def force():
@@ -597,8 +625,12 @@ def main(argv):
     tracker.start()
     if watcher.active():
         watcher.start()
+    keep = lc.get("on_end") == "keep-popout-with-message"
+    run.on_end = lambda reason: push_ended(app, reason, keep)
     try:
         rc = supervise(run, ring, lambda: build_argv(prof, schemas, LIBEXEC, plan), env, cwd, prof)
+        if not run.stopping and not run.end_reason:         # the program ended by itself (a restart never gets here; a unit stop already ended it)
+            push_ended(app, "exited", keep)
     finally:
         tracker.stop()
         if server is not None:

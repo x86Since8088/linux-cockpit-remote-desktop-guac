@@ -3174,6 +3174,61 @@ class AppBar(unittest.TestCase):
             pub, got = self.ended(junk)
             self.assertEqual(got[0]["why"], "app-exited", junk)
 
+    # -- app-ended: the launcher's push (the pop-out closes at once)
+    def pushed(self, reason="exited", pid=4242, unit_uid=ME, unit="edy-rdp-selkies-app@gimp.service", app="gimp", uid=ME, keep=False, sweep_after=True):
+        b, sysd, clock, lines, alive = make(app_schema_dir=self.b.cfg.app_schema_dir, catalog_dir=self.cat, secret_uid=os.getuid())
+        alive.add(BR1)
+        pub = b.start(ME, None, None, profile=dict(json.loads(json.dumps(self.PROF))))["public"]
+        sess = list(b.sessions.values())[0]
+        st = B.Stream(ME, sess.gen, BR1); got = []; closed = threading.Event()
+        st.target_notifier = lambda p: got.append(json.loads(p))
+        st.bind(closed.set)
+        with b._lock:
+            b.streams.append(st)
+        b.unit_of_pid = lambda p: (unit_uid, unit) if p == pid else (None, None)
+        r = B.Server(b, socket.socket(socket.AF_UNIX))._dispatch("app-ended", uid, (pid, "1"), {"op": "app-ended", "app": app, "reason": reason, "keep": keep})
+        if sweep_after:
+            sysd.active[(ME, "gimp")] = False
+            b.sweep()                                          # the fallback sweep afterwards must not send a second event
+        return b, pub, got, closed, r, lines
+
+    def test_app_ended_ends_the_session_now_with_one_event(self):
+        for reason, why in (("exited", "app-exited"), ("last-window-closed", "last-window-closed"), ("dbus-name-lost", "dbus-name-lost")):
+            b, pub, got, closed, r, lines = self.pushed(reason)
+            self.assertEqual(r, {"ok": True, "ended": True})
+            self.assertTrue(closed.wait(3))
+            self.assertEqual(got, [{"event": "target-closed", "sid": pub, "target": {"sid": pub}, "why": why}], reason)
+            self.assertFalse(b.sessions)
+            self.assertTrue(any("event=app-ended" in l and "result=ok" in l for l in lines))
+
+    def test_app_ended_passes_keep_on(self):
+        b, pub, got, closed, r, lines = self.pushed("last-window-closed", keep=True)
+        self.assertEqual(got[0].get("keep"), True)
+
+    def test_app_ended_is_authenticated_by_peer_uid_and_unit_never_the_body(self):
+        for kw in ({"unit": "edy-rdp-selkies-app@other.service"}, {"unit": "ssh.service"}, {"unit_uid": ME + 1}, {"uid": ME + 1},
+                   {"reason": "evil"}, {"app": "../x"}, {"pid": 7, "unit_uid": None, "unit": None}):
+            b, pub, got, closed, r, lines = self.pushed(sweep_after=False, **dict({"pid": 4242}, **kw)) if "pid" not in kw else self.pushed(sweep_after=False, **kw)
+            self.assertEqual(r, B.DENIED, kw)
+            self.assertTrue(b.sessions, "the session is untouched: %r" % (kw,))
+            self.assertEqual(got, [])
+
+    def test_app_ended_is_rate_limited_and_a_missing_session_is_a_noop(self):
+        b, pub, got, closed, r, lines = self.pushed()
+        r = B.Server(b, socket.socket(socket.AF_UNIX))._dispatch("app-ended", ME, (4242, "1"), {"op": "app-ended", "app": "gimp", "reason": "exited"})
+        self.assertEqual(r, {"ok": True, "ended": False})
+        for _ in range(B.APP_ENDED_MAX):
+            r = B.Server(b, socket.socket(socket.AF_UNIX))._dispatch("app-ended", ME, (4242, "1"), {"op": "app-ended", "app": "gimp", "reason": "exited"})
+        self.assertEqual(r, B.DENIED)
+        self.assertTrue(any("why=rate-limited" in l for l in lines))
+
+    def test_unit_of_pid_reads_the_user_managers_unit_from_the_cgroup(self):
+        d = tempfile.mkdtemp()
+        me = os.getpid()
+        self.assertEqual(B.Broker.unit_of_pid(-1), (None, None))
+        u, unit = B.Broker.unit_of_pid(me)                      # whatever this test runs in: never a crash, a uid or None
+        self.assertTrue(u is None or isinstance(u, int))
+
     def test_a_dropped_connection_sends_nothing_and_a_replacement_start_does_not_either(self):
         notices = []
         sess, st, closed = self.stream_for(notices)
