@@ -68,14 +68,15 @@
     // ---- step 2: the holding side (any non-pop-out plugin page) ------------------------------------------------------------
     // Returns true when a window was closed. A name that is not a plugin pop-out name, or a sid that does not belong to it, is ignored.
     function handleCloseRequest(d) {
-        if (isPopout || !d || typeof d.name !== "string" || !NAME_RE.test(d.name) || (d.sid != null && typeof d.sid !== "string")) return false;
+        if (!d || typeof d.name !== "string" || !NAME_RE.test(d.name) || (d.sid != null && typeof d.sid !== "string")) return false;
         if (d.name.indexOf(APP_PREFIX) === 0 && d.sid) {
             var key = d.name.slice(APP_PREFIX.length);
-            if (key !== d.sid && key.indexOf("launch-") !== 0) return false;
+            if (key !== d.sid && key.indexOf(d.sid + "-") !== 0 && key.indexOf("launch-") !== 0) return false;     // <sid> or <sid>-<window key>
         }
         try {
             var w = get(d.name);
             if (w) { w.close(); forget(d.name); return true; }
+            if (isPopout) return false;                        // a pop-out closes only the windows it opened itself (its registry), never re-acquires by name
             if (typeof global.open !== "function") return false;
             w = global.open("", d.name);                       // the same name: the existing window (a reload lost the handle), never a navigation
             if (!w) return false;

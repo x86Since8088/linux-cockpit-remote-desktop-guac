@@ -1043,16 +1043,40 @@
             "kind": "button",
             "label": "Windows…",
             "action": "windows",
-            "title": "The application's open windows",
+            "title": "The application's open windows: switch to one, or open it in a browser window of its own",
             "rules": [
               {
-                "if": {},
+                "if": {
+                  "session.known": false
+                },
                 "then": {
                   "enabled": false,
-                  "reason": "Window list arrives in phase A1.5c"
+                  "reason": "Waiting for the session to answer."
                 }
               }
             ]
+          },
+          {
+            "id": "ab-winlist",
+            "kind": "windowlist",
+            "open": "windows",
+            "texts": {
+              "empty": "The application has no window open yet.",
+              "none": "The window list is not available.",
+              "untitled": "(untitled)",
+              "close": "Close",
+              "popout": "Open in new window",
+              "popoutTitle": "Open this window in a browser window of its own",
+              "focusTitle": "Switch to this window in the session",
+              "closeWindow": "Close",
+              "closeTitle": "Ask this window to close (it can ask to save)",
+              "focused": "Switched to {title}.",
+              "popped": "{title} opened in a new window.",
+              "blocked": "The browser blocked the new window: allow pop-ups for this site.",
+              "closing": "Asked {title} to close.",
+              "failed": "The window list failed: {why}",
+              "refreshMs": 3000
+            }
           }
         ]
       },
@@ -1237,7 +1261,8 @@
       "lifetime": "maximum lifetime reached",
       "logoff": "logged off",
       "last-window-closed": "last window closed",
-      "dbus-name-lost": "application left the session bus"
+      "dbus-name-lost": "application left the session bus",
+      "window-closed": "window closed"
     }
   }
 }

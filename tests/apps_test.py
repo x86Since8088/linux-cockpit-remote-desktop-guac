@@ -500,6 +500,99 @@ class LifecycleWatcherTests(unittest.TestCase):
         self.assertEqual(run.end_reason, "last-window-closed"); self.assertFalse(run.take_restart()); self.assertEqual(sent[:1], [self.x.signal.SIGTERM])
 
 
+def xvfb():
+    r, w = os.pipe()
+    xv = subprocess.Popen(["Xvfb", "-displayfd", str(w), "-screen", "0", "640x480x24", "-nolisten", "tcp"], pass_fds=(w,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(w)
+    n = os.read(r, 16).decode().strip()
+    env = dict(os.environ, DISPLAY=":" + n)
+    env.pop("XAUTHORITY", None)
+    return xv, env
+
+
+class WindowTrackerOnXvfb(unittest.TestCase):
+    """The X-event window tracker (design 9.10) against a real X server: opens, closes, titles, keys, the polite close of ONE window, focus,
+    the control-channel verbs, and the lifecycle's last-window-closed fed by the tracker (first-window guard included)."""
+
+    def setUp(self):
+        try:
+            import Xlib  # noqa: F401
+        except ImportError:
+            self.skipTest("python3-xlib is absent")
+        if not shutil.which("Xvfb") or not shutil.which("xmessage"):
+            self.skipTest("Xvfb / xmessage are absent")
+        self.x = load_exec()
+        self.xv, self.env = xvfb()
+        self.addCleanup(lambda: (self.xv.terminate(), self.xv.wait()))
+        self.apps = []
+        self.addCleanup(lambda: [a.kill() for a in self.apps if a.poll() is None])
+        self.logs = []
+        self.changes = threading.Event()
+        self.tr = self.x.WT.WindowTracker(self.x.open_display_for(self.env), log=self.logs.append, on_change=self.changes.set).start()
+        self.addCleanup(self.tr.stop)
+        self.assertTrue(self.tr.wait_ready(10)); self.assertTrue(self.tr.ok, self.tr.why)
+
+    def app(self, title="hello"):
+        a = subprocess.Popen(["xmessage", "-title", title, "text of " + title], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.apps.append(a)
+        return a
+
+    def until(self, cond, secs=10):
+        end = time.time() + secs
+        while time.time() < end:
+            if cond():
+                return True
+            self.changes.wait(0.2); self.changes.clear()
+        return cond()
+
+    def test_open_title_key_close_are_tracked_and_logged_without_polling(self):
+        self.assertEqual(self.tr.count(), 0)
+        a = self.app("First")
+        self.assertTrue(self.until(lambda: self.tr.count() == 1))
+        w = self.tr.list()[0]
+        self.assertEqual((w["title"], w["type"], w["parent"]), ("First", "normal", None))
+        self.assertRegex(w["key"], r"^w[0-9a-f]+-1$"); self.assertIn(w["pid"], (None, a.pid), "xmessage sets no _NET_WM_PID")
+        self.assertTrue(any(l.startswith("window opened: key=%s" % w["key"]) and "title=First" in l for l in self.logs), self.logs)
+        a.terminate(); a.wait(5)
+        self.assertTrue(self.until(lambda: self.tr.count() == 0))
+        self.assertTrue(any(l.startswith("window closed: key=%s" % w["key"]) for l in self.logs), self.logs)
+        b = self.app("Second")
+        self.assertTrue(self.until(lambda: self.tr.count() == 1))
+        self.assertRegex(self.tr.list()[0]["key"], r"-2$", "a per-session counter: a reused window id is a NEW key")
+
+    def test_focus_and_polite_close_of_one_window_by_key(self):
+        a, b = self.app("A"), self.app("B")
+        self.assertTrue(self.until(lambda: self.tr.count() == 2))
+        ka = [w for w in self.tr.list() if w["title"] == "A"][0]["key"]
+        run = self.x.AppRun(self.x.CT.LogRing(None), x_close=lambda *a: (0, 0))
+        h = self.x.make_handler(run, self.x.CT.LogRing(None), "/tmp", tracker=self.tr, open_display=self.x.open_display_for(self.env))
+        self.assertEqual([w["title"] for w in h({"cmd": "windows"})["windows"]], ["A", "B"])
+        self.assertTrue(h({"cmd": "win-focus", "key": ka})["ok"])
+        self.assertTrue(h({"cmd": "win-close", "key": ka})["ok"])
+        self.assertEqual(a.wait(10), 0 if a.returncode == 0 else a.returncode)
+        self.assertTrue(self.until(lambda: [w["title"] for w in self.tr.list()] == ["B"]))
+        self.assertEqual(h({"cmd": "win-close", "key": ka})["error"], "gone", "a closed window's key is refused")
+        self.assertEqual(h({"cmd": "win-close", "key": "../x"})["error"], "gone")
+        self.assertIsNone(b.poll(), "the other window was not touched")
+
+    def test_last_window_closed_uses_the_tracker_and_keeps_the_first_window_guard(self):
+        run = self.x.AppRun(self.x.CT.LogRing(None), x_close=lambda *a: (0, 0))
+        ended = []
+        run.alive = lambda gen=None: True
+        run.end_for = lambda r: ended.append(r)
+        lc = {"end_when": "last-window-closed", "on_end": "close-popout", "grace": 1, "launch": {"args_append": [], "env": {}}}
+        w = self.x.LifecycleWatcher(run, lc, self.env, count=lambda e, why: self.tr.count())
+        self.tr.on_change = w.notify
+        w.start()
+        time.sleep(1.5)
+        self.assertEqual(ended, [], "no window was ever seen: a slow starter never ends the session")
+        a = self.app("Main")
+        self.assertTrue(self.until(lambda: self.tr.count() == 1))
+        time.sleep(1.2); self.assertEqual(ended, [])
+        a.terminate(); a.wait(5)
+        self.assertTrue(self.until(lambda: ended == ["last-window-closed"], 8), ended)
+
+
 class XCloseUsesTheAppEnv(unittest.TestCase):
     """x_close_windows opens the display with the application's DISPLAY/XAUTHORITY, not the launcher's own os.environ."""
 

@@ -94,8 +94,8 @@ lifecycle:
 ```
 
 * `process-group-exit`: the session ends when the program exits (unchanged behaviour).
-* `last-window-closed`: for programs that stay running in a tray or background after their window closes. The launcher counts the session's
-  viewable top-level windows (the same set the polite close asks to close). The end is declared when a first window was seen and then none for
+* `last-window-closed`: for programs that stay running in a tray or background after their window closes. The launcher's window tracker (X events, docs/APPS.md "Windows") counts the session's
+  viewable top-level windows; the watcher wakes on its change events, there is no polling. The end is declared when a first window was seen and then none for
   `grace` seconds; a window coming back (a dialog) resets it; a display it cannot read never ends the session. Then the program's process group
   gets SIGTERM (SIGKILL after 5 s) and the unit stops.
 * `dbus-name-lost`: for programs started through D-Bus single-instance activation (the launched process may exit at once, the instance lives on):

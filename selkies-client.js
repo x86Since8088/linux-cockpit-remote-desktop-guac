@@ -163,15 +163,15 @@
         // null = the desktop. Set before begin(); begin() then asks for that one and everything after it is the same.
         function setApp(a) { app = a || null; }
         // The application bar's operations (docs/APPS.md): act on THIS window's own application session, by its sid (the broker checks the
-        // owner). op is one of app-close | app-kill | app-restart | app-log | app-ls | app-get | app-put; the broker answers {ok, ...}.
-        var APP_OPS = { "app-close": 1, "app-kill": 1, "app-restart": 1, "app-log": 1, "app-ls": 1, "app-get": 1, "app-put": 1 };
+        // owner). op is one of app-close | app-kill | app-restart | app-log | app-ls | app-get | app-put | app-windows | app-win-focus | app-win-close; the broker answers {ok, ...}.
+        var APP_OPS = { "app-close": 1, "app-kill": 1, "app-restart": 1, "app-log": 1, "app-ls": 1, "app-get": 1, "app-put": 1, "app-windows": 1, "app-win-focus": 1, "app-win-close": 1 };
         function appOp(opName, extra, timeoutMs) {
             if (!has(APP_OPS, opName)) return Promise.reject(new Error("unknown operation"));
             if (!publicId) return Promise.reject(new Error("no session"));
             return rpc(Object.assign({}, extra || {}, { op: opName, public: publicId }), timeoutMs || 30000);
         }
         // `target-closed` events are generic: target = {sid, win?}. The page that owns the target decides what closing means.
-        var TARGET_WHY = { "app-exited": 1, stopped: 1, idle: 1, lifetime: 1, logoff: 1, "last-window-closed": 1, "dbus-name-lost": 1 };
+        var TARGET_WHY = { "app-exited": 1, stopped: 1, idle: 1, lifetime: 1, logoff: 1, "last-window-closed": 1, "dbus-name-lost": 1, "window-closed": 1 };
         function targetOf(m) {
             var t = m && typeof m.target === "object" && m.target ? m.target : null, sid = t && typeof t.sid === "string" ? t.sid : (m && typeof m.sid === "string" ? m.sid : null);
             if (!sid || (publicId && sid !== publicId) || !has(TARGET_WHY, m.why)) return null;      // another session's event, or an unknown reason: ignored

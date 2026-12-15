@@ -102,7 +102,8 @@ RELAY_USER = "edy-relay"
 # "private" / "personal" are the container desktops of a later phase: nothing uses them yet.
 IDLE_TTL_DEFAULTS = {"login": 900.0, "companion": 3600.0, "private": 900.0, "personal": 3600.0}
 TIMER_MAX = 604800                           # upper bound (7 days) of any per-session timer, seconds
-APP_OPS = ("app-close", "app-kill", "app-restart", "app-log", "app-ls", "app-get", "app-put")   # the application bar (act on the caller's own session by sid)
+APP_OPS = ("app-close", "app-kill", "app-restart", "app-log", "app-ls", "app-get", "app-put",
+           "app-windows", "app-win-focus", "app-win-close")   # the application bar (act on the caller's own session by sid)
 MODES = ("login", "companion")              # desktop modes: the user's own login, or the separate companion account
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
 _PROTO_RE = re.compile(r"^[A-Za-z0-9_.=+/, -]{0,512}\Z")      # no CR, LF or other control bytes
@@ -725,6 +726,8 @@ def validate_timers(t):
 
 TARGET_WHY = {"stopped": "stopped", "logoff": "logoff", "idle": "idle", "input-idle": "idle", "lifetime": "lifetime",
               "unit-gone": "app-exited", "disabled": "stopped", "last-window-closed": "last-window-closed", "dbus-name-lost": "dbus-name-lost"}
+WIN_KEY_RE = re.compile(r"^w[0-9a-f]{1,8}-[0-9]{1,9}\Z")     # the window tracker's key (edy_rdp_wintrack)
+WIN_MAX = 200
 LIFECYCLE_WHY = ("last-window-closed", "dbus-name-lost")      # the launcher's lifecycle shim ended the session (docs/SHIMS.md)
 
 
@@ -853,6 +856,7 @@ class Broker:
         self.sessions = {}      # gen -> Session
         self.by_uid = {}        # (owner uid, mode) -> gen: one desktop per user and mode
         self.by_app = {}        # (owner uid, mode, app id) -> gen: one instance of each application per user and mode
+        self._win_seen = {}     # public sid -> {window key: record} of the last app-windows answer (for the audit lines)
         self._app_pending = set()   # (uid, mode, app) starts in flight (they count against the per-user cap)
         self._schemas = None
         self.handles = {}       # HMAC(handle) -> {"uid", "gen"}
@@ -1609,6 +1613,36 @@ class Broker:
             r = {"ok": False, "error": "refused", "reason": str(r.get("error") or "failed")[:32], "message": str(r.get("message") or "")[:200]}
         return r
 
+    def _windows_clean(self, uid, pub, wins):
+        """The launcher's window list, validated (it comes from the user's own process), and one audit line per window opened or closed
+        since the last list of this session: key, class and title only, never window contents."""
+        out = []
+        for w in (wins if isinstance(wins, list) else [])[:WIN_MAX]:
+            if not isinstance(w, dict) or not isinstance(w.get("key"), str) or not WIN_KEY_RE.match(w["key"]):
+                continue
+            def txt(v, n):
+                return v[:n] if isinstance(v, str) else ""
+            par = w.get("parent")
+            out.append({"key": w["key"], "title": txt(w.get("title"), 200), "class": txt(w.get("class"), 80),
+                        "pid": w.get("pid") if isinstance(w.get("pid"), int) and not isinstance(w.get("pid"), bool) else None,
+                        "type": w.get("type") if w.get("type") in ("normal", "dialog", "menu", "tooltip", "other") else "other",
+                        "parent": par if isinstance(par, str) and WIN_KEY_RE.match(par) else None,
+                        "state": w.get("state") if w.get("state") in ("normal", "fullscreen") else "normal"})
+        prev = self._win_seen.get(pub)
+        now = {w["key"]: w for w in out}
+        if prev is not None:
+            for k, w in now.items():
+                if k not in prev:
+                    self.audit("window-open", uid, "ok", pub=pub, key=k, cls=json.dumps(w["class"]), title=json.dumps(w["title"]))
+            for k, w in prev.items():
+                if k not in now:
+                    self.audit("window-close", uid, "ok", pub=pub, key=k, cls=json.dumps(w["class"]), title=json.dumps(w["title"]))
+        self._win_seen[pub] = now
+        if len(self._win_seen) > 256:                       # sessions come and go: keep the table small
+            for k in list(self._win_seen)[:64]:
+                self._win_seen.pop(k, None)
+        return out
+
     def app_control(self, uid, op, req):
         """close | kill | restart | log | ls | put | get on the caller's own application session (`op` is the broker op name)."""
         pub = req.get("public")
@@ -1625,6 +1659,20 @@ class Broker:
             r = self._ctl(uid, op, pub, {"cmd": "log", "lines": n})
             if r.get("ok"):
                 r["lines"] = [str(x) for x in (r.get("lines") or [])][-n:]
+            return r
+        if op == "app-windows":
+            r = self._ctl(uid, op, pub, {"cmd": "windows"})
+            if r.get("ok"):
+                r["windows"] = self._windows_clean(uid, pub, r.get("windows"))
+            return r
+        if op in ("app-win-focus", "app-win-close"):
+            key = req.get("key")
+            if not isinstance(key, str) or not WIN_KEY_RE.match(key):
+                self.audit(op, uid, "refused", pub=str(pub)[:16], why="bad-key")
+                return {"ok": False, "error": "invalid", "reason": "bad-key", "message": "bad window key"}
+            r = self._ctl(uid, op, pub, {"cmd": op[4:], "key": key})
+            if not r.get("ok") and r.get("reason") == "gone":
+                r["message"] = "This window was closed."
             return r
         d, name = req.get("dir", ""), req.get("name")
         try:

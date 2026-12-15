@@ -2892,9 +2892,26 @@ class FakeLauncher:
     def restart(self):
         self.calls.append(("restart",)); return {"ok": True}
 
+    def log(self, text):
+        pass
+
     alive = staticmethod(lambda gen=None: True)
     gen = 1
     restarts = []
+
+
+class FakeTracker:
+    ok = True
+    why = ""
+
+    def __init__(self):
+        self.wins = []
+
+    def list(self):
+        return self.wins
+
+    def xid_of(self, key):
+        return 7 if any(w.get("key") == key for w in self.wins) else None
 
 
 class AppBar(unittest.TestCase):
@@ -2913,7 +2930,11 @@ class AppBar(unittest.TestCase):
         self.pub = self.b.start(ME, None, None, profile=dict(json.loads(json.dumps(self.PROF))))["public"]
         self.run = FakeLauncher()
         self.ring = CT.LogRing(None)
-        self.srv = CT.Server(CT.ctl_path(self.rt, "gimp"), APPX.make_handler(self.run, self.ring, self.work, 100000), (ME,)).start()
+        self.tracker = FakeTracker()
+        self.wincalls = []
+        APPX.WT.focus_window = lambda od, xid: (self.wincalls.append(("focus", xid)), {"ok": True})[1]
+        APPX.WT.close_window = lambda od, xid: (self.wincalls.append(("close", xid)), {"ok": True})[1]
+        self.srv = CT.Server(CT.ctl_path(self.rt, "gimp"), APPX.make_handler(self.run, self.ring, self.work, 100000, tracker=self.tracker), (ME,)).start()
         self.addCleanup(self.srv.stop)
 
     def op(self, op, **kw):
@@ -2922,7 +2943,8 @@ class AppBar(unittest.TestCase):
     # -- owner only
     def test_every_op_is_owner_only_by_sid(self):
         for op, extra in (("app-close", {}), ("app-kill", {}), ("app-restart", {}), ("app-log", {}), ("app-ls", {"dir": ""}),
-                          ("app-get", {"name": "a", "offset": 0, "length": 5}), ("app-put", {"name": "a", "id": "abcdefgh", "offset": 0, "data": ""})):
+                          ("app-get", {"name": "a", "offset": 0, "length": 5}), ("app-put", {"name": "a", "id": "abcdefgh", "offset": 0, "data": ""}),
+                          ("app-windows", {}), ("app-win-focus", {"key": "w1-1"}), ("app-win-close", {"key": "w1-1"})):
             r = self.b.app_control(ME + 1, op, dict(extra, public=self.pub))                     # another uid (also: an administrator has no extra right)
             self.assertEqual((r["ok"], r["reason"]), (False, "not-running"), op)
             for bad in ("0" * 16, "../x", 5, None):
@@ -2968,6 +2990,32 @@ class AppBar(unittest.TestCase):
         s.sendall(b'{"cmd":"kill"}\n')
         self.assertEqual(json.loads(s.recv(4096).split(b"\n")[0]), {"ok": False, "error": "denied"})
         self.assertEqual(self.run.calls, [])
+
+    # -- the window list (design 9.10)
+    def test_windows_are_listed_validated_audited_and_addressed_by_key(self):
+        self.tracker.wins = [{"key": "w1a-1", "title": "Main \"x\" y=z\nAUDIT event=evil", "class": "Gimp", "pid": 5, "type": "normal", "parent": None, "state": "normal"},
+                             {"key": "w1b-2", "title": "Open file", "class": "Gimp", "pid": 5, "type": "dialog", "parent": "w1a-1", "state": "normal"},
+                             {"key": "../x", "title": "forged"}, "junk", {"key": "w1c-3", "type": "evil", "parent": "no", "pid": True}]
+        r = self.op("app-windows")
+        self.assertEqual([w["key"] for w in r["windows"]], ["w1a-1", "w1b-2", "w1c-3"])
+        self.assertEqual((r["windows"][1]["type"], r["windows"][1]["parent"]), ("dialog", "w1a-1"))
+        self.assertEqual((r["windows"][2]["type"], r["windows"][2]["parent"], r["windows"][2]["pid"]), ("other", None, None))
+        self.tracker.wins = self.tracker.wins[1:2]
+        self.op("app-windows")
+        opened = [l for l in self.lines if "event=window-open" in l]
+        closed = [l for l in self.lines if "event=window-close" in l]
+        self.assertEqual(opened, [], "the first list is the baseline, not a burst of opens")
+        self.assertEqual(len(closed), 2); self.assertTrue(all("\n" not in l and l.startswith("AUDIT event=window-close") for l in closed), "a title cannot forge a line: it is JSON-quoted")
+        self.assertFalse(any(l.startswith("AUDIT event=evil") for l in self.lines))
+        self.tracker.wins.append({"key": "w1d-4", "title": "New", "class": "Gimp", "type": "normal"})
+        self.op("app-windows")
+        self.assertTrue(any("event=window-open" in l and "key=w1d-4" in l and 'title="New"' in l for l in self.lines))
+        self.assertTrue(self.op("app-win-focus", key="w1b-2")["ok"]); self.assertTrue(self.op("app-win-close", key="w1b-2")["ok"])
+        self.assertEqual(self.wincalls, [("focus", 7), ("close", 7)])
+        r = self.op("app-win-close", key="w9-9"); self.assertEqual((r["ok"], r["reason"], r["message"]), (False, "gone", "This window was closed."))
+        self.assertEqual(self.op("app-win-focus", key="../../x")["reason"], "bad-key")
+        self.assertEqual(self.op("app-win-focus", key=5)["reason"], "bad-key")
+        self.assertEqual(len(self.wincalls), 2)
 
     # -- the log
     def test_log_returns_the_last_lines_and_the_ring_is_capped(self):

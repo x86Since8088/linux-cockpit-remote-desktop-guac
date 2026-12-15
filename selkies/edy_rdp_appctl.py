@@ -39,7 +39,7 @@ DEFAULT_MAX_UPLOAD = 512 * 1024 * 1024
 LOG_LINES = 2000
 LOG_BYTES = 256 * 1024
 MAX_LS = 2000
-COMMANDS = ("ping", "close", "kill", "restart", "log", "ls", "put", "get")
+COMMANDS = ("ping", "close", "kill", "restart", "log", "ls", "put", "get", "windows", "win-focus", "win-close")
 UPLOAD_ID_RE = re.compile(r"^[a-z0-9]{8,32}\Z")
 TEMP_PREFIX = ".edy-upload-"
 
