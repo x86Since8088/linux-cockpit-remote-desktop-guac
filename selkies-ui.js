@@ -518,12 +518,12 @@
             setBar(text); env.setStatus(text + (app ? " Start it again from the Applications tab." : ""));
             return;
         }
-        var doClose = env.closeWindow || function () { global.close(); };
-        var isClosed = env.windowClosed || function () { return !!global.closed; };
-        try { doClose(); } catch (e) { /* refused below */ }
-        var wait = env.closeCheckMs != null ? env.closeCheckMs : 400;
-        global.setTimeout(function () { if (!isClosed()) appEnded(po, info); }, wait);          // the browser refused: say so, offer Launch again
+        if (target.keep) { appEnded(po, info, function () { PC().closeSelf({ sid: target.sid || "", onKept: function () { /* the window's own close control */ } }); }, true); return; }        // lifecycle on_end: keep-popout-with-message
+        // The close ladder (top-level close, ask the opener, ended view) lives in popout-close.js, the one place that closes pop-outs.
+        PC().closeSelf({ sid: target.sid || (po && po.sid) || (app && app.sid) || "", closeWindow: env.closeWindow, windowClosed: env.windowClosed,
+            closeCheckMs: env.closeCheckMs, openerCloseMs: env.openerCloseMs, onKept: function (again) { appEnded(po, info, again); } });
     }
+    function PC() { return global.GuacPopoutClose; }
     var lastTarget = null;
     function fill(tpl, vars) { return String(tpl == null ? "" : tpl).replace(/\{([A-Za-z0-9_.]+)\}/g, function (m, k) { return vars && vars[k] != null ? String(vars[k]) : ""; }); }
     // The opener side: a pop-out told us (same origin only) that its application ended, or asks for this application's settings.
@@ -537,6 +537,8 @@
             if (env.appToast) env.appToast(text);
             if (ctl) ctl.probe().then(function (r) { if (r && r.ok) probeInfo = r; if (global.GuacAppsUI && global.GuacAppsUI.renderCatalog) global.GuacAppsUI.renderCatalog(); }, function () { /* the next poll */ });
             if (watcher) watcher.poll();
+        } else if (d.edyRdp === "app-close-me") {
+            PC().handleCloseRequest(d);
         } else if (d.edyRdp === "edit-app" && typeof d.app === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(d.app)) {
             if (env.showApps) env.showApps();
             if (global.GuacAppsUI && global.GuacAppsUI.editApp) global.GuacAppsUI.editApp(d.app);
@@ -727,7 +729,7 @@
     // second Launch/Connect focuses it, and does nothing else: the pop-out is a fresh page that issues its own key and starts or
     // re-attaches to the application (the same way the desktop pop-out connects itself). A launch (not a re-attach) leaves the full
     // request for the window in localStorage for a minute (read once, then removed): the profile never travels in a URL.
-    var HANDOFF = "edy-rdp-app-launch-", HANDOFF_MS = 60000, appWins = {};
+    var HANDOFF = "edy-rdp-app-launch-", HANDOFF_MS = 60000;
     var POPOUT_FEATURES = "popup=yes,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes,width=1600,height=1000";
     function appPopoutName(id) { return "edy-rdp-app-" + id; }
     function appOpenIn(profile) { var v = profile && profile.session && profile.session.open_in; return v === "page" ? "page" : "popout"; }   // a profile saved before the field existed = pop-out
@@ -752,9 +754,9 @@
         var req = h ? h.req : po.sid ? { resume: po.app, mode: po.mode, sid: po.sid } : { resume: po.app, mode: po.mode };
         return connectApp(req, info);
     }
-    function appEnded(po, info) {
-        var text = "This " + (info.name || po.app) + " session has ended.";
-        if (env.appEnded) env.appEnded(text, function () { relaunch(po, info); }); else env.setStatus(text, "err");
+    function appEnded(po, info, closeIt, kept) {             // closeIt: a close was tried and the browser kept the window open
+        var text = "This " + (info.name || po.app) + " session has ended." + (closeIt && !kept ? " Your browser kept this window open: use Close window, or close it yourself." : "");
+        if (env.appEnded) env.appEnded(text, function () { relaunch(po, info); }, closeIt || null); else env.setStatus(text, "err");
     }
     function relaunch(po, info) {
         var A = global.GuacAppsUI;
@@ -777,16 +779,16 @@
         // One window per SESSION: its name carries the session id, so a later Connect (the card, Active Sessions) focuses exactly
         // that window. A launch has no id yet: the window gets a provisional name and renames itself once the session exists.
         var sid = info.sid || null, wkey = sid || "launch-" + info.id, wname = appPopoutName(wkey), url = global.location.href.split("#")[0] + popoutHash(info);
-        var w = appWins[wkey];
+        var w = PC().get(wname);
         if (!req.resume) putHandoff(info, req);               // a launch: a window that is already open picks it up from the storage event
         if (w && !w.closed) { try { w.focus(); } catch (e) { /* ignore */ } return Promise.resolve({ popout: w }); }
         if (sid) {                                           // an open window of that name (the map was lost by a reload) is focused, never navigated
-            w = global.open("", wname, POPOUT_FEATURES);
+            w = PC().open("", wname, POPOUT_FEATURES);
             var fresh = false;
             try { fresh = !!w && String(w.location.href) === "about:blank"; } catch (e) { fresh = false; }
             if (w && fresh) { try { w.location.href = url; } catch (e) { /* ignore */ } }
         } else {
-            w = global.open(url, wname, POPOUT_FEATURES);
+            w = PC().open(url, wname, POPOUT_FEATURES);
         }
         if (!w) {
             try { global.localStorage.removeItem(HANDOFF + info.id); } catch (e) { /* ignore */ }
@@ -794,7 +796,7 @@
             if (env.appBlocked) env.appBlocked(text, function () { openApp(req, info, openIn); }); else env.setStatus(text, "err");
             return Promise.resolve({ blocked: true });
         }
-        appWins[wkey] = w;
+        PC().register(wname, w);
         try { w.focus(); } catch (e) { /* ignore */ }
         return Promise.resolve({ popout: w });
     }

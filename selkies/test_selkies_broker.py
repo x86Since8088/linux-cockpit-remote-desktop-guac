@@ -2524,7 +2524,7 @@ class Applications(unittest.TestCase):
         self.assertTrue(r["ok"] and r["engine"] and r["yaml"], r)
         self.assertEqual(sorted(f["id"] for f in r["files"] if f["source"] == "shipped"),
                          sorted(["x11-env", "no-portals-login", "snap-xauth", "companion-activation-env", "firefox-selkies-profile", "hide-gnome-settings",
-                                 "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library", "steam-owner-lock"]))
+                                 "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library", "steam-owner-lock", "virt-manager-lifecycle"]))
         self.assertTrue(all(f["ok"] for f in r["files"]), [f for f in r["files"] if not f["ok"]])
         self.assertEqual(b.shims_report(0)["ok"], False)         # uid 0 is outside the login range: the uniform refusal
 
@@ -3094,6 +3094,12 @@ class AppBar(unittest.TestCase):
         elif how == "app-exited":
             sysd.active[(ME, "gimp")] = False
             b.sweep()
+        elif how in ("last-window-closed", "last-window-closed keep", "dbus-name-lost", "evil", "evil keep"):
+            rd = os.path.join(b.cfg.sock_dir, str(ME)); os.makedirs(rd, exist_ok=True)       # the launcher's lifecycle reason (docs/SHIMS.md)
+            with open(B.CT.end_path(rd, "gimp"), "w") as fh:
+                fh.write(how)
+            sysd.active[(ME, "gimp")] = False
+            b.sweep()
         elif how == "idle":                                    # attached, but no input for longer than the no-input timer
             clock.t += 301
             b.sweep()
@@ -3108,6 +3114,17 @@ class AppBar(unittest.TestCase):
         for why in ("stopped", "logoff", "app-exited", "idle", "lifetime"):
             pub, got = self.ended(why)
             self.assertEqual(got, [{"event": "target-closed", "sid": pub, "target": {"sid": pub}, "why": why}], why)
+
+    def test_the_lifecycle_reason_the_launcher_left_is_the_why_and_keep_is_passed_on(self):
+        pub, got = self.ended("last-window-closed")
+        self.assertEqual(got, [{"event": "target-closed", "sid": pub, "target": {"sid": pub}, "why": "last-window-closed"}])
+        pub, got = self.ended("last-window-closed keep")
+        self.assertEqual(got, [{"event": "target-closed", "sid": pub, "target": {"sid": pub}, "why": "last-window-closed", "keep": True}])
+        pub, got = self.ended("dbus-name-lost")
+        self.assertEqual(got[0]["why"], "dbus-name-lost")
+        for junk in ("evil", "evil keep"):                     # the file belongs to the user: anything but the fixed reasons is ignored
+            pub, got = self.ended(junk)
+            self.assertEqual(got[0]["why"], "app-exited", junk)
 
     def test_a_dropped_connection_sends_nothing_and_a_replacement_start_does_not_either(self):
         notices = []

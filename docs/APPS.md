@@ -214,8 +214,9 @@ another page, or the user logged off - the broker sends an explicit control fram
 connection**: a network drop reconnects as before, and a **restart does not end the session**, so it sends nothing. (When Selkies' stream of an
 application drops, the broker keeps the connection open for up to 6 s to learn whether the session ended, so the event arrives on that same stream.)
 The pop-out posts a short notice to its opener (`postMessage` with the opener's own origin as target; the opener accepts same-origin messages only) so the
-Applications tab can show "Remmina closed (app exited)" and refresh its cards, then calls `window.close()`. A browser that refuses (a window opened by
-hand) shows the ended view with **Launch again**. The event shape and the handler are generic (`target: {sid, win?}`): the per-window pop-outs of
+Applications tab can show "Remmina closed (app exited)" and refresh its cards, then closes itself through `popout-close.js` (1.21.0): the top-level window, else the opener closes it (same-origin message or
+BroadcastChannel), else the ended view with **Close window** and **Launch again**. A shim's `lifecycle` (docs/SHIMS.md) can end the session on
+`last-window-closed` / `dbus-name-lost` and keep the pop-out (`keep:true`). The event shape and the handler are generic (`target: {sid, win?}`): the per-window pop-outs of
 phase A1.5c close through the same path with `win=` when their X window is destroyed.
 
 ## The pop-out menu (1.19.0)

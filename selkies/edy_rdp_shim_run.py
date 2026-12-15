@@ -685,13 +685,15 @@ class LaunchPlan:
     def __init__(self):
         self.wrapper_id = None
         self.cleanups = []
+        self.lifecycle = S.lifecycle_of([])           # end_when / on_end / grace / launch args+env of the matching shims
 
     def argv(self, argv, libexec):
+        argv = list(argv) + list(self.lifecycle["launch"]["args_append"])
         if self.wrapper_id:
             path = os.path.join(libexec, "edy-rdp-selkies-shim")
             if os.access(path, os.X_OK):
                 return [path, "wrap", self.wrapper_id] + list(argv[1:])
-        return list(argv)
+        return argv
 
     def cleanup(self):
         for fn in self.cleanups:
@@ -705,6 +707,9 @@ def run_launch_stage(entries, ctx, env):
     """The application launcher's part: which wrapper runs the program, and the private cookie copy (XAUTHORITY of the program and
     the window manager pointed at it). `env` is updated."""
     plan = LaunchPlan()
+    plan.lifecycle = S.lifecycle_of(entries)
+    for k, v in plan.lifecycle["launch"]["env"].items():
+        env[k] = v
     src0 = env.get("XAUTHORITY")
     if src0 and env.get("XDG_RUNTIME_DIR") and write_session_cookie(src0, session_cookie_path(ctx), env.get("DISPLAY")):
         env["XAUTHORITY"] = session_cookie_path(ctx)      # this session's own cookie file, not the one shared by every session

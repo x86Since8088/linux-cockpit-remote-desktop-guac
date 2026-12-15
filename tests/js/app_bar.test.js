@@ -237,6 +237,7 @@ function page(over) {
   global.GuacSelkiesLib = { create: () => ctl, createIdleWatcher: () => null };
   global.GuacSessionForm = S; global.GuacAppBar = AB; global.cockpit = {};
   global.setInterval = (f) => { h.timers = (h.timers || 0) + 1; return h.timers; }; global.clearInterval = () => { h.timers = Math.max(0, (h.timers || 1) - 1); };
+  delete require.cache[require.resolve('../../popout-close.js')]; require('../../popout-close.js'); global.GuacPopoutClose._reset();
   delete require.cache[require.resolve('../../selkies-ui.js')]; delete global.GuacSelkiesUI;
   require('../../selkies-ui.js');
   const stubs = {}; const form = { schema: { properties: {} }, setFacts() {}, sync() {}, last: () => null, fieldState: () => ({}) };
@@ -288,12 +289,12 @@ test('target-closed: a per-window target (win=) closes the same way', () => {
   p.ui._onTargetClosed({ sid: SID, win: 'w7-3', why: 'app-exited' });
   assert.strictEqual(p.h.closeCalls, 1); assert.strictEqual(p.h.posted[0].win, 'w7-3');
 });
-test('target-closed: a browser that refuses window.close() gets the ended view with Launch again', async () => {
-  const p = page(); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP' }; p.h.closedNow = false;
+test('target-closed: a browser that refuses window.close() and has no opener gets the ended view', async () => {
+  const p = page({ openerCloseMs: 5 }); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP' }; p.h.closedNow = false;
   p.ui._seed({ curApp: APP, active: true });
   p.ui._onTargetClosed({ sid: SID, why: 'stopped' });
   assert.strictEqual(p.h.closeCalls, 1); await tick(30);
-  assert.deepStrictEqual(p.h.ended, ['This GIMP session has ended.']);
+  assert.match(p.h.ended[0], /^This GIMP session has ended\. Your browser kept this window open/); assert.strictEqual(p.h.ended.length, 1);
 });
 test('target-closed: a network drop does NOT close the window (it reconnects); only the explicit event does', async () => {
   const p = page(); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP' }; p.h.closedNow = true;
@@ -342,4 +343,43 @@ test('the broker event reaches the page through the client: only an event of THI
   const again = []; ctl.openStream('/api/websockets', '', { open() {}, message() {}, close: (i) => again.push(i) });
   await tick(5); assert.strictEqual(again[0].reason, 'target-closed', 'a Selkies client that tries to reconnect gets the same answer: no ping-pong');
   void s; void handlers; void step;
+});
+
+// ---- close order: 1 top-level, 2 ask the opener, 3 the ended view (1.20.2) ----------------------------------------------------------
+test('close: a refused self-close asks the opener (same origin only); a close that then happens shows no ended view', async () => {
+  const p = page({ openerCloseMs: 5 }); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP', sid: SID }; p.h.closedNow = false;
+  global.name = 'edy-rdp-app-' + SID;
+  global.opener = { closed: false, postMessage: (m, origin) => { p.h.posted.push([m, origin]); if (m.edyRdp === 'app-close-me') p.h.closedNow = true; } };
+  p.ui._seed({ curApp: APP, active: true });
+  p.ui._onTargetClosed({ sid: SID, why: 'idle' });
+  await tick(40);
+  const ask = p.h.posted.filter((x) => x[0].edyRdp === 'app-close-me');
+  assert.strictEqual(ask.length, 1); assert.deepStrictEqual(ask[0][0], { edyRdp: 'app-close-me', sid: SID, name: 'edy-rdp-app-' + SID });
+  assert.strictEqual(ask[0][1], 'https://host:9090'); assert.deepStrictEqual(p.h.ended, []);
+});
+test('close: the opener closes the handle it holds; after a reload it re-acquires by name and never leaves a blank window', async () => {
+  const p = page(); p.h.popout = null;
+  const NAME = 'edy-rdp-app-' + SID; let closes = 0;
+  const w = { closed: false, close() { closes++; this.closed = true; }, name: NAME, location: { href: 'https://host:9090/x#seat' } };
+  global.open = () => w;
+  const ok = (d) => p.ui._onWindowMessage({ origin: 'https://host:9090', data: Object.assign({ edyRdp: 'app-close-me', sid: SID, name: NAME }, d) });
+  ok(); assert.strictEqual(closes, 1, 're-acquired by name (no handle was held): the real pop-out is closed');
+  const blank = { closed: false, close() { closes++; }, location: { href: 'about:blank' } }; global.open = () => blank; ok();
+  assert.strictEqual(closes, 2, 'a re-acquire that made a NEW blank window closes that blank one again');
+  p.ui._onWindowMessage({ origin: 'https://evil.example', data: { edyRdp: 'app-close-me', sid: SID, name: NAME } }); assert.strictEqual(closes, 2, 'other origins are ignored');
+  ok({ name: 'something-else' }); ok({ sid: 'other' }); assert.strictEqual(closes, 2, 'only edy-rdp-app-<this sid> names');
+  delete global.open;
+});
+test('close: no opener and nobody to ask -> the ended view at once, with the Close window handler', async () => {
+  const p = page({ appEnded: (text, relaunch, closeIt) => { p.h.ended.push(text); p.h.closeIt = closeIt; } }); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP', sid: SID }; p.h.closedNow = false;
+  global.opener = null; const BC = global.BroadcastChannel; global.BroadcastChannel = undefined; p.ui._seed({ curApp: APP, active: true });
+  p.ui._onTargetClosed({ sid: SID, why: 'logoff' }); await tick(30); global.BroadcastChannel = BC;
+  assert.strictEqual(p.h.ended.length, 1); assert.strictEqual(typeof p.h.closeIt, 'function');
+  assert.match(p.h.ended[0], /kept this window open/);
+});
+test('close: opener asked but the window stays -> the ended view after the second wait', async () => {
+  const p = page({ openerCloseMs: 5 }); p.h.popout = { app: 'gimp', mode: 'login', name: 'GIMP', sid: SID }; p.h.closedNow = false;
+  global.opener = { closed: false, postMessage: (m) => p.h.posted.push([m]) };
+  p.ui._seed({ curApp: APP, active: true }); p.ui._onTargetClosed({ sid: SID, why: 'stopped' }); await tick(40);
+  assert.strictEqual(p.h.ended.length, 1);
 });

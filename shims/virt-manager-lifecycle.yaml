@@ -1,0 +1,22 @@
+# edy-rdp:schema shim
+# Virtual Machine Manager (virt-manager) keeps running in the background or the tray after its window is closed, and can fork or hand
+# off to a running instance. The session must end with its WINDOW, not with the process: `--no-fork` keeps the program in the
+# foreground (defensive: a direct child of the launcher today), and the session ends 3 s after its last window closed. The pop-out
+# closes itself (docs/SHIMS.md, lifecycle).
+#
+# Other candidates, not shipped (add them the same way when they show the symptom):
+#   * gnome-text-editor, ptyxis and other GNOME single-instance apps: a second launch hands over to the running instance over D-Bus
+#     activation and the launched process exits at once -> end_when: dbus-name-lost with their application id as dbus_name
+#     (org.gnome.TextEditor, org.gnome.Ptyxis), match on exec.
+#   * Steam: the snap keeps steam running after its window closes -> end_when: last-window-closed (see steam-* shims for its profile).
+id: virt-manager-lifecycle
+title: Virtual Machine Manager ends with its window
+order: 150
+match:
+  app: {exec: virt-manager}
+lifecycle:
+  launch:
+    args_append: ["--no-fork"]
+  end_when: last-window-closed
+  on_end: close-popout
+  grace: 3

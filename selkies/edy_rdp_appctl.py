@@ -30,6 +30,7 @@ import time
 
 CTL_FMT = "edy-rdp-selkies-app-%s.ctl"
 LOG_FMT = "edy-rdp-selkies-app-%s.log"
+END_FMT = "edy-rdp-selkies-app-%s.end"      # the launcher's lifecycle end reason (docs/SHIMS.md, lifecycle); the broker reads it once
 MAX_REQUEST = 160 * 1024            # an upload chunk (32 KiB raw -> ~44 KiB base64) and its envelope
 MAX_REPLY = 1024 * 1024             # a download chunk (256 KiB raw -> ~350 KiB base64) or a log tail
 CHUNK_UP = 32 * 1024
@@ -53,6 +54,10 @@ class CtlError(Exception):
 
 def ctl_path(runtime_dir, app):
     return os.path.join(runtime_dir, CTL_FMT % app)
+
+
+def end_path(runtime_dir, app):
+    return os.path.join(runtime_dir, END_FMT % app)
 
 
 def log_path(runtime_dir, app):

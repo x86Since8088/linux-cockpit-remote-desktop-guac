@@ -686,7 +686,7 @@
         var suf = controlHashSuffix();   // inherit the current toggle/selector choices
         var url = location.href.split("#")[0] + "#monitor=" + monitorSeq + (suf ? "&" + suf : "");
         var feat = "popup=yes,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes,width=1440,height=900";
-        var w = window.open(url, "edy-monitor-" + monitorSeq + "-" + Date.now(), feat);
+        var w = window.GuacPopoutClose.open(url, "edy-monitor-" + monitorSeq + "-" + Date.now(), feat);
         if (!w) { setStatus("The browser blocked the monitor window — allow pop-ups for this site, then click Add Monitor again.", "err"); return; }
         try { w.focus(); } catch (e) { /* ignore */ }
     }
@@ -1547,7 +1547,7 @@
         }
         var url = location.href.split("#")[0] + "#seat" + (suf ? "&" + suf : "");
         var feat = "popup=yes,menubar=no,toolbar=no,location=no,status=no,scrollbars=no,resizable=yes,width=1600,height=1000";
-        var w = window.open(url, "edy-seat-" + Date.now(), feat);
+        var w = window.GuacPopoutClose.open(url, "edy-seat-" + Date.now(), feat);   // registered by name: popout-close.js can close it
         if (!w) { setStatus("The browser blocked the pop-out window — allow pop-ups for this site, then click Pop-out again.", "err"); return; }
         try { w.focus(); } catch (e) { /* ignore */ }
     }
@@ -4398,6 +4398,7 @@
         });
         $("addmon").addEventListener("click", openMonitorWindow);
         $("popout").addEventListener("click", openSeatWindow);
+        window.GuacPopoutClose.install({ popout: !!(SEAT_MODE || MONITOR_MODE || POPOUT_APP) });   // the opener side of "close this pop-out" (popout-close.js)
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
             $: $, setStatus: setStatus, form: sessionForm,
             capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
@@ -4414,9 +4415,14 @@
                 if (sid) keep.push("sid=" + encodeURIComponent(sid));
                 writeHash("#" + keep.join("&"));
             },
-            appEnded: function (text, relaunch) {                // the session this window showed has ended: say so, offer a fresh start
+            appEnded: function (text, relaunch, closeIt) {       // the session this window showed has ended and the browser kept the window: say so, offer Close window / a fresh start
                 setStatus(text, "err");
                 var t = showActionToast("app-ended", text, "Launch again", function () { t.close(); relaunch(); });
+                if (closeIt) {
+                    var cb = document.createElement("button"); cb.type = "button"; cb.className = "sec"; cb.textContent = "Close window";
+                    cb.addEventListener("click", function () { closeIt(); });
+                    var host = document.querySelector('#idle-toasts [data-key="app-ended"]'); if (host) host.appendChild(cb);
+                }
             },
             applySession: applyAppSession,
             appOpenIn: function (id) { return window.GuacAppsUI && window.GuacAppsUI.openInFor ? window.GuacAppsUI.openInFor(id) : "popout"; },

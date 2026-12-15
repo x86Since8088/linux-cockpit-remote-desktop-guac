@@ -171,12 +171,13 @@
             return rpc(Object.assign({}, extra || {}, { op: opName, public: publicId }), timeoutMs || 30000);
         }
         // `target-closed` events are generic: target = {sid, win?}. The page that owns the target decides what closing means.
-        var TARGET_WHY = { "app-exited": 1, stopped: 1, idle: 1, lifetime: 1, logoff: 1 };
+        var TARGET_WHY = { "app-exited": 1, stopped: 1, idle: 1, lifetime: 1, logoff: 1, "last-window-closed": 1, "dbus-name-lost": 1 };
         function targetOf(m) {
             var t = m && typeof m.target === "object" && m.target ? m.target : null, sid = t && typeof t.sid === "string" ? t.sid : (m && typeof m.sid === "string" ? m.sid : null);
             if (!sid || (publicId && sid !== publicId) || !has(TARGET_WHY, m.why)) return null;      // another session's event, or an unknown reason: ignored
             var out = { sid: sid, why: m.why };
             if (t && typeof t.win === "string") out.win = t.win;
+            if (m.keep === true) out.keep = true;                  // the application's lifecycle says: keep the pop-out with the ended message
             return out;
         }
 
