@@ -219,6 +219,8 @@ BroadcastChannel), else the ended view with **Close window** and **Launch again*
 `last-window-closed` / `dbus-name-lost` and keep the pop-out (`keep:true`). The event shape and the handler are generic (`target: {sid, win?}`): the per-window pop-outs of
 phase A1.5c close through the same path with `win=` when their X window is destroyed.
 
+**Instant close (`app-ended`, 1.22.2).** The launcher does not wait for the broker's 2 s sweep: when the program exits (or the lifecycle ends the session) it first sends the broker `{op:"app-ended", app, reason: exited|last-window-closed|dbus-name-lost, keep?}` on `/run/edy-rdp/selkies.sock`, then stops the unit. The broker authenticates by SO_PEERCRED (uid = the session's run uid) and the peer's unit cgroup (`edy-rdp-selkies-app@<app>.service` of that user's manager), rate limits (30/min/uid) and audits it, ends the session at once (the pop-out gets `target-closed` within milliseconds) and finishes the unit teardown in the background. The sweep stays as the fallback and finds nothing left to do for an ended session.
+
 ## The pop-out menu (1.19.0)
 
 The control bar of every pop-out (desktop, virtual monitor, application) is no longer a strip along the top that takes space from the stream. A small
