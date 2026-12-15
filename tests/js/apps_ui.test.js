@@ -212,7 +212,7 @@ test('editor: the Id is fixed once saved; an administrator entry is read-only; a
 });
 test('editor: profile <-> form values round-trips, one command argument per line, NAME=value environment lines', () => {
   const prof = { id: 'gimp', name: 'GIMP', command: ['/usr/bin/gimp', '--new-instance', 'a b.png'], runs_in: 'login', cwd: '~/pics', icon: 'gimp', wm: 'openbox',
-                 env: { LANG: 'C', X: 'a=b' }, session: { resolution: '1920x1080', scale: 'fit', audio: false, clipboard: true, open_in: 'page', keep: true, tdisc: '30', tinput: '', tlife: '480' } };
+                 env: { LANG: 'C', X: 'a=b' }, session: { resolution: '1920x1080', scale: 'fit', audio: false, clipboard: true, open_in: 'page', hide_pause_after: '10', keep: true, tdisc: '30', tinput: '', tlife: '480' } };
   const vals = form.valuesFromProfile(PAGE_RESOLVED(), prof);
   assert.strictEqual(vals.command, '/usr/bin/gimp\n--new-instance\na b.png');
   assert.strictEqual(vals.env, 'LANG=C\nX=a=b');

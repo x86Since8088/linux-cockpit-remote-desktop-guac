@@ -316,3 +316,20 @@ test('open_in (1.17.1): a Session window field for the Selkies desktop only, def
   assert.strictEqual(vis('console', 'guac'), false);
   assert.strictEqual(ev('isolated', 'selkies', 'absent').fields.open_in.visible, false, 'no Selkies installed: nothing to open');
 });
+
+test('hide_pause_after (1.23.0): a Session window field for the Selkies desktop only, default "After 10 seconds", -1 never / 0 at once', () => {
+  assert.deepStrictEqual(SCHEMA.properties.hide_pause_after.enum, ['-1', '0', '5', '10', '30', '60', '300']);
+  assert.strictEqual(SCHEMA.properties.hide_pause_after.default, '10');
+  assert.strictEqual(SCHEMA['x-fields'].hide_pause_after.id, 'opt-hidepause');
+  assert.strictEqual(SCHEMA['x-fields'].hide_pause_after.optionLabels['-1'], 'Never');
+  assert.strictEqual(SCHEMA['x-fields'].hide_pause_after.optionLabels['0'], 'At once');
+  const vis = (target, streaming) => ev(target, streaming, 'usable').fields.hide_pause_after.visible;
+  assert.strictEqual(vis('isolated', 'selkies'), true);
+  assert.strictEqual(vis('isolated', 'guac'), false);
+  assert.strictEqual(vis('console', 'guac'), false);
+  assert.strictEqual(ev('isolated', 'selkies', 'absent').fields.hide_pause_after.visible, false);
+  const html = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '..', 'index.html'), 'utf8');
+  const opts = [...html.match(/<select id="opt-hidepause">([\s\S]*?)<\/select>/)[1].matchAll(/<option value="(-?\d+)"[^>]*>([^<]*)</g)].map((m) => [m[1], m[2]]);
+  assert.deepStrictEqual(opts.map((o) => o[0]), SCHEMA.properties.hide_pause_after.enum, 'index.html offers exactly the schema values');
+  opts.forEach((o) => assert.strictEqual(o[1], SCHEMA['x-fields'].hide_pause_after.optionLabels[o[0]]));
+});

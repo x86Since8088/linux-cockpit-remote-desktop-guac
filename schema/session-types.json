@@ -196,6 +196,20 @@
       ],
       "default": "page",
       "description": "Where the Selkies session is shown: in this page, or in a window of its own. Applications default to a pop-out (schema/app-profile.json)."
+    },
+    "hide_pause_after": {
+      "title": "Pause the video when hidden",
+      "enum": [
+        "-1",
+        "0",
+        "5",
+        "10",
+        "30",
+        "60",
+        "300"
+      ],
+      "default": "10",
+      "description": "Pop-out windows only: seconds a pop-out may stay hidden (behind another window, minimised, another tab) before its video is paused to save bandwidth and CPU. Showing it again within that time costs nothing; after it the picture is blank for a moment while the stream restarts. 0 pauses at once (Selkies' own behaviour); -1 never pauses."
     }
   },
   "required": [
@@ -232,7 +246,8 @@
     "tdisc",
     "tinput",
     "tlife",
-    "open_in"
+    "open_in",
+    "hide_pause_after"
   ],
   "x-fields": {
     "target": {
@@ -497,6 +512,37 @@
       "optionLabels": {
         "page": "This page",
         "popout": "Pop-out window"
+      },
+      "base": {
+        "visible": false,
+        "requires": {
+          "visible": "selkies.installed"
+        },
+        "rules": [
+          {
+            "if": {
+              "target": "isolated",
+              "streaming": "selkies"
+            },
+            "then": {
+              "visible": true
+            }
+          }
+        ]
+      }
+    },
+    "hide_pause_after": {
+      "id": "opt-hidepause",
+      "kind": "select",
+      "wrap": "hidepausewrap",
+      "optionLabels": {
+        "-1": "Never",
+        "0": "At once",
+        "5": "After 5 seconds",
+        "10": "After 10 seconds",
+        "30": "After 30 seconds",
+        "60": "After 1 minute",
+        "300": "After 5 minutes"
       },
       "base": {
         "visible": false,

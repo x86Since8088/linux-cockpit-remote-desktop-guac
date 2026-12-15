@@ -1518,7 +1518,7 @@
     // edy-rdp:schema apps-page -- the profile's session fields (the same ones the Session window has) applied to that window's fields when an application is launched.
     function applyAppSession(sess) {
         sess = sess || {};
-        [["resolution", "resolution", "value"], ["scale", "scale", "value"], ["opt-clipboard", "clipboard", "checked"], ["opt-audio", "audio", "checked"]].forEach(function (f) {
+        [["resolution", "resolution", "value"], ["scale", "scale", "value"], ["opt-clipboard", "clipboard", "checked"], ["opt-audio", "audio", "checked"], ["opt-hidepause", "hide_pause_after", "value"]].forEach(function (f) {
             var e = $(f[0]);
             if (!e || sess[f[1]] === undefined) return;
             if (f[2] === "checked") e.checked = !!sess[f[1]]; else e.value = sess[f[1]];
@@ -4146,7 +4146,8 @@
         { key: "audio",  id: "opt-audio",     kind: "check"  },
         { key: "xmouse", id: "opt-xmouse",    kind: "check"  },
         { key: "trace",  id: "opt-trace",     kind: "check"  },
-        { key: "openin", id: "opt-openin",    kind: "select" }
+        { key: "openin", id: "opt-openin",    kind: "select" },
+        { key: "hp",     id: "opt-hidepause", kind: "select" }
     ];
     var CONTROLS_LS_KEY = "edy-rdp-controls";
     // history.replaceState() changes location.hash but does NOT fire a
@@ -4406,6 +4407,8 @@
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
             idleToast: showActionToast,
             popoutApp: function () { return POPOUT_APP; },
+            isPopout: function () { return !!(SEAT_MODE || POPOUT_APP); },                                  // a window of its own (desktop or application): the stream-delay adapters apply
+            hidePauseAfter: function () { var e = $("opt-hidepause"); return e ? e.value : null; },        // session field hide_pause_after (seconds; -1 never, 0 at once)
             appBarHost: function () { return POPOUT_APP ? $("appbar-host") : null; },          // the application bar lives in the pop-out's menu panel, nowhere else
             showApps: function () { selectTab("tab-apps"); },
             appToast: function (text) { showToast(text); },

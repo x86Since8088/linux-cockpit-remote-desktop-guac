@@ -1,0 +1,31 @@
+# edy-rdp:schema upstream-patch
+id: "0013"
+slug: hide-debounce
+title: "Pop-out: pause the video only when the window stays hidden (hide_pause_after)"
+why: >-
+  The client sends STOP_VIDEO 250 ms after the page becomes hidden and START_VIDEO when it is shown again; each costs an encoder
+  restart (PIPELINE_RESETTING) and a blank until a keyframe, so a pop-out hidden for a second (Alt-Tab, another window in front)
+  flickers. In a pop-out the shell wraps the client's `visibilitychange` listener (recognised by its source containing STOP_VIDEO,
+  i.e. the listener that has the "Tab is hidden, stopping video pipeline" branch) so the client hears "hidden" only after the page
+  stayed hidden for the session setting `hide_pause_after` seconds (default 10; 0 = immediate, as upstream; -1 = never pause). A
+  "visible" event always reaches the client (it re-acquires the wake lock and asks for a keyframe; with nothing paused it sends
+  no START_VIDEO). Depends on the client registering its hide/show handling with document.addEventListener("visibilitychange", fn),
+  on that function's source mentioning STOP_VIDEO, and on its hidden branch being delayed by its own 250 ms timer only.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["createHideDebounce", "isHideHandler", "hideWrap"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "Tab is hidden, stopping video pipeline if active."
+  - file: "selkies-core.js"
+    literal: "document.addEventListener(`visibilitychange`,async()=>{"
+  - file: "selkies-core.js"
+    literal: "Tab hidden: Sent STOP_VIDEO."
+  - file: "selkies-core.js"
+    literal: "Tab visible: Sent START_VIDEO."

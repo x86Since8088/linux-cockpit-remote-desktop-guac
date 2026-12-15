@@ -87,6 +87,11 @@
         <label for="opt-openin" title="Where the Selkies desktop is shown when you press Connect: in this page, or in a window of its own (the same window as the Pop-out button).">Open in</label>
         <select id="opt-openin"><option value="page">This page</option><option value="popout">Pop-out window</option></select>
       </div>
+      <!-- How long a pop-out may stay hidden before its video is paused (schema "hide_pause_after"; selkies-ui.js passes it to the frame). -->
+      <div class="f" id="hidepausewrap" hidden>
+        <label for="opt-hidepause" title="Pop-out windows only: how long the window may stay hidden (behind another window, minimised) before its video is paused. Showing it again sooner costs nothing; after that the picture is blank for a moment while the stream restarts.">Pause video when hidden</label>
+        <select id="opt-hidepause"><option value="-1">Never</option><option value="0">At once</option><option value="5">After 5 seconds</option><option value="10" selected>After 10 seconds</option><option value="30">After 30 seconds</option><option value="60">After 1 minute</option><option value="300">After 5 minutes</option></select>
+      </div>
       <div class="f" id="hostwrap" hidden>
         <label for="host">Remote host</label>
         <input id="host" type="text" name="rdp-remote-host" placeholder="192.0.2.20"
@@ -685,6 +690,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.22.2.20261214</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.23.0.20261214</span></footer>
 </body>
 </html>

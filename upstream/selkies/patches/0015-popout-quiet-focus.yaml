@@ -1,0 +1,28 @@
+# edy-rdp:schema upstream-patch
+id: "0015"
+slug: popout-quiet-focus
+title: "Pop-out: drop the client's refused self-posts, park focus() until the first user gesture"
+why: >-
+  Two console-error sources inside the sandboxed frame. (1) The client posts to itself with `window.postMessage(msg,
+  window.location.origin)`; the window's origin is opaque ("null") so the browser refuses each one ("target origin ... does not match
+  the recipient window's origin") and drops the message. The shell drops them first, silently (the same outcome without the console
+  error). (2) The client's _focusCompositionHost() calls element.focus() when input attaches, before any click: "Permissions policy
+  violation: focus-without-user-activation is not allowed". That policy cannot be delegated (an origin-trial feature: allow=
+  "focus-without-user-activation" is "Unrecognized feature" / "Origin trial controlled feature not enabled" in Chrome), so in a
+  pop-out HTMLElement.prototype.focus is wrapped: a call made before the document has had user activation is parked and performed on
+  the first pointerdown/keydown inside the frame. Depends on the client self-posting through window.postMessage and focusing its
+  input element through HTMLElement.focus().
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["isRefusedSelfPost", "createFocusGate", "focusGate", "nativePost"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "_focusCompositionHost(){"
+  - file: "selkies-core.js"
+    literal: "window.postMessage({type:`serverSettings`,payload:"
