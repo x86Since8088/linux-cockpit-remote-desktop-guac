@@ -84,6 +84,7 @@ function load(probeResult, opts) {
     };
     delete require.cache[require.resolve('../../selkies-ui.js')];
     delete global.GuacSelkiesUI;
+    delete require.cache[require.resolve('../../popout-close.js')]; require('../../popout-close.js'); global.GuacPopoutClose._reset();
     require('../../selkies-ui.js');
     global.GuacSelkiesUI.init(Object.assign({
         $: () => el(), form: { setFacts() {}, sync() {}, fieldState: () => ({ applies: false }), bind() {} },

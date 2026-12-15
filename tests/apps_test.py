@@ -440,6 +440,66 @@ class LauncherControl(unittest.TestCase):
 
 
 
+class LifecycleWatcherTests(unittest.TestCase):
+    """end_when (docs/SHIMS.md): last-window-closed / dbus-name-lost end the session after `grace` s; the default needs no watcher."""
+
+    def setUp(self):
+        self.x = load_exec()
+        self.ring = self.x.CT.LogRing(None)
+        self.run = self.x.AppRun(self.ring, x_close=lambda *a: (0, 0), grace=1, term_grace=1)
+        self.ended = []
+        self.run.alive = lambda gen=None: True
+        self.run.end_for = lambda reason: (self.ended.append(reason), setattr(self.run, "end_reason", reason))
+        self.t = [0.0]
+
+    def watcher(self, lc, count=None, owner=None):
+        full = {"end_when": "process-group-exit", "on_end": "close-popout", "grace": 3, "launch": {"args_append": [], "env": {}}}
+        full.update(lc)
+        return self.x.LifecycleWatcher(self.run, full, {}, count=count or (lambda env, why: 1), has_owner=owner or (lambda n, env: True), now=lambda: self.t[0])
+
+    def test_default_has_no_watcher(self):
+        self.assertFalse(self.watcher({}).active())
+
+    def test_last_window_closed_waits_for_a_first_window_then_the_grace(self):
+        n = [0]
+        w = self.watcher({"end_when": "last-window-closed"}, count=lambda env, why: n[0])
+        self.assertTrue(w.active())
+        for _ in range(3):
+            self.t[0] += 10; self.assertIsNone(w.tick())                # no window yet: a slow start never ends the session
+        n[0] = 2; self.assertIsNone(w.tick())
+        n[0] = 1; self.t[0] += 5; self.assertIsNone(w.tick())
+        n[0] = 0; self.t[0] += 1; self.assertIsNone(w.tick())           # gone, grace starts
+        n[0] = 1; self.t[0] += 2; self.assertIsNone(w.tick())           # a window came back (a dialog): the timer is reset
+        n[0] = 0; self.t[0] += 1; self.assertIsNone(w.tick())
+        self.t[0] += 2; self.assertIsNone(w.tick())
+        self.t[0] += 1; self.assertEqual(w.tick(), "last-window-closed")
+        self.assertEqual(self.ended, ["last-window-closed"]); self.assertIsNone(w.tick(), "declared once")
+
+    def test_unknown_window_state_never_ends_the_session(self):
+        w = self.watcher({"end_when": "last-window-closed"}, count=lambda env, why: (why.append("no display"), None)[1])
+        for _ in range(5):
+            self.t[0] += 10; self.assertIsNone(w.tick())
+        self.assertEqual(self.ended, [])
+
+    def test_dbus_name_lost(self):
+        own = [True]
+        w = self.watcher({"end_when": "dbus-name-lost", "dbus_name": "org.x.App", "grace": 0}, owner=lambda n, env: own[0] if n == "org.x.App" else None)
+        self.assertIsNone(w.tick()); own[0] = False; self.assertEqual(w.tick(), "dbus-name-lost")
+
+    def test_the_end_reason_file_and_the_unit_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.x.write_end_reason(d, "gimp", "last-window-closed", "keep-popout-with-message")
+            p = self.x.CT.end_path(d, "gimp")
+            self.assertEqual(open(p).read(), "last-window-closed keep"); self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+            self.x.write_end_reason(d, "gimp", None, None)
+
+    def test_end_for_stops_restarts_and_terminates_the_group(self):
+        run = self.x.AppRun(self.ring, x_close=lambda *a: (0, 0), grace=1, term_grace=1)
+        sent = []; run._signal_group = lambda sig, gen=None: sent.append(sig) or True
+        run.restart_wanted = True; run.end_for("last-window-closed"); run.end_for("again")
+        self.assertEqual(run.end_reason, "last-window-closed"); self.assertFalse(run.take_restart()); self.assertEqual(sent[:1], [self.x.signal.SIGTERM])
+
+
 class XCloseUsesTheAppEnv(unittest.TestCase):
     """x_close_windows opens the display with the application's DISPLAY/XAUTHORITY, not the launcher's own os.environ."""
 

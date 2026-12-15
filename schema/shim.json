@@ -230,6 +230,71 @@
       "type": "boolean",
       "default": true,
       "description": "Every apply and cleanup is logged with the shim id, app, session and uid (always on; false is refused for root steps)."
+    },
+    "lifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How the application's session lives and ends (application sessions only). Merged over every matching shim in (order, id) order, a later shim's key wins.",
+      "properties": {
+        "launch": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Keeps the program in the foreground: extra arguments (appended after the profile's own) and environment variables (the same deny list as the env verb).",
+          "properties": {
+            "args_append": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[^\\u0000]*$"
+              }
+            },
+            "env": {
+              "type": "object",
+              "maxProperties": 16,
+              "additionalProperties": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "propertyNames": {
+                "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"
+              }
+            }
+          }
+        },
+        "end_when": {
+          "enum": [
+            "process-group-exit",
+            "last-window-closed",
+            "dbus-name-lost"
+          ],
+          "default": "process-group-exit",
+          "description": "process-group-exit: the session ends when the program exits (the default). last-window-closed: it ends `grace` seconds after the session's last viewable top-level window closed (a program that stays running in a tray or in the background). dbus-name-lost: it ends when `dbus_name` has no owner on the session bus any more."
+        },
+        "dbus_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z_][A-Za-z0-9_-]*)+$",
+          "maxLength": 255,
+          "description": "The well-known bus name watched by end_when: dbus-name-lost."
+        },
+        "on_end": {
+          "enum": [
+            "close-popout",
+            "keep-popout-with-message"
+          ],
+          "default": "close-popout",
+          "description": "What the pop-out does when the session ended: close itself (the default) or stay with the ended message."
+        },
+        "grace": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300,
+          "default": 3,
+          "description": "Seconds an end condition must hold before the end is declared."
+        }
+      }
     }
   },
   "$defs": {

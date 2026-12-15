@@ -78,6 +78,34 @@ Cleanup verbs: `unmount` (root, undoes only what this session mounted), `sync` (
 `{owner_home}` `{run_home}` `{uid}` `{run_uid}` `{owner}` `{runtime_dir}` `{app_id}` `{display}`. Nothing else is substituted (no
 environment, no `~`, no `$VAR`); a placeholder with no value in this session is an error, never an empty string.
 
+## Application lifecycle (`lifecycle:`, 1.21.0)
+
+A shim with `match.app` may describe how the application's session lives and ends. It is merged over every matching shim in (order, id)
+order; a later key wins, launch arguments and variables accumulate. A shim may consist of a `lifecycle` alone.
+
+```yaml
+lifecycle:
+  launch:
+    args_append: ["--no-fork"]      # after the profile's own arguments (through the wrapper too); keeps a forking/handing-off program in the foreground
+    env: {SOME_VAR: "1"}            # same deny list as the env verb
+  end_when: last-window-closed      # process-group-exit (default) | last-window-closed | dbus-name-lost (+ dbus_name: org.x.App)
+  on_end: close-popout              # close-popout (default) | keep-popout-with-message
+  grace: 3                          # seconds the end condition must hold (0..300)
+```
+
+* `process-group-exit`: the session ends when the program exits (unchanged behaviour).
+* `last-window-closed`: for programs that stay running in a tray or background after their window closes. The launcher counts the session's
+  viewable top-level windows (the same set the polite close asks to close). The end is declared when a first window was seen and then none for
+  `grace` seconds; a window coming back (a dialog) resets it; a display it cannot read never ends the session. Then the program's process group
+  gets SIGTERM (SIGKILL after 5 s) and the unit stops.
+* `dbus-name-lost`: for programs started through D-Bus single-instance activation (the launched process may exit at once, the instance lives on):
+  ends when `dbus_name` had an owner on the session bus and has none for `grace` seconds. Needs `dbus_name`.
+* The broker's `target-closed` event gets `why` = `last-window-closed` / `dbus-name-lost` (the launcher leaves the reason in
+  `<runtime>/edy-rdp-selkies-app-<id>.end`, read once and validated), plus `keep: true` for `on_end: keep-popout-with-message`: the pop-out then
+  shows the ended view instead of closing.
+* Shipped: `virt-manager-lifecycle`. Candidates, not shipped: gnome-text-editor / ptyxis (D-Bus activation: `dbus-name-lost` with their
+  application id), Steam (stays in the background: `last-window-closed`).
+
 ## Safety rules the engine enforces (and the tests prove)
 
 1. **Paths.** Every path field has a list of allowed roots (`PATH_ROOTS` in `edy_rdp_shims.py`: the owner's home, the run-as home, the runtime

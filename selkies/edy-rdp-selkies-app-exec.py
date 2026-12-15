@@ -175,6 +175,67 @@ def _open_display(display, env):
                     os.environ[k] = v
 
 
+def _client_windows(d, X, marks):
+    """The viewable top-level client windows of display `d` (a frame's children too): what x_close_windows closes and x_window_count counts."""
+    def client(w):
+        try:
+            a = w.get_attributes()
+            if a.override_redirect or a.map_state != X.IsViewable:
+                return False
+            return bool(marks.intersection(w.list_properties()))
+        except Exception:                               # noqa: BLE001 -- a window that went away
+            return False
+    wins = []
+    for c in d.screen().root.query_tree().children:
+        if client(c):
+            wins.append(c)
+            continue
+        try:
+            wins.extend(g for g in c.query_tree().children if client(g))
+        except Exception:                               # noqa: BLE001
+            pass
+    return wins
+
+
+def x_window_count(env=None, why=None):
+    """How many viewable top-level windows the session's display has (the same set x_close_windows closes), or None when python-xlib or
+    the display is unavailable (the reason is appended to `why`). Used by the lifecycle watcher (end_when: last-window-closed)."""
+    try:
+        from Xlib import X, display
+    except ImportError:
+        if why is not None:
+            why.append("python3-xlib is not installed")
+        return None
+    try:
+        d = _open_display(display, env)
+    except Exception as e:                              # noqa: BLE001
+        if why is not None:
+            why.append("the display refused the connection (%s: %s)" % (type(e).__name__, e))
+        return None
+    try:
+        marks = {d.intern_atom(n) for n in ("WM_CLASS", "WM_NAME", "_NET_WM_NAME", "WM_PROTOCOLS", "WM_STATE", "_NET_WM_PID")}
+        return len(_client_windows(d, X, marks))
+    except Exception:                                   # noqa: BLE001
+        return None
+    finally:
+        try:
+            d.close()
+        except Exception:                               # noqa: BLE001
+            pass
+
+
+def dbus_name_has_owner(name, env=None):
+    """True/False: does `name` have an owner on the session bus (gdbus, an argument list, no shell); None when it cannot be asked."""
+    try:
+        r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus",
+                            "--method", "org.freedesktop.DBus.NameHasOwner", name], env=env, timeout=5, stdin=subprocess.DEVNULL,
+                           capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.decode("utf-8", "replace")
+    return True if r.returncode == 0 and "true" in out else False if r.returncode == 0 and "false" in out else None
+
+
 def x_close_windows(env=None, why=None):
     """Ask every top-level window of the session's display to close (ICCCM WM_DELETE_WINDOW ClientMessage), the polite close that lets
     the application ask to save. Uses python3-xlib (already a prerequisite: the bridge clipboard helper) over the session's DISPLAY and
@@ -200,23 +261,7 @@ def x_close_windows(env=None, why=None):
         wm_protocols, wm_delete = d.intern_atom("WM_PROTOCOLS"), d.intern_atom("WM_DELETE_WINDOW")
         marks = {d.intern_atom(n) for n in ("WM_CLASS", "WM_NAME", "_NET_WM_NAME", "WM_PROTOCOLS", "WM_STATE", "_NET_WM_PID")}
 
-        def client(w):
-            try:
-                a = w.get_attributes()
-                if a.override_redirect or a.map_state != X.IsViewable:
-                    return False
-                return bool(marks.intersection(w.list_properties()))
-            except Exception:                           # noqa: BLE001 -- a window that went away
-                return False
-        wins = []
-        for c in d.screen().root.query_tree().children:
-            if client(c):
-                wins.append(c)
-                continue
-            try:
-                wins.extend(g for g in c.query_tree().children if client(g))
-            except Exception:                           # noqa: BLE001
-                pass
+        wins = _client_windows(d, X, marks)
         sent = 0
         for w in wins:
             try:
@@ -249,6 +294,7 @@ class AppRun:
         self.restart_wanted = False
         self.stopping = False
         self.restarts = []
+        self.end_reason = None                              # set by the lifecycle watcher (docs/SHIMS.md): why this session ends
         self.lock = threading.Lock()
 
     def log(self, text):
@@ -332,6 +378,22 @@ class AppRun:
         self._later(self.term_grace, force)
         return {"ok": True, "message": "Restarting the application."}
 
+    def end_for(self, reason):
+        """The lifecycle watcher declared the end: never restart, ask the program's group to terminate (SIGTERM, SIGKILL after TERM_GRACE)."""
+        with self.lock:
+            if self.end_reason:
+                return
+            self.end_reason, self.stopping = reason, True
+            gen = self.gen
+        self.log("lifecycle: %s; ending the session" % reason)
+        self._signal_group(signal.SIGTERM, gen)
+
+        def force():
+            if self.alive(gen):
+                self.log("lifecycle: the application ignored SIGTERM for %d s; sent SIGKILL" % self.term_grace)
+                self._signal_group(signal.SIGKILL, gen)
+        self._later(self.term_grace, force)
+
     def take_restart(self):
         """Called after the program exited: True once if a restart was asked (and the session is not being stopped)."""
         with self.lock:
@@ -343,6 +405,74 @@ class AppRun:
         with self.lock:
             self.stopping = True
         self._signal_group(sig)
+
+
+class LifecycleWatcher:
+    """end_when of the matching shims (docs/SHIMS.md, lifecycle): last-window-closed / dbus-name-lost. `tick()` is one look (the thread
+    calls it every `poll` seconds; tests call it with a fake clock). The condition must first have been seen true (a window appeared,
+    the name had an owner), then false for `grace` seconds in a row, so a program that is slow to map its window never ends at once.
+    Returns the reason once, then None. The default process-group-exit needs no watcher: the launcher's wait() is it."""
+
+    def __init__(self, run, lifecycle, env, count=x_window_count, has_owner=dbus_name_has_owner, now=time.monotonic, poll=1.0):
+        self.run, self.lc, self.env, self.count, self.has_owner, self.now, self.poll = run, lifecycle, env, count, has_owner, now, poll
+        self.seen, self.gone_since, self.done, self.warned = False, None, False, False
+
+    def active(self):
+        return self.lc.get("end_when") in ("last-window-closed", "dbus-name-lost")
+
+    def _alive_now(self):
+        """True = the program still has what it needs (windows / bus name), False = it lost it, None = cannot tell."""
+        if self.lc["end_when"] == "last-window-closed":
+            why = []
+            n = self.count(self.env, why)
+            if n is None and not self.warned:
+                self.warned = True
+                self.run.log("lifecycle: cannot look at the windows (%s); the session ends only when the program exits" % (why[0] if why else "unknown"))
+            return None if n is None else n > 0
+        return self.has_owner(self.lc["dbus_name"], self.env)
+
+    def tick(self):
+        if self.done or not self.run.alive():
+            return None
+        a = self._alive_now()
+        if a is None:
+            return None
+        t = self.now()
+        if a:
+            self.seen, self.gone_since = True, None
+            return None
+        if not self.seen:
+            return None
+        if self.gone_since is None:
+            self.gone_since = t
+        if t - self.gone_since >= self.lc.get("grace", 3):
+            self.done = True
+            reason = self.lc["end_when"]
+            self.run.end_for(reason)
+            return reason
+        return None
+
+    def start(self):
+        def loop():
+            while not self.done and not self.run.stopping:
+                self.tick()
+                time.sleep(self.poll)
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        return t
+
+
+def write_end_reason(runtime, app, reason, on_end):
+    """Leave the lifecycle reason where the broker looks for it (0600, in the user's runtime directory): '<reason>' or '<reason> keep'."""
+    if not runtime or not reason:
+        return
+    path = CT.end_path(runtime, app)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(reason + (" keep" if on_end == "keep-popout-with-message" else ""))
+    except OSError as e:
+        print("edy-rdp-selkies-app-exec: cannot record the end reason (%s)" % e, file=sys.stderr)
 
 
 def make_handler(run, ring, root, max_upload=CT.DEFAULT_MAX_UPLOAD):
@@ -445,6 +575,15 @@ def main(argv):
             print("edy-rdp-selkies-app-exec: control channel not available (%s); continuing" % e, file=sys.stderr)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda s, f: run.stop(s))
+    lc = plan.lifecycle
+    if runtime:
+        try:
+            os.unlink(CT.end_path(runtime, app))                # a stale reason of an earlier run
+        except OSError:
+            pass
+    watcher = LifecycleWatcher(run, lc, env)
+    if watcher.active():
+        watcher.start()
     try:
         rc = supervise(run, ring, lambda: build_argv(prof, schemas, LIBEXEC, plan), env, cwd, prof)
     finally:
@@ -456,6 +595,7 @@ def main(argv):
         if wmdir:
             shutil.rmtree(wmdir, ignore_errors=True)
         plan.cleanup()
+    write_end_reason(runtime, app, run.end_reason, lc.get("on_end"))
     stop_unit(app)
     return rc if rc >= 0 else 128 - rc
 

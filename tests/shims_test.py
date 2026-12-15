@@ -37,7 +37,7 @@ except ImportError:                                    # pragma: no cover
 SCHEMA_DIR = os.path.join(ROOT, "schema")
 SHIPPED = os.path.join(ROOT, "shims")
 SHIPPED_IDS = ["x11-env", "no-portals-login", "snap-xauth", "companion-activation-env", "firefox-selkies-profile", "hide-gnome-settings",
-               "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library", "steam-owner-lock"]
+               "logoff-launcher", "steam-companion-profile", "steam-companion-profile-sync", "steam-shared-library", "steam-owner-lock", "virt-manager-lifecycle"]
 ME = os.getuid()
 
 
@@ -244,6 +244,45 @@ class SchemaAndShippedShims(unittest.TestCase):
 
 
 # ===================================================================================================================
+class Lifecycle(unittest.TestCase):
+    """schema/shim.json `lifecycle`: launch args/env, end_when, on_end, grace (docs/SHIMS.md)."""
+
+    def doc(self, **lc):
+        return {"id": "lc-test", "title": "t", "match": {"app": {"exec": "virt-manager"}}, "lifecycle": lc}
+
+    def test_a_lifecycle_only_shim_validates_and_bad_ones_are_refused(self):
+        ok, why = S.validate_shim(self.doc(end_when="last-window-closed", grace=5, launch={"args_append": ["--no-fork"]}), schemas(), shipped=True)
+        self.assertIsNone(why); self.assertEqual(ok["steps"], [])
+        for bad, frag in ((dict(end_when="dbus-name-lost"), "needs dbus_name"), (dict(end_when="sometime"), "schema"), (dict(grace=9999), "schema"),
+                          (dict(dbus_name="org.x.Y"), "only used by"), (dict(launch={"env": {"LD_PRELOAD": "x"}}), "never allowed"),
+                          (dict(on_end="explode"), "schema")):
+            self.assertEqual(S.validate_shim(self.doc(**bad), schemas(), shipped=True)[0], None, bad)
+            self.assertIn(frag, S.validate_shim(self.doc(**bad), schemas(), shipped=True)[1], bad)
+        d = self.doc(end_when="last-window-closed"); d["match"] = {"runs_in": ["login"]}
+        self.assertIn("needs match.app", S.validate_shim(d, schemas(), shipped=True)[1])
+
+    def test_the_merge_and_the_launch_plan(self):
+        a = {"state": "on", "enabled": True, "shim": {"lifecycle": {"end_when": "last-window-closed", "grace": 7, "launch": {"args_append": ["--a"], "env": {"X_A": "1"}}}}}
+        b = {"state": "on", "enabled": True, "shim": {"lifecycle": {"on_end": "keep-popout-with-message", "launch": {"args_append": ["--b"]}}}}
+        off = {"state": "off", "enabled": False, "shim": {"lifecycle": {"end_when": "dbus-name-lost", "dbus_name": "a.b"}}}
+        lc = S.lifecycle_of([a, off, b])
+        self.assertEqual((lc["end_when"], lc["grace"], lc["on_end"]), ("last-window-closed", 7, "keep-popout-with-message"))
+        self.assertEqual(lc["launch"], {"args_append": ["--a", "--b"], "env": {"X_A": "1"}})
+        self.assertEqual(S.lifecycle_of([])["end_when"], "process-group-exit")
+        plan = R.LaunchPlan(); plan.lifecycle = lc
+        self.assertEqual(plan.argv(["/usr/bin/virt-manager", "-c", "qemu:///system"], "/nonexistent"), ["/usr/bin/virt-manager", "-c", "qemu:///system", "--a", "--b"])
+
+    def test_the_shipped_virt_manager_shim_matches_its_exec_and_nothing_else(self):
+        sh = shipped().shims["virt-manager-lifecycle"]
+        self.assertEqual(sh["lifecycle"]["end_when"], "last-window-closed"); self.assertEqual(sh["lifecycle"]["launch"]["args_append"], ["--no-fork"])
+        ctx = S.Ctx.build(os.getuid(), os.getuid(), "app", "vmm", {"command": ["virt-manager"], "id": "vmm"}, pwd.getpwuid, "/run/user", lenient_owner=True)
+        self.assertTrue(S.matches(sh, ctx))
+        ctx2 = S.Ctx.build(os.getuid(), os.getuid(), "app", "ed", {"command": ["gedit"], "id": "ed"}, pwd.getpwuid, "/run/user", lenient_owner=True)
+        self.assertFalse(S.matches(sh, ctx2))
+        ctx3 = S.Ctx.build(os.getuid(), os.getuid(), "desktop", None, None, pwd.getpwuid, "/run/user", lenient_owner=True)
+        self.assertFalse(S.matches(sh, ctx3))
+
+
 class Loading(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="edy-shims-load-")

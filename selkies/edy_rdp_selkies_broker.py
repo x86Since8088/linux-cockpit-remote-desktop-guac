@@ -724,17 +724,21 @@ def validate_timers(t):
 
 
 TARGET_WHY = {"stopped": "stopped", "logoff": "logoff", "idle": "idle", "input-idle": "idle", "lifetime": "lifetime",
-              "unit-gone": "app-exited", "disabled": "stopped"}
+              "unit-gone": "app-exited", "disabled": "stopped", "last-window-closed": "last-window-closed", "dbus-name-lost": "dbus-name-lost"}
+LIFECYCLE_WHY = ("last-window-closed", "dbus-name-lost")      # the launcher's lifecycle shim ended the session (docs/SHIMS.md)
 
 
-def target_closed_event(sess, why):
+def target_closed_event(sess, why, keep=False):
     """The explicit `target-closed` control frame (JSON bytes) for a pop-out whose target session ended. The shape is generic on purpose:
     `target` names what closed ({sid}, and later {sid, win} when the window tracker of design 9.10 reports a destroyed X window), `why` is
     one of app-exited | stopped | idle | lifetime | logoff. A restart of the application never sends it (the session survives)."""
     w = TARGET_WHY.get(why)
     if w is None:                                   # "restarted": a replacement start, not the end of the target
         return None
-    return json.dumps({"event": "target-closed", "sid": sess.public, "target": {"sid": sess.public}, "why": w}).encode()
+    ev = {"event": "target-closed", "sid": sess.public, "target": {"sid": sess.public}, "why": w}
+    if keep:
+        ev["keep"] = True                           # the lifecycle says on_end: keep-popout-with-message
+    return json.dumps(ev).encode()
 
 
 class Session:
@@ -1664,7 +1668,7 @@ class Broker:
         for kh in [k for k, v in self.keys.items() if v["hsh"] == hh]:
             self.keys.pop(kh, None)
 
-    def _end_locked(self, sess, why):
+    def _end_locked(self, sess, why, keep=False):
         """Revoke every handle, key and stream (reserved or live) of one session."""
         self.sessions.pop(sess.gen, None)
         if self.by_uid.get((sess.uid, sess.mode)) == sess.gen:
@@ -1675,7 +1679,7 @@ class Broker:
             self._drop_handle_locked(hh)
         for kh in [k for k, v in self.keys.items() if v["gen"] == sess.gen]:
             self.keys.pop(kh, None)
-        notice = target_closed_event(sess, why)
+        notice = target_closed_event(sess, why, keep)
         for st in [s for s in self.streams if s.gen == sess.gen]:
             if notice is not None and st.target_notifier is not None and not st.closed:
                 st.notify_target_closed(notice)     # tells the page, then closes the stream
@@ -1878,6 +1882,33 @@ class Broker:
             self.audit("detach", st.uid, "ok", bridge=st.bridge[0])
 
     # -- background upkeep ---------------------------------------------------
+    def _lifecycle_end(self, s):
+        """(reason, keep) the launcher left for an application that its lifecycle shim ended ('<reason>[ keep]' in the run-as user's runtime
+        directory), else (None, False). The file belongs to the user, so it is read as untrusted: a regular file of that uid, no symlink, at
+        most 64 bytes, and only a fixed reason is ever used. It is removed after reading."""
+        path = CT.end_path(os.path.join(self.cfg.sock_dir, str(s.run_uid)), s.app)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None, False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != s.run_uid or st.st_size > 64:
+                return None, False
+            text = os.read(fd, 64).decode("ascii", "replace").strip()
+        except OSError:
+            return None, False
+        finally:
+            os.close(fd)
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        parts = text.split()
+        if parts and parts[0] in LIFECYCLE_WHY and parts[1:] in ([], ["keep"]):
+            return parts[0], parts[1:] == ["keep"]
+        return None, False
+
     def _reap_if_gone(self, s):
         """If the unit of session `s` is gone (or is another invocation), end the session and, for an application that exited, remove
         its files. True when it was gone."""
@@ -1886,7 +1917,8 @@ class Broker:
             if s.gen not in self.sessions:
                 return True
             if not active or inv != s.invocation:
-                self._end_locked(s, "unit-gone")
+                why, keep = self._lifecycle_end(s) if s.app else (None, False)
+                self._end_locked(s, why or "unit-gone", keep)
                 gone = True
             else:
                 gone = False

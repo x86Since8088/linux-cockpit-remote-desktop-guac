@@ -276,6 +276,7 @@ test('idle watcher: the life toast of an application says the name, a desktop ke
 test('selkies-ui wording: an application session names the application, the desktop keeps its wording', () => {
   global.window = global;
   delete require.cache[require.resolve('../../selkies-ui.js')];
+  delete require.cache[require.resolve('../../popout-close.js')]; require('../../popout-close.js'); global.GuacPopoutClose._reset();
   require('../../selkies-ui.js');
   const wording = global.GuacSelkiesUI._wording;
   const d = wording(null), a = wording({ name: 'Text Editor' });
@@ -319,6 +320,7 @@ function harness(over) {
   global.open = (url, name, feat) => { h.order.push('open'); h.opens.push({ url, name, feat }); return h.openResult === undefined ? { closed: false, focus() { h.focused = (h.focused || 0) + 1; } } : h.openResult; };
   delete require.cache[require.resolve('../../selkies-ui.js')];
   delete global.GuacSelkiesUI;
+  delete require.cache[require.resolve('../../popout-close.js')]; require('../../popout-close.js'); global.GuacPopoutClose._reset();
   require('../../selkies-ui.js');
   global.GuacSelkiesUI.init(Object.assign({ setStatus: (t, k) => h.status.push([t, k]), popoutApp: () => h.popout,
     appBlocked: (text, retry) => h.blocked.push({ text, retry }) }, over || {}));

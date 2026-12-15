@@ -276,6 +276,42 @@ def _static_check_step(step, shipped, where, errs):
             errs.append("%s: desktop_override.exec needs exactly one of via_wrapper, command" % where)
 
 
+def _check_lifecycle(lc, doc, shipped):
+    errs = []
+    if lc.get("end_when") == "dbus-name-lost" and not lc.get("dbus_name"):
+        errs.append("lifecycle.end_when dbus-name-lost needs dbus_name")
+    if lc.get("dbus_name") and lc.get("end_when") != "dbus-name-lost":
+        errs.append("lifecycle.dbus_name is only used by end_when: dbus-name-lost")
+    if lc.get("end_when") and lc["end_when"] != "process-group-exit" and "app" not in (doc.get("match") or {}):
+        errs.append("lifecycle.end_when other than process-group-exit needs match.app (it is a property of one application)")
+    for n in (lc.get("launch") or {}).get("env") or {}:
+        if n in ENV_HARD_DENY or n.startswith(ENV_HARD_PREFIXES):
+            errs.append("lifecycle.launch.env: environment variable %s is never allowed in a shim" % n)
+        elif n in ENV_SESSION_TYPE and not shipped:
+            errs.append("lifecycle.launch.env: %s is a session-type variable only a shipped shim may set" % n)
+    return errs
+
+
+LIFECYCLE_DEFAULT = {"end_when": "process-group-exit", "on_end": "close-popout", "grace": 3, "launch": {"args_append": [], "env": {}}}
+
+
+def lifecycle_of(entries):
+    """The merged lifecycle of the ACTIVE entries of select() (state on), in (order, id) order; a later shim's key wins, launch args and
+    env accumulate. Always a full mapping (LIFECYCLE_DEFAULT where nothing says otherwise)."""
+    out = json.loads(json.dumps(LIFECYCLE_DEFAULT))
+    for e in entries:
+        if e.get("state") != "on" or not e.get("enabled", True):
+            continue
+        lc = (e.get("shim") or {}).get("lifecycle") or {}
+        for k in ("end_when", "dbus_name", "on_end", "grace"):
+            if k in lc:
+                out[k] = lc[k]
+        ln = lc.get("launch") or {}
+        out["launch"]["args_append"] += list(ln.get("args_append") or [])
+        out["launch"]["env"].update(ln.get("env") or {})
+    return out
+
+
 def _strings(params, prefix=""):
     for k, v in params.items():
         if isinstance(v, str):
@@ -303,8 +339,11 @@ def validate_shim(doc, schemas, shipped=False, file_stem=None):
         return None, "id %r does not match the file name %r" % (doc["id"], file_stem)
     errs = []
     lk = doc.get("lock") or {}
-    if not doc.get("steps") and not lk:
-        errs.append("a shim without steps needs a lock (a lock-only shim)")
+    lc = doc.get("lifecycle")
+    if not doc.get("steps") and not lk and not lc:
+        errs.append("a shim without steps needs a lock or a lifecycle (a lock-only or lifecycle-only shim)")
+    if lc:
+        errs.extend(_check_lifecycle(lc, doc, shipped))
     if lk and not (lk.get("process") or lk.get("held_by")):
         errs.append("lock needs a process or a held_by")
     if doc.get("lock") is not None:

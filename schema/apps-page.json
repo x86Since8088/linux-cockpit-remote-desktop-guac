@@ -1235,7 +1235,9 @@
       "stopped": "stopped",
       "idle": "idle cleanup",
       "lifetime": "maximum lifetime reached",
-      "logoff": "logged off"
+      "logoff": "logged off",
+      "last-window-closed": "last window closed",
+      "dbus-name-lost": "application left the session bus"
     }
   }
 }
