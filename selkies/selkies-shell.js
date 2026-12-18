@@ -379,22 +379,54 @@
             suppress: function () { suppressed = true; cancel(); }   // wait until the cursor shows, then hides, again
         };
     }
-    // Esc held >= holdMs releases the pointer; a shorter Esc is left alone (the client passes it to the remote).
+    // Esc ladder (docs/INPUT.md): a short Esc is left alone (the client passes it to the remote); holding it runs each stage once
+    // when its time is reached (stage 1 = release the mouse, stage 2 = leave fullscreen). A repeat keydown past a stage's time runs it
+    // even if the timer was late. Key up (or reset) cancels whatever has not run yet.
     // upstream-patch: selkies/0011
-    function createEscHold(holdMs, now, setTimer, clearTimer, onRelease) {
-        var t0 = null, timer = null;
-        function stop() { if (timer !== null) { clearTimer(timer); timer = null; } t0 = null; }
-        function fire() { stop(); onRelease(); }
+    var ESC_RELEASE_MOUSE_MS = 4000, ESC_EXIT_FULLSCREEN_MS = 6000;
+    function createEscLadder(stages, now, setTimer, clearTimer) {
+        var t0 = null, timers = [], done = [];
+        function stop() { timers.forEach(function (t) { clearTimer(t); }); timers = []; done = []; t0 = null; }
+        function run(i) { if (t0 === null || done[i]) return false; done[i] = true; stages[i].run(); return true; }
         return {
             down: function (repeat) {
-                if (t0 === null) { t0 = now(); timer = setTimer(fire, holdMs); return false; }
-                if (now() - t0 >= holdMs) { fire(); return true; }
-                return false;
+                if (t0 === null) {
+                    t0 = now(); done = []; timers = stages.map(function (st, i) { return setTimer(function () { run(i); }, st.ms); });
+                    return false;
+                }
+                var fired = false, el = now() - t0;
+                for (var i = 0; i < stages.length && t0 !== null; i++) if (el >= stages[i].ms && run(i)) fired = true;
+                return fired;
             },
-            up: function () { stop(); },
-            reset: stop,
-            held: function () { return t0 !== null; }
+            up: stop, reset: stop,
+            held: function () { return t0 !== null; },
+            elapsed: function () { return t0 === null ? 0 : now() - t0; }
         };
+    }
+    // One stage: the old single-threshold hold (kept for the callers and tests that only need "hold N ms, then release").
+    function createEscHold(holdMs, now, setTimer, clearTimer, onRelease) {
+        var h = createEscLadder([{ ms: holdMs, run: function () { h.reset(); onRelease(); } }], now, setTimer, clearTimer);   // one shot: done = not held
+        return h;
+    }
+    // What Esc will really do, built from the values in force (same text as the page's copy in guac-rdp.js; a test keeps them equal).
+    //   c = { captured, fullscreen, escLocked (Keyboard Lock took Esc), forcedMs (the browser's own hold, or null), releaseMs, exitFsMs }
+    // Chromium: with the Esc key locked, ITS press-and-hold (1.5 s, exclusive_access_manager.cc kHoldEscapeTime) leaves fullscreen and
+    // drops the pointer lock together, before and independent of our timers; without the lock one Esc does both at once.
+    function escSeconds(ms) { return (Math.round(ms / 100) / 10) + " s"; }
+    function escPlan(c) {
+        var rel = c.releaseMs, fs = c.exitFsMs, forced = c.forcedMs > 0 ? c.forcedMs : null, cap = !!c.captured, full = !!c.fullscreen;
+        if (!cap && !full) return { mode: "none", text: "", barMs: 0 };
+        if (!c.escLocked) return { mode: "browser-instant", text: cap ? "Esc released the mouse (browser)" : "Esc leaves fullscreen at once (browser)", barMs: 0 };
+        if (cap && full && forced !== null && forced <= rel)
+            return { mode: "browser-limited", text: "Hold Esc ~" + escSeconds(forced) + " to release the mouse and leave fullscreen (browser-controlled)", barMs: forced };
+        var parts = [], bar = 0;
+        if (cap) { parts.push(escSeconds(rel) + " to release the mouse"); bar = rel; }
+        if (full) {
+            var br = forced !== null && forced < fs;
+            parts.push((br ? "~" + escSeconds(forced) : escSeconds(fs)) + " to leave fullscreen" + (br ? " (browser)" : ""));
+            bar = br ? forced : fs;
+        }
+        return { mode: "hold", text: "Hold Esc " + parts.join(" \u00b7 "), barMs: bar };
     }
 
     // Client-side mute (the application bar's Mute button): the audio keeps streaming, this page just stops playing it. Every
@@ -414,7 +446,7 @@
         };
     }
 
-    var api = { createMuter: createMuter, cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
+    var api = { createMuter: createMuter, cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, createEscLadder: createEscLadder, escPlan: escPlan, ESC_RELEASE_MOUSE_MS: ESC_RELEASE_MOUSE_MS, ESC_EXIT_FULLSCREEN_MS: ESC_EXIT_FULLSCREEN_MS, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
                 rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
                 storagePrefix: storagePrefix, settingsSeeds: settingsSeeds, seedSettings: seedSettings, createHideDebounce: createHideDebounce,
                 isHideHandler: isHideHandler, isStatusRequest: isStatusRequest, STATUS_BODY: STATUS_BODY, classicInlineWorkers: classicInlineWorkers,
@@ -808,27 +840,96 @@
         pending = true;
         lockNow(capTarget(), function () { pending = false; }, function () { pending = false; showOverlay(!!auto); });
     }
-    var esc = null;
+    var esc = null, selfRelease = false, relPending = false;
+    // What the parent told us about the Esc key (the lock result lives in the TOP document: Keyboard Lock is refused in this frame).
+    var escCfg = { lock: false, forcedMs: null, releaseMs: ESC_RELEASE_MOUSE_MS, exitFsMs: ESC_EXIT_FULLSCREEN_MS };
     function releaseMouse() {
+        selfRelease = true;
         try { if (document.pointerLockElement) document.exitPointerLock(); } catch (e) { /* ignore */ }
         removeOverlay();
         if (cap) cap.suppress();
     }
+    // ---- the floating Esc toast (inside the frame, top centre of the stream; never takes focus or pointer events) ----
+    var escToast = null, escBar = null, escToastTimer = null;
+    function escCtx() {
+        return { captured: !!document.pointerLockElement, fullscreen: capFullscreen, escLocked: escCfg.lock, forcedMs: escCfg.forcedMs,
+                 releaseMs: escCfg.releaseMs, exitFsMs: escCfg.exitFsMs };
+    }
+    function escToastShow(text, barMs) {
+        if (!text) return;
+        if (!escToast) {
+            var t = document.createElement("div");
+            t.setAttribute("role", "status"); t.setAttribute("aria-live", "polite");
+            t.style.cssText = "position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:2147483646;pointer-events:none;"
+                + "max-width:calc(100vw - 2rem);box-sizing:border-box;padding:.6rem 1rem .75rem;font:13px system-ui,sans-serif;color:#fff;"
+                + "background:rgba(20,20,24,.92);border:1px solid rgba(255,255,255,.25);border-radius:6px;box-shadow:0 8px 32px rgba(0,0,0,.5);"
+                + "text-align:center;overflow:hidden";
+            var msg = document.createElement("div");
+            var track = document.createElement("div");
+            track.style.cssText = "position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(255,255,255,.15)";
+            var bar = document.createElement("div");
+            bar.style.cssText = "height:100%;width:0;background:#6cf";
+            track.appendChild(bar); t.appendChild(msg); t.appendChild(track);
+            (document.body || document.documentElement).appendChild(t);
+            escToast = t; escBar = bar;
+        }
+        escToast.firstChild.textContent = text;
+        escToast.style.display = "block";
+        escBar.style.transition = "none"; escBar.style.width = "0";
+        if (barMs > 0) { void escBar.offsetWidth; escBar.style.transition = "width " + barMs + "ms linear"; escBar.style.width = "100%"; }
+        if (escToastTimer) clearTimeout(escToastTimer);
+        escToastTimer = null;
+    }
+    function escToastHide(afterMs) {
+        if (escToastTimer) clearTimeout(escToastTimer);
+        escToastTimer = setTimeout(function () { escToastTimer = null; if (escToast) escToast.style.display = "none"; }, afterMs || 0);
+    }
+    function escOnDown() {
+        var p = escPlan(escCtx());
+        if (p.mode === "none" || p.mode === "browser-instant") return;
+        escToastShow(p.text, p.barMs);
+    }
     function setupCapture() {
         cap = createAutoGrab(function () { capture(true); }, 250,
             function (f, ms) { return setTimeout(f, ms); }, function (t) { clearTimeout(t); });
-        esc = createEscHold(1500, function () { return performance.now(); },
-            function (f, ms) { return setTimeout(f, ms); }, function (t) { clearTimeout(t); }, function () { releaseMouse(); tellParent("esc-hold"); });
+        esc = makeEsc();
         document.addEventListener("pointerlockchange", function () {
-            if (document.pointerLockElement) { removeOverlay(); tellParent("locked"); keyLockEscape(); }
-            else { esc.reset(); keyUnlock(); cap.suppress(); tellParent("released"); }
+            if (document.pointerLockElement) { removeOverlay(); selfRelease = false; relPending = false; tellParent("locked"); keyLockEscape(); }
+            else {
+                var mine = selfRelease; selfRelease = false;
+                cap.suppress();
+                // while the Esc key is still held the lock must stay (the parent drops it on "released"): a release at 4 s must
+                // not become a fullscreen exit at once; "released" follows on key up
+                if (esc.held()) relPending = true; else { keyUnlock(); tellParent("released"); }
+                // no keyboard lock = the browser's own Esc handling released the mouse (it never reaches this page): say so
+                if (!mine && !escCfg.lock && document.hasFocus()) escToastShowNow("Esc released the mouse (browser)");
+            }
         });
         document.addEventListener("pointerlockerror", function () { /* capture() decides via the request's promise */ });
-        // Fallback for browsers where Keyboard Lock does not reach this frame: the browser then releases the lock on a
-        // plain Esc by itself (nothing to do); where it does (or the key reaches us), a LONG hold releases it here.
-        document.addEventListener("keydown", function (ev) { if (ev.code === "Escape" && document.pointerLockElement) esc.down(ev.repeat); }, true);
-        document.addEventListener("keyup", function (ev) { if (ev.code === "Escape") esc.up(); }, true);
+        // Esc reaches this page only while Keyboard Lock holds it (the browser then still forces its own hold, escCfg.forcedMs) or in
+        // a browser that does not take it; without the lock the browser releases the lock on a plain Esc by itself (nothing to do).
+        document.addEventListener("keydown", function (ev) {
+            if (ev.code !== "Escape" || !(document.pointerLockElement || capFullscreen)) return;
+            if (!ev.repeat) escOnDown();
+            esc.down(ev.repeat);
+        }, true);
+        document.addEventListener("keyup", function (ev) {
+            if (ev.code !== "Escape") return;
+            esc.up(); escToastHide(0);
+            if (relPending) { relPending = false; keyUnlock(); tellParent("released"); }
+        }, true);
     }
+    function escToastShowNow(text) { escToastShow(text, 0); escToastHide(2500); }
+    function makeEsc() {
+        if (esc) esc.reset();
+        return createEscLadder([
+            { ms: escCfg.releaseMs, run: function () {                       // stage 1: the mouse, and nothing else
+                if (document.pointerLockElement) { releaseMouse(); escToastShow("Mouse released · keep holding Esc to leave fullscreen", capFullscreen ? Math.max(0, escCfg.exitFsMs - escCfg.releaseMs) : 0); }
+            } },
+            { ms: escCfg.exitFsMs, run: function () { if (capFullscreen) tellParent("esc-exit-fs"); } }   // stage 2: the page leaves fullscreen
+        ], function () { return performance.now(); }, function (f, ms) { return setTimeout(f, ms); }, function (t) { clearTimeout(t); });
+    }
+    function escMs(v, dflt) { return typeof v === "number" && isFinite(v) && v >= 100 && v <= 120000 ? Math.round(v) : dflt; }
     function onCapMessage(ev) {
         if (ev.source !== window.parent || ev.origin !== parentOrigin) return;
         var d = ev.data;
@@ -836,6 +937,11 @@
         if (d.cmd === "capture") capture(false);
         else if (d.cmd === "mute") setMuted(d.on === true);
         else if (d.cmd === "release") releaseMouse();
+        else if (d.cmd === "esc-policy") {      // fixed shape: booleans and bounded numbers only
+            escCfg = { lock: d.lock === true, forcedMs: d.forcedMs === null || d.forcedMs === undefined ? null : escMs(d.forcedMs, null),
+                       releaseMs: escMs(d.releaseMs, ESC_RELEASE_MOUSE_MS), exitFsMs: escMs(d.exitFsMs, ESC_EXIT_FULLSCREEN_MS) };
+            esc = makeEsc();
+        }
         else if (d.cmd === "fullscreen") {
             capFullscreen = !!d.on;
             cap.fullscreen(capFullscreen);

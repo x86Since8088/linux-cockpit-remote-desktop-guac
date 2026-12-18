@@ -15,7 +15,7 @@ const SRC = fs.readFileSync(path.join(ROOT, 'guac-rdp.js'), 'utf8');
 const b = SRC.indexOf('// TESTHOOK:FSCAPTURE:BEGIN'), e = SRC.indexOf('// TESTHOOK:FSCAPTURE:END');
 assert.ok(b !== -1 && e > b, 'TESTHOOK:FSCAPTURE sentinels not found');
 const ctx = vm.createContext({});
-vm.runInContext(SRC.slice(b, e) + '\nthis.api = { fsActive, fsScrollApply, fsScrollKeyBlocked, createEscHold, plMove, isTopLevelContext, captureToastText, FS_SCROLL_CLASS, ESC_HOLD_MS };', ctx);
+vm.runInContext(SRC.slice(b, e) + '\nthis.api = { fsActive, fsScrollApply, fsScrollKeyBlocked, createEscHold, createEscLadder, escPlan, escForcedValid, plMove, isTopLevelContext, captureToastText, FS_SCROLL_CLASS, ESC_RELEASE_MOUSE_MS, ESC_EXIT_FULLSCREEN_MS, CHROMIUM_ESC_HOLD_MS };', ctx);
 const A = ctx.api;
 const shell = require(path.join(ROOT, 'selkies', 'selkies-shell.js'));
 
@@ -124,8 +124,111 @@ test('context detection: only an unframed window is a top-level context (Keyboar
     assert.strictEqual(A.isTopLevelContext({ get top() { throw new Error('x'); } }), false);
     assert.strictEqual(A.isTopLevelContext(null), false);
 });
-test('toast text: press-and-hold only when Escape is really locked', () => {
-    assert.match(A.captureToastText(true), /press and hold Esc to release the mouse/);
+test('toast text: hold values only when Escape is really locked', () => {
+    assert.match(A.captureToastText(true, null), /hold Esc 4 s to release the mouse \u00b7 6 s to leave fullscreen/);
     assert.match(A.captureToastText(false), /press Esc to release the mouse/);
     assert.doesNotMatch(A.captureToastText(false), /hold/);
+});
+
+// ---- the Esc ladder: 4 s releases the mouse, 6 s leaves fullscreen (owner 2026-12-18) ----
+test('Esc values: esc_release_mouse_ms = 4000, esc_exit_fullscreen_ms = 6000, Chromium default 1500', () => {
+    assert.strictEqual(A.ESC_RELEASE_MOUSE_MS, 4000);
+    assert.strictEqual(A.ESC_EXIT_FULLSCREEN_MS, 6000);
+    assert.strictEqual(A.CHROMIUM_ESC_HOLD_MS, 1500);
+    assert.strictEqual(shell.ESC_RELEASE_MOUSE_MS, 4000);
+    assert.strictEqual(shell.ESC_EXIT_FULLSCREEN_MS, 6000);
+});
+for (const [name, mk] of [['page', (...a) => A.createEscLadder(...a)], ['frame shell', (...a) => shell.createEscLadder(...a)]]) {
+    const ladder = (T, log) => mk([{ ms: 4000, run: () => log.push('mouse') }, { ms: 6000, run: () => log.push('fs') }], T.now, T.set, T.clear);
+    test('Esc ladder (' + name + '): a short press runs nothing (it passes through to the remote)', () => {
+        const T = fakeTimers(), log = []; const h = ladder(T, log);
+        h.down(); T.advance(3999); h.up(); T.advance(10000);
+        assert.deepStrictEqual(log, []); assert.strictEqual(T.pending(), 0); assert.ok(!h.held());
+    });
+    test('Esc ladder (' + name + '): 4 s releases the mouse only, 6 s then leaves fullscreen, each once', () => {
+        const T = fakeTimers(), log = []; const h = ladder(T, log);
+        h.down(); T.advance(3999); assert.deepStrictEqual(log, []);
+        T.advance(1); assert.deepStrictEqual(log, ['mouse']);          // 4 s: mouse, NOT fullscreen
+        h.down(true); T.advance(1999); assert.deepStrictEqual(log, ['mouse']);
+        T.advance(1); assert.deepStrictEqual(log, ['mouse', 'fs']);    // 6 s
+        T.advance(5000); h.down(true); assert.deepStrictEqual(log, ['mouse', 'fs']);
+    });
+    test('Esc ladder (' + name + '): key up after the mouse stage cancels the fullscreen stage', () => {
+        const T = fakeTimers(), log = []; const h = ladder(T, log);
+        h.down(); T.advance(4500); h.up(); T.advance(10000);
+        assert.deepStrictEqual(log, ['mouse']); assert.strictEqual(T.pending(), 0);
+        h.down(); T.advance(4000); assert.deepStrictEqual(log, ['mouse', 'mouse']);   // a new press starts over
+    });
+    test('Esc ladder (' + name + '): a late timer is made up by a key repeat', () => {
+        let t = 0; const log = []; const h = mk([{ ms: 4000, run: () => log.push('mouse') }, { ms: 6000, run: () => log.push('fs') }], () => t, () => 1, () => {});
+        h.down(); t = 6100; assert.strictEqual(h.down(true), true); assert.deepStrictEqual(log, ['mouse', 'fs']);
+    });
+}
+
+const CTX = (o) => Object.assign({ captured: true, fullscreen: true, escLocked: true, forcedMs: null, releaseMs: 4000, exitFsMs: 6000 }, o);
+const planOf = (name, o) => (name === 'page' ? A : shell).escPlan(CTX(o));
+for (const name of ['page', 'frame shell']) {
+    test('Esc toast text (' + name + '): our values when the browser forces nothing shorter', () => {
+        const p = planOf(name, {});
+        assert.strictEqual(p.text, 'Hold Esc 4 s to release the mouse \u00b7 6 s to leave fullscreen');
+        assert.strictEqual(p.mode, 'hold'); assert.strictEqual(p.barMs, 6000);
+        assert.strictEqual(planOf(name, { captured: false }).text, 'Hold Esc 6 s to leave fullscreen');
+        assert.strictEqual(planOf(name, { fullscreen: false }).text, 'Hold Esc 4 s to release the mouse');
+        assert.strictEqual(planOf(name, { releaseMs: 2500, exitFsMs: 7000 }).text, 'Hold Esc 2.5 s to release the mouse \u00b7 7 s to leave fullscreen');
+    });
+    test('Esc toast text (' + name + '): the browser\'s own shorter hold is shown, and it ends mouse and fullscreen together', () => {
+        const p = planOf(name, { forcedMs: 1500 });
+        assert.strictEqual(p.mode, 'browser-limited'); assert.strictEqual(p.barMs, 1500);
+        assert.match(p.text, /^Hold Esc ~1\.5 s to release the mouse and leave fullscreen \(browser-controlled\)$/);
+        assert.doesNotMatch(p.text, /4 s|6 s/);
+        // not captured: only fullscreen, still the browser's value
+        assert.strictEqual(planOf(name, { captured: false, forcedMs: 1500 }).text, 'Hold Esc ~1.5 s to leave fullscreen (browser)');
+    });
+    test('Esc toast text (' + name + '): a browser hold between ours keeps our mouse time and shows its fullscreen time', () => {
+        const p = planOf(name, { forcedMs: 5000 });
+        assert.strictEqual(p.mode, 'hold');
+        assert.strictEqual(p.text, 'Hold Esc 4 s to release the mouse \u00b7 ~5 s to leave fullscreen (browser)');
+        assert.strictEqual(planOf(name, { forcedMs: 9000 }).text, 'Hold Esc 4 s to release the mouse \u00b7 6 s to leave fullscreen');   // longer than ours: ours
+    });
+    test('Esc toast text (' + name + '): without the Esc lock the browser acts at once and no hold is promised', () => {
+        const p = planOf(name, { escLocked: false });
+        assert.strictEqual(p.mode, 'browser-instant'); assert.strictEqual(p.text, 'Esc released the mouse (browser)');
+        assert.doesNotMatch(p.text, /Hold/);
+        assert.strictEqual(planOf(name, { escLocked: false, captured: false }).text, 'Esc leaves fullscreen at once (browser)');
+        assert.strictEqual(planOf(name, { captured: false, fullscreen: false }).mode, 'none');
+    });
+}
+test('Esc toast text: the page and the frame shell produce the same text for every context', () => {
+    for (const captured of [true, false]) for (const fullscreen of [true, false]) for (const escLocked of [true, false])
+        for (const forcedMs of [null, 1500, 2000, 4000, 5000, 6000, 9000]) {
+            const c = CTX({ captured, fullscreen, escLocked, forcedMs });
+            assert.deepStrictEqual({ ...A.escPlan(c) }, { ...shell.escPlan(c) }, JSON.stringify(c));
+        }
+});
+test('capture toast names the real browser hold when it is shorter', () => {
+    assert.match(A.captureToastText(true, 1500), /hold Esc ~1\.5 s to release the mouse and leave fullscreen \(browser-controlled\)/);
+    assert.match(A.captureToastText(true, null), /hold Esc 4 s to release the mouse/);
+});
+test('a measured browser hold is accepted only inside a sane window, rounded to 50 ms', () => {
+    assert.strictEqual(A.escForcedValid(1512), 1500); assert.strictEqual(A.escForcedValid(1540), 1550);
+    assert.strictEqual(A.escForcedValid(100), null); assert.strictEqual(A.escForcedValid(60000), null);
+    assert.strictEqual(A.escForcedValid(NaN), null); assert.strictEqual(A.escForcedValid('1500'), null);
+});
+
+// ---- wiring that is not a pure function: read from the source so a refactor cannot silently drop it ----
+test('page wiring: stage 1 releases the pointer lock only (never guacReleaseCapture / exitFullscreen); stage 2 exits fullscreen; unlock waits for key up', () => {
+    const m = /function escReleaseMouse\(\) \{[\s\S]*?\n    \}\n/.exec(SRC);
+    assert.ok(m, 'escReleaseMouse');
+    assert.match(m[0], /exitPointerLock/); assert.doesNotMatch(m[0], /exitFullscreen|guacReleaseCapture|kbUnlock/);
+    assert.match(SRC, /function escExitFullscreen\(\) \{[\s\S]*?exitFullscreen/);
+    assert.match(SRC, /function kbUnlockAfterEsc\(\) \{\s*if \(escHold && escHold\.held\(\)\) escUnlockPending = true/);
+    assert.match(SRC, /if \(escUnlockPending\) \{ escUnlockPending = false; kbUnlock\(\); \}/);
+});
+test('toast is non-interactive: pointer-events none, no focus calls', () => {
+    const css = fs.readFileSync(path.join(ROOT, 'guac-rdp.css'), 'utf8');
+    assert.match(/#esc-toast \{[^}]*\}/.exec(css)[0], /pointer-events:none/);
+    const fn = /function escToastShow[\s\S]*?\n    \}\n/.exec(SRC)[0];
+    assert.doesNotMatch(fn, /\.focus\(/);
+    const sh = fs.readFileSync(path.join(ROOT, 'selkies', 'selkies-shell.js'), 'utf8');
+    assert.match(/function escToastShow[\s\S]*?cssText = "[^;]*;[^"]*pointer-events:none/.exec(sh)[0], /pointer-events:none/);
 });

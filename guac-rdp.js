@@ -791,7 +791,12 @@
     // outer document must not scroll: html and body get the class below (CSS: overflow hidden) and wheel / page keys
     // are swallowed. A class toggle, so leaving fullscreen restores exactly what was there (no inline style written).
     // TESTHOOK:FSCAPTURE:BEGIN -- tests/js/fullscreen_capture.test.js extracts this block verbatim (pure helpers only).
-    var FS_SCROLL_CLASS = "fs-noscroll", ESC_HOLD_MS = 1500;
+    var FS_SCROLL_CLASS = "fs-noscroll";
+    // Esc hold times (owner 2026-12-18; docs/INPUT.md). Constants, not session settings: they are one product-wide rule, not a per-session
+    // choice. esc_release_mouse_ms: holding Esc this long releases the captured mouse and nothing else; esc_exit_fullscreen_ms: this long also
+    // leaves fullscreen. CHROMIUM_ESC_HOLD_MS is Chromium's own press-and-hold (kHoldEscapeTime) that applies while Keyboard Lock holds Esc in
+    // fullscreen: it is shorter than ours, it leaves fullscreen AND drops the pointer lock together, and no page can change it.
+    var ESC_RELEASE_MOUSE_MS = 4000, ESC_EXIT_FULLSCREEN_MS = 6000, CHROMIUM_ESC_HOLD_MS = 1500;
     var FS_SCROLL_KEYS = { ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, PageUp: 1, PageDown: 1, Home: 1, End: 1, Space: 1 };
     function fsActive(doc) { return !!(doc.fullscreenElement || doc.webkitFullscreenElement); }
     function fsScrollApply(doc) {
@@ -807,21 +812,54 @@
         if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "BUTTON" || (t && t.isContentEditable)) return false;
         return true;
     }
-    // Esc held >= holdMs releases the mouse; a shorter Esc is left alone (it goes on to the remote application).
-    function createEscHold(holdMs, now, setTimer, clearTimer, onRelease) {
-        var t0 = null, timer = null;
-        function stop() { if (timer !== null) { clearTimer(timer); timer = null; } t0 = null; }
-        function fire() { stop(); onRelease(); }
+    // Esc ladder: a short Esc is left alone (it goes on to the remote application); holding it runs each stage once when its time is
+    // reached (stage 1 = release the mouse, stage 2 = leave fullscreen). A repeat keydown past a stage's time runs it even if the timer was
+    // late. Key up (or reset) cancels whatever has not run yet. (selkies/selkies-shell.js carries the same code for the sandboxed frame.)
+    function createEscLadder(stages, now, setTimer, clearTimer) {
+        var t0 = null, timers = [], done = [];
+        function stop() { timers.forEach(function (t) { clearTimer(t); }); timers = []; done = []; t0 = null; }
+        function run(i) { if (t0 === null || done[i]) return false; done[i] = true; stages[i].run(); return true; }
         return {
             down: function () {
-                if (t0 === null) { t0 = now(); timer = setTimer(fire, holdMs); return false; }
-                if (now() - t0 >= holdMs) { fire(); return true; }
-                return false;
+                if (t0 === null) {
+                    t0 = now(); done = []; timers = stages.map(function (st, i) { return setTimer(function () { run(i); }, st.ms); });
+                    return false;
+                }
+                var fired = false, el = now() - t0;
+                for (var i = 0; i < stages.length && t0 !== null; i++) if (el >= stages[i].ms && run(i)) fired = true;
+                return fired;
             },
             up: stop, reset: stop,
-            held: function () { return t0 !== null; }
+            held: function () { return t0 !== null; },
+            elapsed: function () { return t0 === null ? 0 : now() - t0; }
         };
     }
+    function createEscHold(holdMs, now, setTimer, clearTimer, onRelease) {
+        var h = createEscLadder([{ ms: holdMs, run: function () { h.reset(); onRelease(); } }], now, setTimer, clearTimer);   // one shot: done = not held
+        return h;
+    }
+    // What Esc will really do, from the values in force; the text the toast shows. (Same function as selkies-shell.js escPlan.)
+    //   c = { captured, fullscreen, escLocked (Keyboard Lock took Esc), forcedMs (the browser's own hold, or null), releaseMs, exitFsMs }
+    // mode: "hold" (our times apply), "browser-limited" (the browser's hold ends both at once, before ours), "browser-instant"
+    // (no Esc lock: one Esc and the browser releases / leaves at once, the page never sees the key), "none".
+    function escSeconds(ms) { return (Math.round(ms / 100) / 10) + " s"; }
+    function escPlan(c) {
+        var rel = c.releaseMs, fs = c.exitFsMs, forced = c.forcedMs > 0 ? c.forcedMs : null, cap = !!c.captured, full = !!c.fullscreen;
+        if (!cap && !full) return { mode: "none", text: "", barMs: 0 };
+        if (!c.escLocked) return { mode: "browser-instant", text: cap ? "Esc released the mouse (browser)" : "Esc leaves fullscreen at once (browser)", barMs: 0 };
+        if (cap && full && forced !== null && forced <= rel)
+            return { mode: "browser-limited", text: "Hold Esc ~" + escSeconds(forced) + " to release the mouse and leave fullscreen (browser-controlled)", barMs: forced };
+        var parts = [], bar = 0;
+        if (cap) { parts.push(escSeconds(rel) + " to release the mouse"); bar = rel; }
+        if (full) {
+            var br = forced !== null && forced < fs;
+            parts.push((br ? "~" + escSeconds(forced) : escSeconds(fs)) + " to leave fullscreen" + (br ? " (browser)" : ""));
+            bar = br ? forced : fs;
+        }
+        return { mode: "hold", text: "Hold Esc " + parts.join(" \u00b7 "), barMs: bar };
+    }
+    // A measured browser hold is believable only inside a sane window; anything else falls back to the Chromium default.
+    function escForcedValid(ms) { return typeof ms === "number" && isFinite(ms) && ms >= 300 && ms <= 10000 ? Math.round(ms / 50) * 50 : null; }
     // Relative pointer for Guacamole while the pointer is locked: add the movement, keep it inside the display.
     function plMove(pos, dx, dy, w, h) {
         var x = Math.max(0, Math.min(Math.max(0, w - 1), pos.x + (dx || 0)));
@@ -834,29 +872,107 @@
     function isTopLevelContext(win) { try { return !!win && win.top === win; } catch (e) { return false; } }
     // The toast must say what the browser will really do: with the Escape key locked it takes a long press to leave
     // fullscreen / release the mouse and a short Esc goes to the remote; without the lock one Esc releases at once.
-    var CAPTURE_TEXT_HOLD = "Mouse captured for fullscreen app support — press and hold Esc to release the mouse";
-    var CAPTURE_TEXT_ESC = "Mouse captured for fullscreen app support — press Esc to release the mouse";
-    function captureToastText(escLocked) { return escLocked ? CAPTURE_TEXT_HOLD : CAPTURE_TEXT_ESC; }
+    var CAPTURE_TEXT_ESC = "Mouse captured for fullscreen app support \u2014 press Esc to release the mouse";
+    function captureToastText(escLocked, forcedMs) {
+        if (!escLocked) return CAPTURE_TEXT_ESC;
+        var t = escPlan({ captured: true, fullscreen: true, escLocked: true, forcedMs: forcedMs, releaseMs: ESC_RELEASE_MOUSE_MS, exitFsMs: ESC_EXIT_FULLSCREEN_MS }).text;
+        return "Mouse captured for fullscreen app support \u2014 " + t.charAt(0).toLowerCase() + t.slice(1);
+    }
     // TESTHOOK:FSCAPTURE:END
     var CAPTURE_TEXT = CAPTURE_TEXT_ESC;
     var CAPTURE_CLICK_TEXT = "Click to capture the mouse for this app";
     var plActive = false, plPos = { x: 0, y: 0 }, escHold = null;
+    // Esc state: escLockedNow = Keyboard Lock holds Esc right now; escForcedMs = the browser's own press-and-hold (Chromium's, measured
+    // below when it happens, remembered in localStorage; the default until then); escSelfRelease marks a release WE made so it is not
+    // reported as "the browser released it"; escUnlockPending defers the keyboard unlock while Esc is still down (see kbUnlockAfterEsc).
+    var escLockedNow = false, escForcedMs = CHROMIUM_ESC_HOLD_MS, escSelfRelease = false, escUnlockPending = false, escDown = null, escToastEl = null, escToastTimer = null;
+    try { var storedForced = escForcedValid(parseInt(window.localStorage.getItem("edyEscForcedMs"), 10)); if (storedForced) escForcedMs = storedForced; } catch (e) { /* no storage */ }
 
     // Resolves true when Escape is now locked (top-level pop-out in fullscreen), false otherwise (framed, not fullscreen,
     // refused): then the browser releases the mouse on a plain Esc and the toast says so.
     function kbLockEscape() {
+        function done(ok) { escLockedNow = ok; return ok; }
         // A held "Special keys" toggle already locks EVERY key (a superset); never narrow it.
         var sk = document.getElementById("specialkeys");
-        if (sk && sk.getAttribute("aria-pressed") === "true") return Promise.resolve(isTopLevelContext(window) && fsActive(document));
-        if (!isTopLevelContext(window) || !fsActive(document) || !navigator.keyboard || !navigator.keyboard.lock) return Promise.resolve(false);
-        try { return navigator.keyboard.lock(["Escape"]).then(function () { return true; }, function () { return false; }); }
-        catch (e) { return Promise.resolve(false); }   // insecure context etc.
+        if (sk && sk.getAttribute("aria-pressed") === "true") return Promise.resolve(done(isTopLevelContext(window) && fsActive(document)));
+        if (!isTopLevelContext(window) || !fsActive(document) || !navigator.keyboard || !navigator.keyboard.lock) return Promise.resolve(done(false));
+        try { return navigator.keyboard.lock(["Escape"]).then(function () { return done(true); }, function () { return done(false); }); }
+        catch (e) { return Promise.resolve(done(false)); }   // insecure context etc.
     }
-    function captureLocked() { return kbLockEscape().then(function (ok) { showToast(captureToastText(ok)); }); }
+    function captureLocked() { return kbLockEscape().then(function (ok) { showToast(captureToastText(ok, escForcedMs)); return ok; }); }
     function kbUnlock() {
         var sk = document.getElementById("specialkeys");
         if (sk && sk.getAttribute("aria-pressed") === "true" && fsActive(document)) return;
+        escLockedNow = false;
         try { if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); } catch (e) { /* ignore */ }
+    }
+    // Unlocking Esc while it is still held would turn the next key-repeat into the browser's instant "leave fullscreen": a release of the mouse
+    // at 4 s must not also leave fullscreen. So the unlock waits for the key up.
+    function kbUnlockAfterEsc() {
+        if (escHold && escHold.held()) escUnlockPending = true; else kbUnlock();
+    }
+    // The values in force, for the toast text and the Selkies frame (selkies-ui.js env.capture.esc()).
+    function escValues() { return { releaseMs: ESC_RELEASE_MOUSE_MS, exitFsMs: ESC_EXIT_FULLSCREEN_MS, forcedMs: escLockedNow ? escForcedMs : null }; }
+    function escContext() {
+        var v = escValues();
+        return { captured: plActive, fullscreen: fsActive(document), escLocked: escLockedNow, forcedMs: v.forcedMs, releaseMs: v.releaseMs, exitFsMs: v.exitFsMs };
+    }
+    // ---- the floating Esc toast: centred just above the Guacamole display, pointer-events none, never focused ----
+    function escToastPlace(el) {
+        var box = $("display"), r = box && box.getBoundingClientRect ? box.getBoundingClientRect() : null, h = el.offsetHeight || 40;
+        var top = r && r.top - h - 8 >= 4 ? r.top - h - 8 : (r ? Math.max(4, r.top) + 8 : 12);   // above the canvas when there is room, else over its top edge
+        el.style.top = top + "px";
+        el.style.left = (r && r.width ? r.left + r.width / 2 : window.innerWidth / 2) + "px";
+    }
+    function escToastShow(text, barMs) {
+        if (!text) return;
+        if (!escToastEl) {
+            var el = document.createElement("div"); el.id = "esc-toast";
+            el.setAttribute("role", "status"); el.setAttribute("aria-live", "polite");
+            var msg = document.createElement("div"), track = document.createElement("div"), bar = document.createElement("div");
+            msg.className = "esc-toast-text"; track.className = "esc-toast-track"; bar.className = "esc-toast-bar";
+            track.appendChild(bar); el.appendChild(msg); el.appendChild(track); document.body.appendChild(el);
+            escToastEl = el;
+        }
+        var el2 = escToastEl, bar2 = el2.querySelector(".esc-toast-bar");
+        if (escToastTimer) { clearTimeout(escToastTimer); escToastTimer = null; }
+        el2.firstChild.textContent = text;
+        var host = document.querySelector("dialog[open]") || document.body; if (el2.parentNode !== host) host.appendChild(el2);
+        el2.classList.add("show"); escToastPlace(el2);
+        bar2.style.transition = "none"; bar2.style.width = "0";
+        if (barMs > 0) { void bar2.offsetWidth; bar2.style.transition = "width " + barMs + "ms linear"; bar2.style.width = "100%"; }
+    }
+    function escToastHide(afterMs) {
+        if (!escToastEl) return;
+        if (escToastTimer) clearTimeout(escToastTimer);
+        escToastTimer = setTimeout(function () { escToastTimer = null; if (escToastEl) escToastEl.classList.remove("show"); }, afterMs || 0);
+    }
+    function escOnDown() {
+        escDown = { t: Date.now(), fs: fsActive(document), locked: escLockedNow };
+        var p = escPlan(escContext());
+        if (p.mode !== "none" && p.mode !== "browser-instant") escToastShow(p.text, p.barMs);
+    }
+    // The browser left fullscreen while Esc was still down with the Esc lock on: that is its own press-and-hold, and the time since the key
+    // went down is its real value. Remember it, so the next toast shows what this browser really does.
+    function escLearnForced() {
+        if (!escDown || !escDown.fs || !escDown.locked) return;
+        var ms = escForcedValid(Date.now() - escDown.t);
+        if (!ms || ms >= ESC_RELEASE_MOUSE_MS) return;   // longer than our own times is ours (or noise), not a browser limit
+        escForcedMs = ms;
+        try { window.localStorage.setItem("edyEscForcedMs", String(ms)); } catch (e) { /* no storage */ }
+    }
+    // Stage 1: the mouse, and nothing else (Esc stays locked until the key is up; fullscreen stays).
+    function escReleaseMouse() {
+        if (!plActive) return;
+        escSelfRelease = true;
+        try { if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock(); } catch (e) { /* ignore */ }
+        if (fsActive(document)) escToastShow("Mouse released \u00b7 keep holding Esc to leave fullscreen", Math.max(0, ESC_EXIT_FULLSCREEN_MS - ESC_RELEASE_MOUSE_MS));
+        else escToastHide(600);
+    }
+    // Stage 2: fullscreen.
+    function escExitFullscreen() {
+        if (!fsActive(document)) return;
+        try { var d = document, p = (d.exitFullscreen || d.webkitExitFullscreen).call(d); if (p && p.catch) p.catch(function () {}); } catch (e) { /* ignore */ }
     }
     function requestLockPrefRaw(el, onOk, onFail) {
         function plain() {
@@ -878,6 +994,7 @@
     }
     function guacReleaseCapture() {
         if (escHold) escHold.reset();
+        escSelfRelease = true; escUnlockPending = false;
         plActive = false;
         try { if (document.pointerLockElement && document.exitPointerLock) document.exitPointerLock(); } catch (e) { /* ignore */ }
         kbUnlock();
@@ -887,12 +1004,11 @@
         return new Guacamole.Mouse.State(plPos.x, plPos.y, st.left, st.middle, st.right, st.up, st.down);
     }
     function installCaptureListeners() {
-        escHold = createEscHold(ESC_HOLD_MS, function () { return Date.now(); },
-            function (f, ms) { return window.setTimeout(f, ms); }, function (t) { window.clearTimeout(t); },
-            function () { guacReleaseCapture(); });
+        escHold = createEscLadder([{ ms: ESC_RELEASE_MOUSE_MS, run: escReleaseMouse }, { ms: ESC_EXIT_FULLSCREEN_MS, run: escExitFullscreen }],
+            function () { return Date.now(); }, function (f, ms) { return window.setTimeout(f, ms); }, function (t) { window.clearTimeout(t); });
         function onFs() {
             fsScrollApply(document);
-            if (!fsActive(document)) guacReleaseCapture();
+            if (!fsActive(document)) { escLearnForced(); escToastHide(0); guacReleaseCapture(); }
         }
         document.addEventListener("fullscreenchange", onFs);
         document.addEventListener("webkitfullscreenchange", onFs);
@@ -900,16 +1016,27 @@
             var el = guacEl();
             if (el && document.pointerLockElement === el) {
                 var st = xmLastState || { x: 0, y: 0 };
-                plPos = { x: st.x, y: st.y }; plActive = true;
+                plPos = { x: st.x, y: st.y }; plActive = true; escSelfRelease = false;
                 captureLocked();
-            } else if (plActive) { plActive = false; escHold.reset(); kbUnlock(); }
+            } else if (plActive) {
+                var mine = escSelfRelease; escSelfRelease = false;
+                plActive = false;
+                if (!escHold.held()) escHold.reset();       // keep the ladder running when WE released at stage 1: stage 2 is still due
+                kbUnlockAfterEsc();
+                // no Esc lock = the browser's own Esc handling released the mouse and the key never reached the page: say so
+                if (!mine && !escLockedNow && document.hasFocus()) { escToastShow("Esc released the mouse (browser)", 0); escToastHide(2500); }
+            }
         });
         document.addEventListener("wheel", function (e) { if (fsActive(document)) e.preventDefault(); }, { passive: false });
         document.addEventListener("keydown", function (e) {
             if (fsActive(document) && fsScrollKeyBlocked(e)) e.preventDefault();
-            if (plActive && e.code === "Escape") escHold.down();
+            if (e.code === "Escape" && client && (plActive || fsActive(document))) { if (!e.repeat) escOnDown(); escHold.down(); }
         }, true);
-        document.addEventListener("keyup", function (e) { if (e.code === "Escape") escHold.up(); }, true);
+        document.addEventListener("keyup", function (e) {
+            if (e.code !== "Escape") return;
+            escHold.up(); escToastHide(0); escDown = null;
+            if (escUnlockPending) { escUnlockPending = false; kbUnlock(); }
+        }, true);
         var box = $("display");
         if (box) box.addEventListener("mousemove", function (e) {
             if (!plActive || !client) return;
@@ -4404,7 +4531,7 @@
         window.GuacPopoutClose.install({ popout: !!(SEAT_MODE || MONITOR_MODE || POPOUT_APP) });   // the opener side of "close this pop-out" (popout-close.js)
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
             $: $, setStatus: setStatus, form: sessionForm,
-            capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, CLICK_TEXT: CAPTURE_CLICK_TEXT },
+            capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, esc: escValues, CLICK_TEXT: CAPTURE_CLICK_TEXT },
             setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
             idleToast: showActionToast,
             popoutApp: function () { return POPOUT_APP; },

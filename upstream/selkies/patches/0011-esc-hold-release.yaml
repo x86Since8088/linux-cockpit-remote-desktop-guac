@@ -1,17 +1,20 @@
 # edy-rdp:schema upstream-patch
 id: "0011"
 slug: esc-hold-release
-title: "Release the captured mouse on a long Escape press"
+title: "Esc ladder: hold 4 s releases the captured mouse, 6 s leaves fullscreen"
 why: >-
-  While the pointer is locked the browser (or Keyboard Lock) may deliver Esc to the page: a short press is left
-  alone (the client passes it to the remote), a hold of 1.5 s releases the lock. Depends on the client
-  forwarding the Escape key to the remote (XK_Escape) so a short press stays a normal key.
+  While the pointer is locked the browser (Keyboard Lock) may deliver Esc to the page: a short press is left alone (the client passes it
+  to the remote); holding it 4 s (esc_release_mouse_ms) releases the pointer lock and nothing else, 6 s (esc_exit_fullscreen_ms) also
+  asks the page to leave fullscreen; a floating toast in the frame shows the real values and a progress fill. Chromium's own 1.5 s
+  press-and-hold (Keyboard Lock in fullscreen) pre-empts both and is reported by the page (esc-policy); without the lock the browser
+  releases at once. Depends on the client forwarding the Escape key to the remote (XK_Escape) so a short press stays a normal key.
+  See docs/INPUT.md.
 kind: runtime-adapter
 status: active
 tree: web-client
 implementation:
   file: selkies/selkies-shell.js
-  symbols: ["createEscHold", "esc"]
+  symbols: ["createEscLadder", "createEscHold", "escPlan", "esc"]
 targets:
   - file: selkies-core.js
     upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
