@@ -355,7 +355,7 @@
         if (bridge) { bridge.close(); bridge = null; }
     }
     // ---- mouse capture (Pointer Lock inside the frame; see selkies-shell.js) --------------------------
-    var capNonce = null, CAP_EVENTS = { locked: 1, released: 1, "esc-hold": 1, needclick: 1, "needclick-auto": 1, failed: 1, keylock: 1, nokeylock: 1 };
+    var capNonce = null, CAP_EVENTS = { locked: 1, released: 1, "esc-hold": 1, "esc-exit-fs": 1, needclick: 1, "needclick-auto": 1, failed: 1, keylock: 1, nokeylock: 1 };
     function toCap(cmd, extra) {
         if (!frame || !frame.contentWindow || !capNonce) return;
         var m = { selkiesCapture: capNonce, cmd: cmd };
@@ -366,8 +366,11 @@
         if (typeof ev !== "string" || !Object.prototype.hasOwnProperty.call(CAP_EVENTS, ev)) return;   // fixed words only
         var cap = env && env.capture;
         if (!cap) return;
-        if (ev === "locked") { if (cap.locked) cap.locked(); else { cap.captured(); cap.keyLock(); } }
-        else if (ev === "released" || ev === "esc-hold") cap.keyUnlock();
+        if (ev === "locked") {
+            if (cap.locked) Promise.resolve(cap.locked()).then(function (ok) { escPolicy(ok === true); }); else { cap.captured(); cap.keyLock(); }
+        }
+        else if (ev === "released" || ev === "esc-hold") { cap.keyUnlock(); escPolicy(false); }
+        else if (ev === "esc-exit-fs") exitFs();   // the frame's 6 s Esc hold: leave fullscreen (the frame cannot; the top document owns it)
         else if (ev === "needclick-auto") cap.toast(cap.CLICK_TEXT);
         else if (ev === "needclick") cap.toast(W().click);
         else if (ev === "failed") cap.toast("The browser refused to capture the mouse", "err");
@@ -375,6 +378,12 @@
     function onFsChange() {
         var fe = global.document.fullscreenElement || global.document.webkitFullscreenElement;   // the wrapper, or the whole page in a pop-out
         toCap("fullscreen", { on: !!(fe && frame && (fe === frame || fe.contains(frame))) });
+    }
+    // Tell the frame what Esc will really do: whether the Escape key lock was granted (the frame cannot take it: Keyboard Lock is
+    // refused outside a top-level window), the browser's own hold if known, and our two hold times (env.capture.esc()).
+    function escPolicy(lock) {
+        var cap = env && env.capture, v = cap && cap.esc ? cap.esc() : null;
+        toCap("esc-policy", { lock: !!lock, forcedMs: v && v.forcedMs ? v.forcedMs : null, releaseMs: v ? v.releaseMs : undefined, exitFsMs: v ? v.exitFsMs : undefined });
     }
     function forceCapture() { toCap("capture"); }
     function releaseCapture() { toCap("release"); if (env && env.capture) env.capture.keyUnlock(); }

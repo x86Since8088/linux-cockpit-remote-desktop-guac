@@ -562,7 +562,7 @@ called from a primary top-level browsing context" otherwise). Two cases:
   "press and hold Esc". For a Selkies pop-out the lock belongs to the top document and applies to the tab; checked in headless Chromium that the nested
   sandboxed frame still receives key events and keeps its pointer lock, while its own `keyboard.lock()` is still refused. (CDP-injected keys do not
   go through the browser's own Esc handling, so the browser-level hold/short behaviour itself needs a real browser.)
-The 1.5 s Esc-hold timer (page and frame, `createEscHold`) stays as the backup where the key reaches the page. The Selkies client's own gaming mode
+Since 1.25.0 the page and frame run the Esc ladder (4 s releases the mouse only, 6 s leaves fullscreen, with a floating toast) instead of a single 1.5 s hold, and the browser's own 1.5 s hold pre-empts it in Chromium: see docs/INPUT.md for the audit and what is browser-controlled. (Older text: the 1.5 s Esc-hold timer stays as the backup where the key reaches the page.) The Selkies client's own gaming mode
 (Ctrl+Shift+G / X; fullscreen + pointer lock + Keyboard Lock, Esc three times to leave) is unchanged.
 
 **Remote pointer grab.** Selkies has no "pointer grabbed" message. The nearest signal is the server's `cursor,<json>` message: an application that
