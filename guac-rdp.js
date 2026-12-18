@@ -843,10 +843,16 @@
     // mode: "hold" (our times apply), "browser-limited" (the browser's hold ends both at once, before ours), "browser-instant"
     // (no Esc lock: one Esc and the browser releases / leaves at once, the page never sees the key), "none".
     function escSeconds(ms) { return (Math.round(ms / 100) / 10) + " s"; }
+    // Advice appended to an instant, browser-forced release: a delayed release (hold Esc) exists only with Keyboard Lock = a Chromium
+    // browser in a FULLSCREEN pop-out. tip: "chrome" (no navigator.keyboard.lock: Firefox, Safari), "fullscreen" (Chromium, but windowed or framed), else none.
+    function escTipText(tip) {
+        return tip === "chrome" ? " \u2014 use Chrome (fullscreen pop-out) to hold Esc instead"
+             : tip === "fullscreen" ? " \u2014 go fullscreen in a pop-out to hold Esc instead" : "";
+    }
     function escPlan(c) {
         var rel = c.releaseMs, fs = c.exitFsMs, forced = c.forcedMs > 0 ? c.forcedMs : null, cap = !!c.captured, full = !!c.fullscreen;
         if (!cap && !full) return { mode: "none", text: "", barMs: 0 };
-        if (!c.escLocked) return { mode: "browser-instant", text: cap ? "Esc released the mouse (browser)" : "Esc leaves fullscreen at once (browser)", barMs: 0 };
+        if (!c.escLocked) return { mode: "browser-instant", text: (cap ? "Esc released the mouse (browser)" : "Esc leaves fullscreen at once (browser)") + escTipText(c.tip), barMs: 0 };
         if (cap && full && forced !== null && forced <= rel)
             return { mode: "browser-limited", text: "Hold Esc ~" + escSeconds(forced) + " to release the mouse and leave fullscreen (browser-controlled)", barMs: forced };
         var parts = [], bar = 0;
@@ -912,10 +918,15 @@
         if (escHold && escHold.held()) escUnlockPending = true; else kbUnlock();
     }
     // The values in force, for the toast text and the Selkies frame (selkies-ui.js env.capture.esc()).
-    function escValues() { return { releaseMs: ESC_RELEASE_MOUSE_MS, exitFsMs: ESC_EXIT_FULLSCREEN_MS, forcedMs: escLockedNow ? escForcedMs : null }; }
+    // Which advice goes with an instant release (see escTipText): feature detection, not UA sniffing.
+    function escTip() {
+        if (!navigator.keyboard || !navigator.keyboard.lock) return "chrome";
+        return isTopLevelContext(window) && fsActive(document) ? null : "fullscreen";
+    }
+    function escValues() { return { releaseMs: ESC_RELEASE_MOUSE_MS, exitFsMs: ESC_EXIT_FULLSCREEN_MS, forcedMs: escLockedNow ? escForcedMs : null, tip: escTip() }; }
     function escContext() {
         var v = escValues();
-        return { captured: plActive, fullscreen: fsActive(document), escLocked: escLockedNow, forcedMs: v.forcedMs, releaseMs: v.releaseMs, exitFsMs: v.exitFsMs };
+        return { captured: plActive, fullscreen: fsActive(document), escLocked: escLockedNow, forcedMs: v.forcedMs, releaseMs: v.releaseMs, exitFsMs: v.exitFsMs, tip: v.tip };
     }
     // ---- the floating Esc toast: centred just above the Guacamole display, pointer-events none, never focused ----
     function escToastPlace(el) {
@@ -1024,7 +1035,7 @@
                 if (!escHold.held()) escHold.reset();       // keep the ladder running when WE released at stage 1: stage 2 is still due
                 kbUnlockAfterEsc();
                 // no Esc lock = the browser's own Esc handling released the mouse and the key never reached the page: say so
-                if (!mine && !escLockedNow && document.hasFocus()) { escToastShow("Esc released the mouse (browser)", 0); escToastHide(2500); }
+                if (!mine && !escLockedNow && document.hasFocus()) { escToastShow("Esc released the mouse (browser)" + escTipText(escTip()), 0); escToastHide(escTip() ? 4500 : 2500); }
             }
         });
         document.addEventListener("wheel", function (e) { if (fsActive(document)) e.preventDefault(); }, { passive: false });

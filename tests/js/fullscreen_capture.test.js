@@ -197,6 +197,20 @@ for (const name of ['page', 'frame shell']) {
         assert.strictEqual(planOf(name, { escLocked: false, captured: false }).text, 'Esc leaves fullscreen at once (browser)');
         assert.strictEqual(planOf(name, { captured: false, fullscreen: false }).mode, 'none');
     });
+    test('Esc toast text (' + name + '): instant release carries the advice that fits the browser and context', () => {
+        const chrome = ' \u2014 use Chrome (fullscreen pop-out) to hold Esc instead';
+        const fsTip = ' \u2014 go fullscreen in a pop-out to hold Esc instead';
+        // no navigator.keyboard.lock (Firefox, Safari): point at Chrome
+        assert.strictEqual(planOf(name, { escLocked: false, tip: 'chrome' }).text, 'Esc released the mouse (browser)' + chrome);
+        assert.strictEqual(planOf(name, { escLocked: false, captured: false, tip: 'chrome' }).text, 'Esc leaves fullscreen at once (browser)' + chrome);
+        // Chromium, but windowed pop-out or in-page frame: point at the fullscreen pop-out
+        assert.strictEqual(planOf(name, { escLocked: false, tip: 'fullscreen' }).text, 'Esc released the mouse (browser)' + fsTip);
+        // unknown / absent / junk tip: no advice; and never on a hold message
+        assert.strictEqual(planOf(name, { escLocked: false, tip: null }).text, 'Esc released the mouse (browser)');
+        assert.strictEqual(planOf(name, { escLocked: false, tip: 'other' }).text, 'Esc released the mouse (browser)');
+        assert.strictEqual(planOf(name, { escLocked: true, tip: 'chrome' }).text, planOf(name, { escLocked: true }).text);
+        assert.ok(!/\n/.test(planOf(name, { escLocked: false, tip: 'chrome' }).text), 'one line');
+    });
 }
 test('Esc toast text: the page and the frame shell produce the same text for every context', () => {
     for (const captured of [true, false]) for (const fullscreen of [true, false]) for (const escLocked of [true, false])

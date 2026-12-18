@@ -62,10 +62,10 @@ const ok = (c, m) => { console.log((c ? "ok   " : "FAIL ") + m); if (!c) fails++
     ok(/^Hold Esc ~1\.5 s to release the mouse and leave fullscreen \(browser-controlled\)$/.test(await toast()), "browser-limited toast: " + (await toast()));
     await key("keyup");
     // 4: no Esc lock: the browser releases at once; toast after the fact
-    await pol({ lock: false, forcedMs: null, releaseMs: 4000, exitFsMs: 6000 });
+    await pol({ lock: false, tip: "chrome", forcedMs: null, releaseMs: 4000, exitFsMs: 6000 });
     await frame.evaluate(() => window.__browserRelease()); await sleep(100);
     const t4 = await toast();
-    ok(t4 === "Esc released the mouse (browser)" || t4 === null, "no lock, browser release: " + t4 + " (null when the headless page is unfocused)");
+    ok(t4 === "Esc released the mouse (browser) \u2014 use Chrome (fullscreen pop-out) to hold Esc instead" || t4 === null, "no lock, browser release: " + t4 + " (null when the headless page is unfocused)");
     ok(await frame.evaluate(() => { const t = document.querySelector("[role=status]"); return !t || getComputedStyle(t).pointerEvents === "none"; }), "toast has pointer-events:none");
     await b.close(); srv.close(); process.exit(fails ? 1 : 0);
 })();

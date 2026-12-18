@@ -53,14 +53,14 @@ read 2026-12-18; constant `kHoldEscapeTime = base::Milliseconds(1500)` in both):
 |---|---|---|---|
 | Pop-out, fullscreen, mouse captured, Keyboard Lock granted (Chrome/Edge) | goes to the remote app | browser: ~1.5 s leaves fullscreen **and** releases the mouse (browser-controlled). Ours (4 s / 6 s) only if the browser's hold is longer | "Hold Esc ~1.5 s to release the mouse and leave fullscreen (browser-controlled)"; once the browser's value is not shorter: "Hold Esc 4 s to release the mouse · 6 s to leave fullscreen" |
 | Pop-out, fullscreen, Special keys on, not captured | goes to the remote | browser ~1.5 s leaves fullscreen | "Hold Esc ~1.5 s to leave fullscreen (browser)" |
-| Pop-out, windowed, mouse captured (no lock possible: Keyboard Lock only works in fullscreen) | never reaches the page: the browser releases the mouse at once | n/a | after the fact: "Esc released the mouse (browser)" |
-| Pop-out in Firefox / Safari (no Keyboard Lock) | browser releases / leaves fullscreen at once | n/a | "Esc released the mouse (browser)" (capture toast: "press Esc to release the mouse") |
-| In-page view inside Cockpit's iframe (Keyboard Lock refused) | browser releases at once | n/a | same as above |
+| Pop-out, windowed, mouse captured (no lock possible: Keyboard Lock only works in fullscreen) | never reaches the page: the browser releases the mouse at once | n/a | after the fact: "Esc released the mouse (browser) — go fullscreen in a pop-out to hold Esc instead" (Chromium) |
+| Pop-out in Firefox / Safari (no Keyboard Lock) | browser releases / leaves fullscreen at once | n/a | "Esc released the mouse (browser) — use Chrome (fullscreen pop-out) to hold Esc instead" (capture toast: "press Esc to release the mouse") |
+| In-page view inside Cockpit's iframe (Keyboard Lock refused) | browser releases at once | n/a | as the windowed pop-out row on Chromium, as the Firefox / Safari row elsewhere |
 
 Selkies pop-outs: the **toast is drawn inside the frame** (top centre of the stream, `pointer-events:none`, never focused) because that
 is where the keys land; Guacamole draws `#esc-toast` in the page just above the display (over its top edge when there is no room). The
 Esc lock itself belongs to the top document (Keyboard Lock is refused in the sandboxed frame): the page reports its result to the frame
-(`esc-policy`: lock yes/no, the browser's hold if known, our two times). Known gap: a Selkies pop-out that is fullscreen but not captured
+(`esc-policy`: lock yes/no, the browser's hold if known, our two times, and `tip`, the advice for an instant release). Known gap: a Selkies pop-out that is fullscreen but not captured
 shows no toast (the frame has no lock information then); the capture toast on lock is unchanged.
 
 ## Detecting the browser's value at runtime

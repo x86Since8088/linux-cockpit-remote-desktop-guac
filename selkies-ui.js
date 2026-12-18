@@ -383,7 +383,7 @@
     // refused outside a top-level window), the browser's own hold if known, and our two hold times (env.capture.esc()).
     function escPolicy(lock) {
         var cap = env && env.capture, v = cap && cap.esc ? cap.esc() : null;
-        toCap("esc-policy", { lock: !!lock, forcedMs: v && v.forcedMs ? v.forcedMs : null, releaseMs: v ? v.releaseMs : undefined, exitFsMs: v ? v.exitFsMs : undefined });
+        toCap("esc-policy", { lock: !!lock, forcedMs: v && v.forcedMs ? v.forcedMs : null, releaseMs: v ? v.releaseMs : undefined, exitFsMs: v ? v.exitFsMs : undefined, tip: v && v.tip ? v.tip : null });
     }
     function forceCapture() { toCap("capture"); }
     function releaseCapture() { toCap("release"); if (env && env.capture) env.capture.keyUnlock(); }

@@ -1,3 +1,7 @@
+## 1.25.1.20261218 - 2026-12-18
+
+- **Esc toast advises how to get a delayed release.** Wherever the toast reports an instant, browser-forced release ("Esc released the mouse (browser)", "Esc leaves fullscreen at once (browser)") it now adds one short line of advice, chosen by feature detection (`navigator.keyboard.lock`, not UA sniffing): no Keyboard Lock (Firefox, Safari) gives "— use Chrome (fullscreen pop-out) to hold Esc instead"; Chromium in a windowed pop-out or the in-page iframe gives "— go fullscreen in a pop-out to hold Esc instead". The Selkies frame cannot see the top window, so the page sends the advice (`tip`: `chrome` / `fullscreen` / none, validated enum) in the existing `esc-policy` message. The toast stays up 4.5 s instead of 2.5 s when it carries advice. Patch record `selkies/0011` symbols updated; `selkies-web/index.html` and its CSP hash rebuilt. Tests: `tests/js/fullscreen_capture.test.js`, `tests/selkies-popout/esc-toast.js`; table in docs/INPUT.md.
+
 ## 1.25.0.20261218 - 2026-12-18
 
 Scope (owner 2026-12-18): pop-out windows, both stream types (Guacamole and Selkies). Audit, table and what is browser-controlled: docs/INPUT.md.

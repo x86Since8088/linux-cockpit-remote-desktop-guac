@@ -413,10 +413,16 @@
     // Chromium: with the Esc key locked, ITS press-and-hold (1.5 s, exclusive_access_manager.cc kHoldEscapeTime) leaves fullscreen and
     // drops the pointer lock together, before and independent of our timers; without the lock one Esc does both at once.
     function escSeconds(ms) { return (Math.round(ms / 100) / 10) + " s"; }
+    // Advice appended to an instant, browser-forced release: a delayed release (hold Esc) exists only with Keyboard Lock = a Chromium
+    // browser in a FULLSCREEN pop-out. tip: "chrome" (no navigator.keyboard.lock: Firefox, Safari), "fullscreen" (Chromium, but windowed or framed), else none.
+    function escTipText(tip) {
+        return tip === "chrome" ? " \u2014 use Chrome (fullscreen pop-out) to hold Esc instead"
+             : tip === "fullscreen" ? " \u2014 go fullscreen in a pop-out to hold Esc instead" : "";
+    }
     function escPlan(c) {
         var rel = c.releaseMs, fs = c.exitFsMs, forced = c.forcedMs > 0 ? c.forcedMs : null, cap = !!c.captured, full = !!c.fullscreen;
         if (!cap && !full) return { mode: "none", text: "", barMs: 0 };
-        if (!c.escLocked) return { mode: "browser-instant", text: cap ? "Esc released the mouse (browser)" : "Esc leaves fullscreen at once (browser)", barMs: 0 };
+        if (!c.escLocked) return { mode: "browser-instant", text: (cap ? "Esc released the mouse (browser)" : "Esc leaves fullscreen at once (browser)") + escTipText(c.tip), barMs: 0 };
         if (cap && full && forced !== null && forced <= rel)
             return { mode: "browser-limited", text: "Hold Esc ~" + escSeconds(forced) + " to release the mouse and leave fullscreen (browser-controlled)", barMs: forced };
         var parts = [], bar = 0;
@@ -842,7 +848,7 @@
     }
     var esc = null, selfRelease = false, relPending = false;
     // What the parent told us about the Esc key (the lock result lives in the TOP document: Keyboard Lock is refused in this frame).
-    var escCfg = { lock: false, forcedMs: null, releaseMs: ESC_RELEASE_MOUSE_MS, exitFsMs: ESC_EXIT_FULLSCREEN_MS };
+    var escCfg = { lock: false, tip: null, forcedMs: null, releaseMs: ESC_RELEASE_MOUSE_MS, exitFsMs: ESC_EXIT_FULLSCREEN_MS };
     function releaseMouse() {
         selfRelease = true;
         try { if (document.pointerLockElement) document.exitPointerLock(); } catch (e) { /* ignore */ }
@@ -853,7 +859,7 @@
     var escToast = null, escBar = null, escToastTimer = null;
     function escCtx() {
         return { captured: !!document.pointerLockElement, fullscreen: capFullscreen, escLocked: escCfg.lock, forcedMs: escCfg.forcedMs,
-                 releaseMs: escCfg.releaseMs, exitFsMs: escCfg.exitFsMs };
+                 releaseMs: escCfg.releaseMs, exitFsMs: escCfg.exitFsMs, tip: escCfg.tip };
     }
     function escToastShow(text, barMs) {
         if (!text) return;
@@ -902,7 +908,7 @@
                 // not become a fullscreen exit at once; "released" follows on key up
                 if (esc.held()) relPending = true; else { keyUnlock(); tellParent("released"); }
                 // no keyboard lock = the browser's own Esc handling released the mouse (it never reaches this page): say so
-                if (!mine && !escCfg.lock && document.hasFocus()) escToastShowNow("Esc released the mouse (browser)");
+                if (!mine && !escCfg.lock && document.hasFocus()) escToastShowNow("Esc released the mouse (browser)" + escTipText(escCfg.tip));
             }
         });
         document.addEventListener("pointerlockerror", function () { /* capture() decides via the request's promise */ });
@@ -919,7 +925,7 @@
             if (relPending) { relPending = false; keyUnlock(); tellParent("released"); }
         }, true);
     }
-    function escToastShowNow(text) { escToastShow(text, 0); escToastHide(2500); }
+    function escToastShowNow(text) { escToastShow(text, 0); escToastHide(escCfg.tip ? 4500 : 2500); }
     function makeEsc() {
         if (esc) esc.reset();
         return createEscLadder([
@@ -938,7 +944,7 @@
         else if (d.cmd === "mute") setMuted(d.on === true);
         else if (d.cmd === "release") releaseMouse();
         else if (d.cmd === "esc-policy") {      // fixed shape: booleans and bounded numbers only
-            escCfg = { lock: d.lock === true, forcedMs: d.forcedMs === null || d.forcedMs === undefined ? null : escMs(d.forcedMs, null),
+            escCfg = { lock: d.lock === true, tip: d.tip === "chrome" || d.tip === "fullscreen" ? d.tip : null, forcedMs: d.forcedMs === null || d.forcedMs === undefined ? null : escMs(d.forcedMs, null),
                        releaseMs: escMs(d.releaseMs, ESC_RELEASE_MOUSE_MS), exitFsMs: escMs(d.exitFsMs, ESC_EXIT_FULLSCREEN_MS) };
             esc = makeEsc();
         }
