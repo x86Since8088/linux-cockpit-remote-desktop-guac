@@ -37,7 +37,7 @@ Cockpit (Update tab)
    |  control.sock: update-status / update-check / update-apply / update-rollback
    v
 relay (edy-relay, unprivileged)  --  relay/selfupdate.py: SelfUpdate
-   |  reads/writes /run/edy-rdp/update-status.json (cache)
+   |  reads/writes /run/edy-rdp/state/update-status.json (cache)
    |  systemctl start <unit>  (polkit: edy-relay may start ONLY these two exact
    |                           unit names -- see hardening/edy-rdp-headless.rules)
    v

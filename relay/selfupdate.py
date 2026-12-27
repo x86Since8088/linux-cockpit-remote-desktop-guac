@@ -27,6 +27,7 @@
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import socket
 import ssl
@@ -37,9 +38,13 @@ import time
 import urllib.error
 import urllib.request
 
+logger = logging.getLogger(__name__)
+
 # --- constants ---------------------------------------------------------------
 
-CACHE_PATH = "/run/edy-rdp/update-status.json"
+# /run/edy-rdp itself is root:cockpit-guac-rdp 0750 (the relay cannot create files
+# there); state/ is the edy-relay-owned subdir (systemd/edy-rdp-tmpfiles.conf).
+CACHE_PATH = "/run/edy-rdp/state/update-status.json"
 CACHE_TTL = 24 * 3600          # status() kicks a background refresh past this age
 CHECK_RATE_LIMIT = 60          # update-check is synchronous; throttle it server-side
 GITHUB_API_TIMEOUT = 10
@@ -230,7 +235,7 @@ def rollback_candidate(root):
     return (True, others[0])
 
 
-# --- cache: /run/edy-rdp/update-status.json ----------------------------------
+# --- cache: /run/edy-rdp/state/update-status.json ----------------------------------
 #
 # Written by BOTH the unprivileged relay (background/forced checks) and the
 # ROOT-run apply/rollback scripts (recording the outcome in "last_apply").
@@ -296,6 +301,15 @@ def cache_is_stale(cache, ttl=CACHE_TTL, now=None):
     return (now - checked) > ttl
 
 
+def _safe_write_cache(entry, path):
+    """write_cache that never raises: an unwritable cache dir costs one concise
+    warning line, not a traceback (the check result is still returned)."""
+    try:
+        write_cache(entry, path)
+    except OSError as exc:
+        logger.warning("self-update cache not written (%s): %s", path, exc)
+
+
 _UNSET = object()   # sentinel: "last_apply not being overridden" vs. "clear it"
 
 
@@ -325,7 +339,11 @@ def _do_live_check(repo, path, last_apply=_UNSET):
             # outage made the UI render it as a bold error on this very repo.
             "no_releases": isinstance(exc, NoReleasesError),
         })
-        write_cache(entry, path)
+        if isinstance(exc, NoReleasesError):
+            logger.info("self-update check: %s", exc)
+        else:
+            logger.warning("self-update check failed: %s", exc)
+        _safe_write_cache(entry, path)
         return entry
     entry.update({
         "latest_version": rel["tag_name"],
@@ -336,7 +354,7 @@ def _do_live_check(repo, path, last_apply=_UNSET):
         "check_error": None,
         "no_releases": False,
     })
-    write_cache(entry, path)
+    _safe_write_cache(entry, path)
     return entry
 
 
@@ -728,6 +746,8 @@ class SelfUpdate:
         def _run():
             try:
                 self._live_check()
+            except Exception as exc:   # a background thread must never raise
+                logger.warning("self-update background check failed: %s", exc)
             finally:
                 with self._refresh_lock:
                     self._refreshing = False

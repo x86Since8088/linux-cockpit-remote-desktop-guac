@@ -859,5 +859,69 @@ class ControlDispatchRollback(unittest.TestCase):
         self.assertFalse(r["rolled_back"])
 
 
+class BackgroundCheckNeverRaises(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        import shutil
+        os.chmod(self.tmp, 0o700)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_bg(self, cache_path, side_effect):
+        import threading
+        errs = []
+        old = threading.excepthook
+        threading.excepthook = lambda a: errs.append(a)
+        try:
+            d = su.SelfUpdate(repo="x/y", cache_path=cache_path)
+            with mock.patch("selfupdate.check_latest_release", side_effect=side_effect):
+                d._kick_background_refresh()
+                deadline = time.time() + 5
+                while d._refreshing and time.time() < deadline:
+                    time.sleep(0.01)
+        finally:
+            threading.excepthook = old
+        return d, errs
+
+    def test_unwritable_cache_dir_does_not_raise_out_of_thread(self):
+        os.chmod(self.tmp, 0o500)
+        path = os.path.join(self.tmp, "update-status.json")
+        with self.assertLogs("selfupdate", level="WARNING") as cm:
+            d, errs = self._run_bg(path, su.NoReleasesError("none"))
+        self.assertEqual(errs, [])
+        self.assertFalse(d._refreshing)
+        self.assertTrue(any("cache not written" in m for m in cm.output))
+        self.assertTrue(all("Traceback" not in m for m in cm.output))
+
+    def test_unexpected_exception_is_contained(self):
+        path = os.path.join(self.tmp, "update-status.json")
+        with mock.patch("selfupdate._do_live_check", side_effect=RuntimeError("boom")):
+            with self.assertLogs("selfupdate", level="WARNING"):
+                d = su.SelfUpdate(repo="x/y", cache_path=path)
+                import threading
+                errs = []
+                old = threading.excepthook
+                threading.excepthook = lambda a: errs.append(a)
+                try:
+                    d._kick_background_refresh()
+                    deadline = time.time() + 5
+                    while d._refreshing and time.time() < deadline:
+                        time.sleep(0.01)
+                finally:
+                    threading.excepthook = old
+        self.assertEqual(errs, [])
+
+    def test_no_releases_cached_quietly(self):
+        path = os.path.join(self.tmp, "update-status.json")
+        with self.assertLogs("selfupdate", level="INFO") as cm:
+            d, errs = self._run_bg(path, su.NoReleasesError("no releases"))
+        self.assertEqual(errs, [])
+        self.assertTrue(all(r.startswith("INFO") for r in cm.output))
+        c = su.read_cache(path)
+        self.assertTrue(c["no_releases"])
+        self.assertFalse(c["update_available"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

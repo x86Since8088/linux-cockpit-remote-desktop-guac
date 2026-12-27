@@ -1,3 +1,9 @@
+## 1.25.2.20261227 - 2026-12-27
+
+### Fixed
+- **Self-update cache moved to `/run/edy-rdp/state/update-status.json`.** The relay (User=edy-relay) cannot create files in `/run/edy-rdp` (root:cockpit-guac-rdp 0750), so every update check died with a PermissionError traceback from the background thread. `state/` is the edy-relay-owned subdir from `edy-rdp-tmpfiles.conf`. Only the relay and the root apply/rollback scripts (via `selfupdate.CACHE_PATH`) read the file; the page goes through the control socket.
+- A cache write failure is now one `warning` line (no traceback), the background thread never raises, and "no releases published yet" is logged at info and still cached as `no_releases`.
+
 ## 1.25.1.20261218 - 2026-12-18
 
 - **Esc toast advises how to get a delayed release.** Wherever the toast reports an instant, browser-forced release ("Esc released the mouse (browser)", "Esc leaves fullscreen at once (browser)") it now adds one short line of advice, chosen by feature detection (`navigator.keyboard.lock`, not UA sniffing): no Keyboard Lock (Firefox, Safari) gives "— use Chrome (fullscreen pop-out) to hold Esc instead"; Chromium in a windowed pop-out or the in-page iframe gives "— go fullscreen in a pop-out to hold Esc instead". The Selkies frame cannot see the top window, so the page sends the advice (`tip`: `chrome` / `fullscreen` / none, validated enum) in the existing `esc-policy` message. The toast stays up 4.5 s instead of 2.5 s when it carries advice. Patch record `selkies/0011` symbols updated; `selkies-web/index.html` and its CSP hash rebuilt. Tests: `tests/js/fullscreen_capture.test.js`, `tests/selkies-popout/esc-toast.js`; table in docs/INPUT.md.
