@@ -1,3 +1,10 @@
+## 1.25.3.20261227 - 2026-12-27
+
+### Fixed
+- **Selkies: every Video Settings control except Rate Control was disabled (Encoder, FPS, Bitrate, FullColor, Turbo, Paint-over, CPU encoding).** The mirrored client talks to its own core with `window.postMessage(msg, window.location.origin)`; in the sandboxed opaque-origin frame the browser refuses these (`window.origin` is "null"), and the shell (patch 0015) silently dropped them, pop-out only. The client therefore never received `serverSettings` and disabled the controls. The shell adapter now delivers a self-post whose target is exactly `location.origin` locally, in pop-out and in-page modes: asynchronously (`setTimeout 0`), as a `MessageEvent` with `origin = location.origin`, `source = window`, `data = structuredClone(msg)`. Other targets and cross-window posts are unchanged, and messages from other windows keep their own origin so the client's origin checks still reject them. `selkies-web` stays an unmodified mirror apart from the rebuilt `index.html`/CSP hash.
+- Self-post message types that were being lost: every `window.postMessage(..., location.origin)` in the bundles, e.g. core to UI: `serverSettings`, `pipelineStatusUpdate`, `clientRoleUpdate`, `clipboardContentUpdate`, `fileUpload`, `displayRefresh`, `transportAdvice`, `viewerGrants`, `apps`; UI to core: `settings`, `setUseCssScaling`, `setColorScheme`, `setScaleLocally`, `setManualResolution`, `setAntiAliasing`, `setGamepadRumble`, `clipboardUpdateFromUI`, `audioDeviceSelected`, `statsOpen`, `mode`, `toggleDashboard`, `trackpadModeUpdate`.
+- Tests: `tests/js/selkies_popout.test.js` (`deliverSelfPost`: async, origin, source, cloned data, non-matching targets). The pop-out harness needs a live Selkies server and was not run.
+
 ## 1.25.2.20261227 - 2026-12-27
 
 ### Fixed

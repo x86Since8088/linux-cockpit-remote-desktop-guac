@@ -107,11 +107,34 @@ test("classicInlineWorkers: the shipped clipboard worker becomes a classic blob 
     assert.strictEqual(shell.rewrite("selkies-core.js", core, {}, { popout: true }), out);
 });
 
-test("self-posts with the URL's origin are refused locally; '*' and '/' are not", () => {
-    assert.strictEqual(shell.isRefusedSelfPost("https://h:9090", "null"), true);
+test("self-posts targeting location.origin are recognised; '*', '/' and other targets are not", () => {
+    assert.strictEqual(shell.isRefusedSelfPost("https://h:9090", "https://h:9090"), true);
+    assert.strictEqual(shell.isRefusedSelfPost("https://h:9090", "null"), false);
     assert.strictEqual(shell.isRefusedSelfPost("*", "null"), false);
     assert.strictEqual(shell.isRefusedSelfPost("/", "null"), false);
     assert.strictEqual(shell.isRefusedSelfPost(undefined, "null"), false);
+});
+
+test("deliverSelfPost: async local MessageEvent with origin=location.origin, source=window, cloned data", async () => {
+    const origin = "https://h:9090", got = [];
+    const win = { location: { origin }, dispatchEvent(e) { got.push(e); return true; } };
+    const Ev = class { constructor(type, init) { this.type = type; Object.assign(this, init); } };   // node's MessageEvent insists on a MessagePort source
+    const msg = { type: "serverSettings", payload: { encoder: { locked: false } } };
+    assert.strictEqual(shell.deliverSelfPost(win, msg, origin, null, Ev), true);
+    assert.strictEqual(got.length, 0, "delivery is asynchronous");
+    msg.payload.encoder.locked = true;                       // mutate after the post: the receiver must see the original
+    await new Promise((r) => setTimeout(r, 5));
+    assert.strictEqual(got.length, 1);
+    const e = got[0];
+    assert.strictEqual(e.type, "message"); assert.strictEqual(e.origin, origin); assert.strictEqual(e.source, win);
+    assert.deepStrictEqual(e.data, { type: "serverSettings", payload: { encoder: { locked: false } } });
+    assert.notStrictEqual(e.data, msg);
+    assert.strictEqual(shell.deliverSelfPost(win, { a: 1 }, { targetOrigin: origin }, null, Ev), true, "options form");
+    assert.strictEqual(shell.deliverSelfPost(win, { a: 1 }, "*"), false);
+    assert.strictEqual(shell.deliverSelfPost(win, { a: 1 }, "https://other"), false);
+    assert.strictEqual(shell.deliverSelfPost(win, { a: 1 }), false);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.strictEqual(got.length, 2);
 });
 
 test("focus gate parks a focus() made before any user activation and performs it on the first gesture", () => {
@@ -126,7 +149,7 @@ test("focus gate parks a focus() made before any user activation and performs it
 test("the shell turns the adapters on only for a pop-out boot message", () => {
     const src = read("selkies/selkies-shell.js");
     assert.ok(/if \(m\.popout === true\)/.test(src) && /var cfg = \{ popout: false/.test(src));
-    ["seedSettings(stand", "cfg.popout && isStatusRequest", "cfg.popout ? cfg.hidePauseAfter : null", "cfg.popout && focusGate.park", "cfg.popout && this === window"].forEach((t) => assert.ok(src.includes(t), t));
+    ["seedSettings(stand", "cfg.popout && isStatusRequest", "cfg.popout ? cfg.hidePauseAfter : null", "cfg.popout && focusGate.park", "this === window && deliverSelfPost(window"].forEach((t) => assert.ok(src.includes(t), t));
 });
 
 test("selkies-ui.js: the pop-out frame also delegates screen-wake-lock, the in-page frame does not; the boot message carries the pause setting", () => {
