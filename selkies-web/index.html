@@ -216,11 +216,28 @@
         return text.split(WORKER_PRELUDE).join("[").replace(WORKER_MODULE_OPT, "{name:$1?.name}");
     }
 
-    // 5. The client posts to ITSELF with the URL's origin as the target (window.postMessage(msg, location.origin)); in an opaque origin the
-    //    browser refuses every one of them with a console error and drops the message. Dropping it here, silently, changes nothing.
+    // 5. The client posts to ITSELF with the URL's origin as the target (window.postMessage(msg, location.origin)): the UI -> core
+    //    channel (serverSettings, setUseCssScaling, setColorScheme, appsEvent, clipboardContentUpdate, the setting changes ...). In an
+    //    opaque origin (window.origin is "null") the browser refuses every one of them and drops the message, and the listeners
+    //    additionally require e.origin === location.origin (some also e.source === window), so a plain delivery would still be ignored.
+    //    Such a post is therefore delivered locally: asynchronously (setTimeout 0, like postMessage), as a MessageEvent on this window
+    //    with origin = location.origin and source = window, data = structuredClone(msg). A transfer list is not needed: nothing is
+    //    detached or moved between realms (the receiver is the same window), so it is ignored and the cloned data is used.
+    //    Posts from other windows keep origin "null"/the parent's and are still rejected by the client's own origin checks.
     // upstream-patch: selkies/0015
     function isRefusedSelfPost(targetOrigin, ownOrigin) {
-        return typeof targetOrigin === "string" && targetOrigin !== "*" && targetOrigin !== "/" && targetOrigin !== ownOrigin;
+        return typeof targetOrigin === "string" && targetOrigin !== "*" && targetOrigin !== "/" && targetOrigin === ownOrigin;
+    }
+    // win: the window (or a stand-in); returns true when the post was a self-post with location.origin as the target and was scheduled.
+    function deliverSelfPost(win, msg, target, schedule, EventCtor) {
+        var t = typeof target === "string" ? target : (target && target.targetOrigin);
+        var own = String(win.location.origin);
+        if (!isRefusedSelfPost(t, own)) return false;
+        var data = structuredClone(msg);                       // clone now (postMessage clones at call time); a throw reaches the caller like the native DataCloneError
+        (schedule || setTimeout)(function () {
+            win.dispatchEvent(new (EventCtor || MessageEvent)("message", { data: data, origin: own, source: win }));
+        }, 0);
+        return true;
     }
     // The client's _focusCompositionHost() focuses its input element when input attaches, before any click: a sandboxed cross-origin
     // frame is not allowed to ("focus-without-user-activation is not allowed", an origin-trial feature that cannot be delegated with
@@ -456,7 +473,7 @@
                 rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
                 storagePrefix: storagePrefix, settingsSeeds: settingsSeeds, seedSettings: seedSettings, createHideDebounce: createHideDebounce,
                 isHideHandler: isHideHandler, isStatusRequest: isStatusRequest, STATUS_BODY: STATUS_BODY, classicInlineWorkers: classicInlineWorkers,
-                isRefusedSelfPost: isRefusedSelfPost, createFocusGate: createFocusGate,
+                isRefusedSelfPost: isRefusedSelfPost, deliverSelfPost: deliverSelfPost, createFocusGate: createFocusGate,
                 createClipAssembler: createClipAssembler, clipSetMessages: clipSetMessages, isPasteKey: isPasteKey, createPasteGate: createPasteGate, b64ToText: b64ToText, CLIP_MAX: CLIP_MAX,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
@@ -535,7 +552,7 @@
     try {
         var nativePost = window.postMessage;
         window.postMessage = function (msg, target) {
-            if (cfg.popout && this === window && isRefusedSelfPost(typeof target === "string" ? target : (target && target.targetOrigin), String(window.origin))) return;
+            if (this === window && deliverSelfPost(window, msg, target)) return;
             return nativePost.apply(this, arguments);
         };
         var focusGate = createFocusGate(function () { return !!(navigator.userActivation && navigator.userActivation.hasBeenActive); });
