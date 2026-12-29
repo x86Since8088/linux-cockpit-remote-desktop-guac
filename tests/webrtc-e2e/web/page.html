@@ -1,0 +1,45 @@
+<!doctype html><meta charset="utf-8"><title>e2e</title>
+<style>html,body{margin:0;height:100%;font:13px sans-serif} #display{position:fixed;left:0;top:0;right:0;bottom:0} .selkies-fswrap{position:absolute;inset:0} #display iframe.selkies-frame{display:block;width:100%;height:100%;border:0;background:#000} #selkies-bar,#status,#idle-toasts{position:fixed;z-index:5;left:4px;top:4px;background:#fffc;font-size:11px;max-width:60%} #status{top:26px} #idle-toasts{top:48px;left:auto;right:4px} .selkies-fsbar{display:none}</style>
+<div hidden>
+ <select id="target"><option value="isolated" selected>isolated</option></select>
+ <select id="streaming"><option value="guac">guac</option><option value="selkies" selected>selkies</option></select>
+ <select id="opt-transport"><option value="websocket">ws</option><option value="webrtc">rtc</option></select>
+ <select id="opt-connection"><option value="adaptive">a</option><option value="lan">lan</option></select>
+ <select id="resolution"><option value="window">w</option></select>
+ <input id="opt-clipboard" type="checkbox" checked><input id="opt-audio" type="checkbox" checked><input id="opt-companion" type="checkbox">
+ <div id="timersnote"></div><button id="go"></button>
+</div>
+<div id="selkies-bar"><span id="selkies-state"></span> <button id="selkies-fullscreen">fs</button> <button id="selkies-end">end</button> <button id="selkies-disconnect">disc</button></div>
+<div id="status"></div><div id="display"></div><div id="idle-toasts"></div>
+<script src="/sessionform.js"></script><script src="/selkies-client.js"></script>
+<script>
+window.cockpit = { channel: function (o) {
+  var ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/broker"); ws.binaryType = "arraybuffer"; var hs = { message: [], close: [] }, q = [], open = false;
+  ws.onopen = function () { open = true; q.forEach(function (b) { ws.send(b); }); q = []; };
+  ws.onmessage = function (e) { var d = new Uint8Array(e.data); hs.message.forEach(function (h) { h({}, d); }); };
+  ws.onclose = function () { hs.close.forEach(function (h) { h({}, {}); }); };
+  return { addEventListener: function (n, f) { hs[n].push(f); }, send: function (b) { open ? ws.send(b) : q.push(b); }, close: function () { try { ws.close(); } catch (e) {} } };
+} };
+window.__E = { status: [], toasts: [] };
+</script>
+<script src="/selkies-ui.js"></script>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  document.getElementById("opt-transport").value = q.get("tr") || "websocket";
+  document.getElementById("opt-connection").value = q.get("cn") || "adaptive";
+  window.GuacSessionForm.load("/schema/session-types.json").then(function (form) {
+    window.__form = form;
+    var env = { $: function (id) { return document.getElementById(id); },
+      setStatus: function (t, k) { window.__E.status.push([t, k || ""]); document.getElementById("status").textContent = t; },
+      setBusy: function () {}, form: form, capture: { toast: function () {}, locked: function () { return false; }, captured: function () {}, keyLock: function () {}, keyUnlock: function () {}, esc: function () { return { releaseMs: 4000, exitFsMs: 6000, forcedMs: null, tip: '' }; } },
+      idleToast: function (key, text, label, cb) { var el = document.createElement("div"); el.className = "toast"; el.setAttribute("data-key", key); el.textContent = text;
+        if (label) { var b = document.createElement("button"); b.textContent = label; b.addEventListener("click", cb); el.appendChild(b); }
+        document.getElementById("idle-toasts").appendChild(el); window.__E.toasts.push([key, text, label || ""]); return { update: function () {}, close: function () { if (el.parentNode) el.parentNode.removeChild(el); } }; },
+      popoutApp: function () { return null; }, clipboardOn: function () { return document.getElementById("opt-clipboard").checked; }, isPopout: function () { return q.get("popout") === "1"; },
+      transport: function () { return document.getElementById("opt-transport").value; }, connection: function () { return document.getElementById("opt-connection").value; },
+      hidePauseAfter: function () { return "10"; }, appBarHost: function () { return null; }, showApps: function () {}, appToast: function () {}, setSid: function () {}, appEnded: function () {}, applySession: function () {}, appOpenIn: function () { return "popout"; }, appBlocked: function () {} };
+    form.bind && form.bind(); window.GuacSelkiesUI.init(env); window.__ready = window.GuacSelkiesUI.whenProbed().then(function () { return true; });
+  });
+})();
+</script>
