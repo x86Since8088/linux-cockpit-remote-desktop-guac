@@ -317,6 +317,10 @@ case "$phase" in
     # in kbps (12 Mbit/s to begin with, the sidebar slider 1 to 50 Mbit/s). A fixed list, never built from input.
     conn_args=()
     if [[ "$CONNECTION" == lan ]]; then conn_args=(--congestion-control=false --video-bitrate=12000,1000-50000); fi
+    # Encoder (docs/SELKIES.md, "Encoder choice"): a LIST, never a single value. One value makes Selkies send encoder {allowed:[that one],
+    # overridden:true} and the client then draws no Encoder menu; a list is an allow-list whose FIRST entry is the default, so new sessions
+    # (desktops and single applications alike) start on H.264 on the CPU (--use-cpu=true, unchanged) and the user can pick another in
+    # Video Settings. The client greys out what its browser cannot decode. A fixed string, never built from input.
     # Transport (docs/SELKIES.md, "WebRTC transport"). websocket (the default) is exactly what it always was. webrtc: media, audio and input over
     # UDP, only the signalling over the (brokered) WebSocket /api/webrtc/signaling/. Selkies gets ONE ICE address (edywrtc0, 10.251.79.1) and ignores
     # every other interface; the mux port is the forwarder's public port; --webrtc-public-ip is the address the browser used (so the candidate it is
@@ -324,6 +328,7 @@ case "$phase" in
     # host-only address, so Selkies never contacts a third party). --enable-dual-mode keeps /api/websockets served too, so the broker can switch
     # a desktop whose WebRTC did not connect to WebSocket WITHOUT ending it (docs/SELKIES.md).
     mode_args=(--mode=websockets --enable-dual-mode=false)
+    encoders=h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg
     if [[ "$TRANSPORT" == webrtc ]]; then
         [[ -d "$SYS_NET/$WEBRTC_IFACE" ]] || { echo "the WebRTC transport is not set up: no interface $WEBRTC_IFACE (edy-rdp-webrtc-net.service)" >&2; exit 3; }
         [[ -r "$SECRET_DIR/$tag.rtc.json" ]] || { echo "the ICE configuration file is missing" >&2; exit 3; }
@@ -335,11 +340,12 @@ case "$phase" in
         done
         mode_args=(--mode=webrtc --enable-dual-mode=true --webrtc-udp-mux-port="$WR_PORT" --webrtc-ice-lite --webrtc-public-ip="$WR_IP"
                    "--webrtc-ignore-interfaces=$ignore" "--rtc-config-json=$SECRET_DIR/$tag.rtc.json" --stun-host="$WEBRTC_ADDR" --stun-port=3478)
+        encoders=h264enc,h265enc,vp8enc,vp9enc,av1enc        # the same list WITHOUT jpeg (WebSocket-only): H.264 stays first, so it stays the default
     fi
     # upstream-patch: selkies/0020, selkies/0022, selkies/0028
     exec "$BIN" session --host "${sess[@]}" \
       "${mode_args[@]}" \
-      --use-cpu=true --encoder=h264enc \
+      --use-cpu=true "--encoder=$encoders" \
       --unix-socket="$sock" \
       --enable-basic-auth=true --basic-auth-user=edy --basic-auth-password-file="$pwfile" \
       --enable-resize=true --enable-clipboard=true \
