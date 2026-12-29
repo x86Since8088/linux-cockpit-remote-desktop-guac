@@ -1,7 +1,7 @@
 const { chromium } = require('/home/eddie/.npm/_npx/db89d7302a373f10/node_modules/playwright-core');
 const sc = process.argv[2] || 'rtc'; const T0 = Date.now(); const out = { scenario: sc }; const L = (...a) => console.log('t+' + ((Date.now() - T0) / 1000).toFixed(1), ...a);
 (async () => {
-  const b = await chromium.launch({ headless: true, args: ['--autoplay-policy=no-user-gesture-required', '--no-sandbox', '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 192.168.71.14', '--ignore-certificate-errors', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
+  const b = await chromium.launch({ headless: true, args: ['--autoplay-policy=no-user-gesture-required', '--no-sandbox', ...(process.env.NORESOLVE ? [] : ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 192.168.71.14']), '--ignore-certificate-errors', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
   const ctx = await b.newContext({ viewport: { width: 1280, height: 720 } });
   await ctx.addInitScript(() => {
     const O = window.RTCPeerConnection; if (!O) return; window.__rtcCfgs = []; window.__pcs = [];
@@ -21,7 +21,8 @@ const sc = process.argv[2] || 'rtc'; const T0 = Date.now(); const out = { scenar
         if (v.type === 'codec') o.codecs.push(v.mimeType); if (v.type === 'remote-candidate') o.cands.push(v.ip + ':' + v.port + '/' + v.candidateType); }); return o; }); } catch (e) { return { err: String(e).slice(0, 80) }; } };
   let last = null;
   for (let i = 0; i < 40; i++) { await page.waitForTimeout(1000); last = await stat(); if (last && (last.fd > 20 || (sc === 'ws' && i > 8))) break; }
-  L('stat', JSON.stringify(last)); out.final = last;
+  await page.waitForTimeout(6000); last = await stat(); L('stat', JSON.stringify(last)); out.final = last;
+  out.pair = await fr()?.evaluate(async () => { const pc = (window.__pcs || [])[0]; if (!pc) return null; const s = await pc.getStats(); let t = null; s.forEach((v) => { if (v.type === 'transport' && v.selectedCandidatePairId) t = s.get(v.selectedCandidatePairId); }); if (!t) return null; const l = s.get(t.localCandidateId), r = s.get(t.remoteCandidateId); return { state: t.state, local: l.candidateType + ' ' + l.protocol + ' ' + (l.address || l.ip) + ':' + l.port, remote: r.candidateType + ' ' + r.protocol + ' ' + (r.address || r.ip) + ':' + r.port, rx: t.bytesReceived, tx: t.bytesSent }; }).catch((e) => String(e));
   out.rtcCfgs = await (async () => { const f = fr(); return f ? await f.evaluate(() => window.__rtcCfgs || []).catch(() => []) : []; })();
   out.status = await page.evaluate(() => window.__E.status.slice(-2)); out.toasts = await page.evaluate(() => window.__E.toasts.map((t) => t[0]));
   console.log('RESULT ' + JSON.stringify(out)); await b.close();

@@ -2,7 +2,7 @@ RJ=/home/eddie/.claude/skills/root-job-runner/scripts/rj
 cat > /run/gwl-test/squat.py <<'PY'
 import socket, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("10.251.79.1", 34900)); s.settimeout(1)
-got = 0; end = time.time() + 60
+got = 0; end = time.time() + 35
 while time.time() < end:
     try: s.recvfrom(100); got += 1
     except socket.timeout: pass

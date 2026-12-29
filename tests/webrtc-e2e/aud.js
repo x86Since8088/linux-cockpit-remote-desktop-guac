@@ -11,7 +11,7 @@ const R = {}; const T0 = Date.now(); const L = (...a) => console.log('t+' + ((Da
   const astat = async () => fr().evaluate(async () => { const pc = window.__pcs[0]; const o = { els: Array.from(document.querySelectorAll('audio,video')).map((e) => e.tagName + ':' + e.muted + ':' + (e.srcObject ? e.srcObject.getAudioTracks().length + 'a' + e.srcObject.getVideoTracks().length + 'v' : 'nosrc') + ':paused=' + e.paused), tracks: window.__tracks || [] };
     (await pc.getStats()).forEach((v) => { if (v.type === 'inbound-rtp' && v.kind === 'audio') { o.bytes = v.bytesReceived; o.pk = v.packetsReceived; o.level = v.audioLevel; o.energy = v.totalAudioEnergy; o.concealed = v.concealedSamples; o.samples = v.totalSamplesReceived; } }); return o; });
   for (let i = 0; i < 30; i++) { await page.waitForTimeout(1000); const f = fr(); if (f && await f.evaluate(() => (window.__pcs[0] || {}).connectionState).catch(() => '') === 'connected') break; }
-  await page.waitForTimeout(3000);
+  await page.waitForTimeout(+process.env.AUD_WAIT || 3000);
   const a1 = await astat(); await page.waitForTimeout(3000); const a2 = await astat();
   R.a1 = a1; R.a2 = a2; R.bytesDelta = (a2.bytes || 0) - (a1.bytes || 0); R.energyDelta = (a2.energy || 0) - (a1.energy || 0);
   const nonce = fr().url().split('#')[1];
