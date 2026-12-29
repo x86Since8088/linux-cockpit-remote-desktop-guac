@@ -538,6 +538,10 @@ enable_webrtc() {
     local addrs
     addrs="$(env_get "$ENVF" EDY_RDP_WEBRTC_LISTEN_ADDRS || true)"
     [[ -n "$addrs" ]] || die "--with-webrtc needs EDY_RDP_WEBRTC_LISTEN_ADDRS in $ENVF (the addresses of THIS host that clients open Cockpit on, e.g. 192.168.2.14,172.16.0.1). Nothing was enabled."
+    # the forwarder's static account: the nft guard names its uid (a DynamicUser's changes at every start)
+    getent passwd edy-rdp-webrtc >/dev/null 2>&1 \
+        || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group edy-rdp-webrtc \
+        || die "could not create the system account edy-rdp-webrtc. Nothing was enabled."
     systemctl daemon-reload
     systemctl enable edy-rdp-webrtc-net.service edy-rdp-webrtc-fwd.service \
         || die "could not enable the WebRTC units"

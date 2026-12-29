@@ -52,6 +52,7 @@ fi
 
 NET="$SRC/webrtc/edy-rdp-webrtc-net.sh"
 export EDY_RDP_WEBRTC_NFT="$SRC/hardening/edy-rdp-webrtc.nft" NFT="$(command -v nft)"
+export EDY_RDP_WEBRTC_FWD_UID=0          # in this namespace the test process is uid 0: it plays the forwarder
 fail=0
 ok()  { printf '  ok   %s\n' "$*"; }
 bad() { printf '  FAIL %s\n' "$*"; fail=1; }
@@ -67,7 +68,11 @@ probe() {
 import socket, sys
 src, dst, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); r.bind((dst, port)); r.settimeout(0.4)
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((src, 0)); s.sendto(b"x", (dst, port))
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((src, 0))
+try:
+    s.sendto(b"x", (dst, port))      # an output-hook drop is reported to the sender as EPERM
+except PermissionError:
+    print("dropped"); sys.exit(0)
 try:
     r.recvfrom(10); print("delivered")
 except socket.timeout:
@@ -103,6 +108,15 @@ expect dropped   127.0.0.1   192.168.77.9 34903 "-> an UNLISTED local address in
 expect delivered 127.0.0.1   192.168.77.9 34964 "unlisted address, port above the range"
 expect delivered 127.0.0.1   10.251.79.1 34964 "internal address, port above the range"
 expect delivered 127.0.0.1 192.168.2.14 34900 "bottom of the range, listed address"
+
+# SENDERS: only the forwarder's uid may send to the host-only address. Re-load the guard with a DIFFERENT forwarder uid: the same sender is now
+# "another local user" and its datagram to the host-only address is dropped at the output hook (a user who bound 10.251.79.1 and wrote straight to Selkies).
+EDY_RDP_WEBRTC_FWD_UID=12345 bash "$NET" reload || bad "reload with another uid failed"
+expect dropped   10.251.79.1 10.251.79.1 34905 "a sender that is NOT the forwarder's uid -> Selkies' address"
+expect delivered 127.0.0.1   192.168.2.14 34905 "the same sender -> a listed forwarder address (inbound path, not a send to Selkies)"
+expect delivered 10.251.79.1 10.251.79.1 34964 "a non-forwarder sender, port outside the range"
+EDY_RDP_WEBRTC_FWD_UID=0 bash "$NET" reload || bad "reload back failed"
+expect delivered 10.251.79.1 10.251.79.1 34905 "the forwarder's own uid -> Selkies' address"
 
 # a listen-address change is an atomic reload: the old address closes, the new one opens
 EDY_RDP_WEBRTC_LISTEN_ADDRS="192.168.77.9" bash "$NET" reload || bad "reload failed"

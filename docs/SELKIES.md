@@ -724,7 +724,8 @@ browser --UDP--> 192.168.2.14:349xx --edy-rdp-webrtc-fwd (unprivileged)--> 10.25
   password come from the SDP the broker itself relays; the port is the one the broker gave the session; the target is a constant. A user
   cannot name any of them. ICE passwords are in memory only.
 * **The nft guard** (`hardening/edy-rdp-webrtc.nft`, table `inet edy_rdp_webrtc`): UDP 34900-34963 is dropped unless it is forwarder to Selkies
-  over `lo` (10.251.79.1 to 10.251.79.1) or addressed to a listed forwarder address. It closes the range even if Selkies binds an interface
+  over `lo` (10.251.79.1 to 10.251.79.1) or addressed to a listed forwarder address; and an output-hook rule lets only the forwarder's static account
+  `edy-rdp-webrtc` send to 10.251.79.1 in the range (a local user cannot bind that address and write straight to someone's Selkies). It closes the range even if Selkies binds an interface
   it was meant to ignore or one that appeared after it started, and it is closed with an empty address list or a failed load (the loader
   puts the set and the table in one transaction). It drops only this range and accepts nothing outside it.
 * **The interface and the guard** are created by `edy-rdp-webrtc-net.service` (`webrtc/edy-rdp-webrtc-net.sh start|reload|stop|status`);
@@ -738,3 +739,10 @@ browser --UDP--> 192.168.2.14:349xx --edy-rdp-webrtc-fwd (unprivileged)--> 10.25
   datagrams in; if a host does filter input, allow UDP 34900-34963 to the listed addresses.
 * **Test it** without touching the host: `python3 -m unittest tests/webrtc_test.py` and `bash tests/webrtc_nft_test.sh` (private
   network namespace; real `ip` and `nft` there).
+
+### Forwarder budgets and what remains (1.26.0 review)
+A datagram from a source with no flow is dropped on its source address first (only the registered client IP gets any further), then costs one token of
+its own source address:port bucket (20/s, burst 40) and one of a per-port ceiling (1000/s). Another host's flood therefore never touches the client's
+budget. **Remaining:** a host on the same network segment that sees the ufrag (it is in the clear in every ICE check) and spoofs the client's IP from
+many source ports can use up the per-port ceiling and delay NEW checks; flows already mapped, and the browser's repeated checks once the flood ends,
+are unaffected, and `status` shows `drop_ratelimit`. A full flow table evicts the oldest flow quiet for 2 s instead of refusing the newcomer.
