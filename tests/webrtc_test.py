@@ -420,9 +420,36 @@ class ForwarderTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sess.drops.get(reason, 0), b4 + 1, name); self.assertEqual(len(self.upstream_rx), up, name)
         up = len(self.upstream_rx); c.sendto(build(), ("127.0.0.2", self.port)); self.assertIsNotNone(await self.rx(c)); self.assertEqual(len(self.upstream_rx), up + 1, "a consent check is forwarded")
 
+    async def test_step4_the_clients_signed_responses_to_selkies_checks_pass_and_forged_ones_do_not(self):
+        c, sess = await self.flow()
+        CPW = "clientpassword0123456789abc"
+        def resp(pw, good=True, fp=False):
+            tx = os.urandom(12); attrs = struct.pack(">HH", 0x0020, 8) + b"\x00\x01\x21\x12\xa4\x42\x01\x02"      # XOR-MAPPED-ADDRESS
+            hdr = struct.pack(">HHI", 0x0101, len(attrs) + 24, W.MAGIC) + tx
+            mac = hmac.new(pw.encode(), hdr + attrs, hashlib.sha1).digest()
+            if not good: mac = bytes(b ^ 1 for b in mac)
+            body = attrs + struct.pack(">HH", W.ATTR_MESSAGE_INTEGRITY, 20) + mac
+            if fp:
+                h2 = struct.pack(">HHI", 0x0101, len(body) + 8, W.MAGIC) + tx
+                body += struct.pack(">HHI", W.ATTR_FINGERPRINT, 4, (binascii.crc32(h2 + body) & 0xFFFFFFFF) ^ W.FINGERPRINT_XOR)
+            return struct.pack(">HHI", 0x0101, len(body), W.MAGIC) + tx + body
+        before = dict(sess.count)
+        c.sendto(resp(CPW), ("127.0.0.2", self.port)); await self.rx(c, 0.1)                 # no client password known yet: not part of the conversation
+        self.assertEqual(sess.count["drop_stun_class"] - before["drop_stun_class"], 1)
+        self.assertEqual(self.fwd.client_pwd(self.port, "short"), {"ok": False, "error": "bad-credentials"})
+        self.assertEqual(self.fwd.client_pwd(self.port + 3, CPW), {"ok": False, "error": "unknown-port"})
+        self.assertTrue((await self.fwd.ctl_dispatch({"op": "cpwd", "port": self.port, "pwd": CPW}))["ok"])
+        up = len(self.upstream_rx); c.sendto(resp(CPW), ("127.0.0.2", self.port)); await self.rx(c, 0.15); self.assertEqual(len(self.upstream_rx), up + 1, "a signed response is forwarded")
+        up = len(self.upstream_rx); c.sendto(resp(CPW, fp=True), ("127.0.0.2", self.port)); await self.rx(c, 0.15); self.assertEqual(len(self.upstream_rx), up + 1, "with a fingerprint too")
+        for name, pkt, reason in (("wrong key", resp("w" * 30), "response-bad-mi"), ("corrupt MI", resp(CPW, good=False), "response-bad-mi"),
+                                  ("keyed with the SERVER's password", resp(PW), "response-bad-mi"), ("no MI", resp(CPW)[:20 + 12] + b"", "response-bad-length")):
+            n = sess.drops.get(reason, 0); up = len(self.upstream_rx)
+            c.sendto(pkt, ("127.0.0.2", self.port)); self.assertIsNone(await self.rx(c, 0.12), name)
+            self.assertEqual(sess.drops.get(reason, 0), n + 1, name); self.assertEqual(len(self.upstream_rx), up, name)
+
     async def test_step4_other_stun_classes_are_dropped_and_counted_by_type_only(self):
         c, sess = await self.flow()
-        for mt in (0x0101, 0x0111, 0x0011):                          # success response, error response, indication
+        for mt in (0x0111, 0x0011, 0x0101):                          # error response, indication, a success response with no client password known
             await self.silent(c, struct.pack(">HHI", mt, 0, W.MAGIC) + os.urandom(12), sess, "drop_stun_class", label="0x%04x" % mt)
         self.assertEqual(sess.stun_other, {"0x0101": 1, "0x0111": 1, "0x0011": 1})
 

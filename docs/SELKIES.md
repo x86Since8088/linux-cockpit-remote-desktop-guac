@@ -756,8 +756,10 @@ port, no password, no ufrag, no client address) and **no dropped datagram is eve
    most 2048 bytes (`drop_not_webrtc`: ZRTP, TURN channel data, QUIC and anything else; `drop_bad_length`; `drop_oversize`); a per-source flood guard (4000/s) applies here;
 4. **STUN on a known flow** must be a well-formed Binding request with this session's ufrag and a valid MESSAGE-INTEGRITY (the browser's ICE and consent checks), verified like
    the first one, rate limited per source (`drops{<reason>}`: `bad-mi`, `unknown-ufrag`, ...). Any other STUN class (responses, errors, indications) is dropped and counted
-   by type only (`drop_stun_class`, `stun_other{"0x0101": n}`): under ICE-lite Selkies sends no checks of its own, so no responses to them are expected, and consent checks keep
-   passing (measured, below);
+   by type only (`drop_stun_class`, `stun_other{"0x0101": n}`). **Measured against a live session: Selkies does send checks of its own, and the browser answers each with a
+   Binding success response (0x0101) that has no USERNAME and is signed with the browser's OWN ice-pwd; dropping those killed the connection after ~40 s.** They are therefore
+   handled: the broker relays the browser's SDP answer, takes its ice-pwd and registers it with the forwarder (`cpwd`), and a response on a known flow must carry a valid
+   MESSAGE-INTEGRITY keyed with it (`drops{response-bad-mi}` otherwise; with no client password known they are counted as `drop_stun_class`);
 5. **an unknown flow** is opened only by a valid signed Binding request (per-source budget, replay check, flow cap with eviction).
 Only what passes reaches Selkies.
 
