@@ -527,6 +527,39 @@ the life of the desktop, so a reconnect to the same desktop resumes on it and th
 encoder it is given steps to one it can decode by itself (measured: H.265 to H.264 to AV1 in about 5 seconds, moving picture, no black screen), and a stored
 value the server does not offer is ignored in favour of the default.
 
+## Saved defaults (the Selkies tab, 1.27.0)
+
+`selkies-defaults.js` + `schema/selkies-defaults.json`. File: `~/.config/edy-rdp/selkies-defaults.json`
+(`{"version": 1, "session": {...}, "stream": {...}}`), written through `cockpit.file` as the signed-in user, never as root;
+folder 0700, file 0600 (set with `chmod` after the write); `cockpit.file` replaces the file atomically and its tag detects a save
+made in between. It holds only the settings named in the schema: no credential, host or token.
+
+**Untrusted on read:** at most 16 KiB; wrong version or not JSON = no defaults and a note on the tab; a bad key or value is dropped and
+named; nothing about the file can block Connect. Values that go with a start request (connection, transport, timers, companion) pass the
+broker's validation unchanged.
+
+**Precedence on the Session window** (first wins):
+1. a value in the URL (links, pop-outs);
+2. a choice made during this page visit (including what an application's profile sets);
+3. the saved default (only while the window describes a Selkies desktop; switching away gives the earlier value back);
+4. the last-used value (browser storage);
+5. the built-in default.
+
+A saved default is not written into the URL, so a reload reads the current one. A saved Clipboard default also beats the remembered
+per-target choice. Saved timers are sent only when a look at the broker shows no desktop of that mode running.
+
+**Picture and stream settings** travel in the frame's boot message and are stored by the shell (allow-listed names and value forms,
+patch `selkies/0029`) under the client's own names before the client is imported. The client sends them with its first SETTINGS message,
+so they also apply to a desktop that is already running. They are taken when the page connects: saving does not alter a connected
+session, and a reconnect of that page gets the same values. A change in the side panel wins until the frame goes away. The server still
+sanitizes every value (with the Fixed rate connection the bitrate range is 1000-50000 kbit/s).
+
+**Not offered, and why:** Session window Resolution / Scale (guacamole client only; Selkies has its own resolution, scaling and HiDPI);
+Sound (no effect on a Selkies stream); Streaming engine; congestion control (the Connection profile decides); microphone, webcam,
+gamepad, file transfer, sharing, printing, commands, second screen (locked off by the server flags); input and clipboard preferences,
+browser cursors, anti-aliasing, side-panel layout and colour scheme (not picture/stream settings); stream mode (the Transport decides);
+frame rate "follow the display".
+
 ## Known limits
 
 See `todo.md`: the Selkies session does not

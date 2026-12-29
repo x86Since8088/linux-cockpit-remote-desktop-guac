@@ -1,0 +1,181 @@
+{
+ "_comment": "Captured from Selkies 2.3.0 started with edy-rdp-selkies-start.sh's flags (WebSocket, adaptive connection); only the settings the Selkies tab offers. Re-capture on a Selkies bump.",
+ "settings": {
+  "audio_bitrate": {
+   "allowed": [
+    "32000",
+    "48000",
+    "64000",
+    "96000",
+    "128000",
+    "192000",
+    "256000",
+    "320000",
+    "384000",
+    "510000"
+   ],
+   "overridden": false,
+   "value": "128000"
+  },
+  "encoder": {
+   "allowed": [
+    "h264enc",
+    "h265enc",
+    "vp8enc",
+    "vp9enc",
+    "av1enc",
+    "jpeg"
+   ],
+   "overridden": true,
+   "value": "h264enc"
+  },
+  "framerate": {
+   "default": 60,
+   "max": 240,
+   "min": 8,
+   "overridden": false,
+   "value": [
+    8,
+    240
+   ]
+  },
+  "jpeg_quality": {
+   "default": 40,
+   "max": 100,
+   "min": 1,
+   "overridden": false,
+   "value": [
+    1,
+    100
+   ]
+  },
+  "paint_over_jpeg_quality": {
+   "default": 90,
+   "max": 100,
+   "min": 1,
+   "overridden": false,
+   "value": [
+    1,
+    100
+   ]
+  },
+  "rate_control_mode": {
+   "allowed": [
+    "cbr",
+    "crf"
+   ],
+   "overridden": false,
+   "value": "cbr"
+  },
+  "scaling_dpi": {
+   "allowed": [
+    "96",
+    "120",
+    "144",
+    "168",
+    "192",
+    "216",
+    "240",
+    "264",
+    "288"
+   ],
+   "overridden": false,
+   "value": "96"
+  },
+  "use_cpu": {
+   "locked": false,
+   "overridden": true,
+   "value": true
+  },
+  "use_css_scaling": {
+   "locked": false,
+   "overridden": false,
+   "value": false
+  },
+  "use_paint_over_quality": {
+   "locked": false,
+   "overridden": false,
+   "value": true
+  },
+  "video_10bit": {
+   "locked": false,
+   "overridden": false,
+   "value": false
+  },
+  "video_bitrate": {
+   "default": 8000,
+   "max": 1000000,
+   "min": 100,
+   "overridden": false,
+   "value": [
+    100,
+    1000000
+   ]
+  },
+  "video_crf": {
+   "default": 25,
+   "max": 50,
+   "min": 5,
+   "overridden": false,
+   "value": [
+    5,
+    50
+   ]
+  },
+  "video_fullcolor": {
+   "locked": false,
+   "overridden": false,
+   "value": false
+  },
+  "video_paintover_burst_frames": {
+   "default": 5,
+   "max": 30,
+   "min": 1,
+   "overridden": false,
+   "value": [
+    1,
+    30
+   ]
+  },
+  "video_paintover_crf": {
+   "default": 18,
+   "max": 50,
+   "min": 5,
+   "overridden": false,
+   "value": [
+    5,
+    50
+   ]
+  },
+  "video_streaming_mode": {
+   "locked": false,
+   "overridden": false,
+   "value": false
+  },
+  "cpu_encode_threading": {
+   "locked": false,
+   "overridden": false,
+   "value": true
+  },
+  "force_aligned_resolution": {
+   "locked": false,
+   "overridden": false,
+   "value": false
+  },
+  "manual_resolution": {
+   "locked": false,
+   "overridden": false,
+   "value": false
+  },
+  "enable_binary_clipboard": {
+   "locked": false,
+   "overridden": false,
+   "value": true
+  },
+  "congestion_control": {
+   "locked": false,
+   "overridden": false,
+   "value": true
+  }
+ }
+}

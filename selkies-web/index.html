@@ -39,12 +39,15 @@
     // ---- pure helpers (unit-tested in node: tests/js/selkies_shell.test.js) ------------------------
     // upstream-patch: selkies/0006
     function memStorage() {
-        var m = Object.create(null);
+        var m = Object.create(null), shown = Object.create(null);    // shown: keys also visible as own properties (selkies/0029)
+        function hide(s, k) { if (shown[k]) { delete shown[k]; delete s[k]; } }
         return {
             getItem: function (k) { k = String(k); return k in m ? m[k] : null; },
             setItem: function (k, v) { m[String(k)] = String(v); },
-            removeItem: function (k) { delete m[String(k)]; },
-            clear: function () { m = Object.create(null); },
+            removeItem: function (k) { delete m[String(k)]; hide(this, String(k)); },
+            clear: function () { var s = this; Object.keys(shown).forEach(function (k) { hide(s, k); }); m = Object.create(null); },
+            // upstream-patch: selkies/0029
+            show: function (k) { var s = this; shown[k] = true; Object.defineProperty(s, k, { enumerable: true, configurable: true, get: function () { return s.getItem(k); } }); },
             key: function (i) { return Object.keys(m)[i] === undefined ? null : Object.keys(m)[i]; },
             get length() { return Object.keys(m).length; }
         };
@@ -163,6 +166,45 @@
         var n = 0;
         settingsSeeds(text, prefix).forEach(function (kv) { if (storage.getItem(kv[0]) === null) { storage.setItem(kv[0], kv[1]); n++; } });
         return n;
+    }
+
+    // 1b. The user's saved stream defaults (the Selkies tab, selkies-defaults.js). The parent sends [[name, value], ...] in the boot
+    //     message; they are stored under the client's own names BEFORE the client is imported, so it reads them as its settings and
+    //     sends them with its first SETTINGS message. A change in the client's side panel overwrites them until the frame goes away.
+    //     This list is the whole of what may be written: the parent's values are checked here again (tests keep it in step with
+    //     schema/selkies-defaults.json).
+    // upstream-patch: selkies/0029
+    var NUM = /^[0-9]{1,7}$/, BOOL = /^(true|false)$/, MARK = /^true$/;
+    var DEFAULT_KEYS = {
+        encoder: /^(h264enc|h265enc|vp8enc|vp9enc|av1enc|jpeg)$/, framerate: NUM, rate_control_mode: /^(cbr|crf)$/, rate_control_mode_explicit_choice: MARK,
+        video_bitrate: NUM, video_crf: NUM, video_fullcolor: BOOL, video_10bit: BOOL, video_streaming_mode: BOOL, use_cpu: BOOL,
+        cpu_encode_threading: BOOL, cpu_encode_threading_explicit_choice: MARK, use_paint_over_quality: BOOL, use_paint_over_quality_explicit_choice: MARK,
+        video_paintover_crf: NUM, video_paintover_burst_frames: NUM, jpeg_quality: NUM, paint_over_jpeg_quality: NUM, audio_bitrate: NUM,
+        manual_resolution: BOOL, manual_width: NUM, manual_height: NUM, scaling_dpi: NUM, useCssScaling: BOOL, useCssScaling_explicit_choice: MARK,
+        force_aligned_resolution: BOOL
+    };
+    function applyDefaults(storage, list, prefix) {             // returns how many it stored
+        var n = 0;
+        (Array.isArray(list) ? list.slice(0, 64) : []).forEach(function (p) {
+            if (!Array.isArray(p) || typeof p[0] !== "string" || typeof p[1] !== "string") return;
+            if (!Object.prototype.hasOwnProperty.call(DEFAULT_KEYS, p[0]) || !DEFAULT_KEYS[p[0]].test(p[1])) return;
+            var key = prefix + "_" + p[0];
+            storage.setItem(key, p[1]); n++;
+            // The client gathers its FIRST settings message with `for (k in localStorage)` + hasOwnProperty, which the stand-in does not
+            // show: without an own property a saved encoder or bitrate would never be sent (a pop-out sends nothing afterwards).
+            // Only the saved names are exposed, so a desktop with no saved defaults behaves exactly as before.
+            storage.show(key);
+        });
+        return n;
+    }
+    // the other direction, for "Copy from the open desktop": only the listed settings, only well-formed values
+    function readDefaults(storage, prefix) {
+        var out = [];
+        Object.keys(DEFAULT_KEYS).forEach(function (k) {
+            var v = storage.getItem(prefix + "_" + k);
+            if (typeof v === "string" && DEFAULT_KEYS[k].test(v)) out.push([k, v]);
+        });
+        return out;
     }
 
     // 2. The hide debounce. The client stops the video (STOP_VIDEO, then a PIPELINE_RESETTING and a blank) 250 ms after the page
@@ -541,6 +583,7 @@
                 TURN_BODY: TURN_BODY, sanitizeRtcConfig: sanitizeRtcConfig, wsPathKind: wsPathKind, SIGNAL_PATH: SIGNAL_PATH, classicInlineWorkers: classicInlineWorkers,
                 isRefusedSelfPost: isRefusedSelfPost, deliverSelfPost: deliverSelfPost, createFocusGate: createFocusGate,
                 createClipAssembler: createClipAssembler, rtcClipToWs: rtcClipToWs, clipSetMessages: clipSetMessages, isPasteKey: isPasteKey, createPasteGate: createPasteGate, b64ToText: b64ToText, CLIP_MAX: CLIP_MAX,
+                applyDefaults: applyDefaults, readDefaults: readDefaults, DEFAULT_KEYS: DEFAULT_KEYS,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
         if (typeof module !== "undefined" && module.exports) module.exports = api;
@@ -796,6 +839,8 @@
         if (!m || typeof m !== "object") return;
         if (m.t === "boot") { boot(m).catch(function (e) { fail("could not start the client: " + (e && e.message)); }); return; }
         if (m.t === "clip-state" || m.t === "clip-set" || m.t === "clip-none") { onClipMessage(m); return; }      // upstream-patch: selkies/0016
+        // upstream-patch: selkies/0029
+        if (m.t === "settings-get") { send({ t: "settings", seq: m.seq, values: readDefaults(stand, storagePrefix(window.location.origin, window.location.pathname)) }); return; }
         var s = sockets[m.id];
         if (!s) return;
         if (m.t === "open") { s.readyState = 1; s._emit("open"); }
@@ -842,6 +887,8 @@
             var st = document.createElement("style"); st.textContent = stripFontFaces(css); document.head.appendChild(st);
         });
         document.title = "Selkies";
+        // upstream-patch: selkies/0029
+        applyDefaults(stand, m.defaults, storagePrefix(window.location.origin, window.location.pathname));
         // upstream-patch: selkies/0012
         window.__SELKIES_DEFER_INITIALIZATION = true;           // what the client's own index.html sets inline
         var urls = {};

@@ -19,6 +19,8 @@
     var curApp = null;           // {id, name, mode}: this page streams ONE application (Applications tab), not the desktop
     var probed = Promise.resolve();   // settles (never rejects) when the first Selkies probe answered or failed
     var popoutUsed = false;      // a pop-out opened for an application re-attaches to it once (env.popoutApp)
+    var streamSeed = [];         // the saved stream defaults as they were when this page connected: a reconnect gets the same ones, a later Save does not reach it
+    var settingsWait = {}, settingsSeq = 0;
     var reconnectLeft = null;    // seconds the desktop had left when we pressed Connect (for the status line)
     var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
     // User-visible wording: the desktop says "Selkies desktop"; a single-application session (curApp) says the application's name.
@@ -451,11 +453,13 @@
                 bridge = lib.createPortBridge(ctl, ch.port1, {
                     onStreamOpen: onStreamOpen, onStreamClose: onStreamClose, onClip: clip ? clip.onFrame : null,
                     onRtc: function (st, ice) { rtcWatch.state(st, ice); },
+                    onSettings: function (seq, values) { var w = settingsWait[seq]; if (w) { delete settingsWait[seq]; w.ok(values); } },
                     onViolation: function (why) { setBar("The Selkies frame misbehaved (" + why + "); connection closed."); env.setStatus("Selkies frame closed: " + why, "err"); }
                 });
                 f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);   // "*": an opaque origin cannot be named
                 var bootMsg = popout ? popoutBoot(boot) : boot;
                 if (ctl.state().transport === "webrtc") bootMsg = Object.assign({}, bootMsg, { transport: "webrtc" });     // the shell then speaks WebRTC signalling (selkies/0027)
+                if (streamSeed.length) bootMsg = Object.assign({}, bootMsg, { defaults: streamSeed });     // the Selkies tab's stream settings (selkies/0029)
                 ch.port1.postMessage(bootMsg);
             }).catch(function (e) { env.setStatus("Could not load the Selkies client: " + (e && e.message), "err"); finish(true); });
         };
@@ -822,12 +826,38 @@
         sessRow = null;
     }
 
+    function takeStreamSeed() { streamSeed = (env.streamDefaults && env.streamDefaults()) || []; }
+    function wantedMode() { return companionWanted($("target").value) ? "companion" : "login"; }
+    // is a desktop of the mode Connect would use running? (a saved timer default must not change a running one)
+    function desktopRunning() { return !!(probeInfo && probeInfo.sessions && probeInfo.sessions[wantedMode()]); }
+    function modeInfo() { return probeInfo && probeInfo.modes ? probeInfo.modes[wantedMode()] : null; }
+    // the stored settings of the open desktop (null = none open in this page)
+    function readStreamSettings() {
+        if (!isActive || !bridge || superseded) return null;
+        var seq = ++settingsSeq;
+        return new Promise(function (ok, no) {
+            var t = global.setTimeout(function () { delete settingsWait[seq]; no(new Error("no answer")); }, 3000);
+            settingsWait[seq] = { ok: function (v) { global.clearTimeout(t); ok(v); } };
+            bridge.post({ t: "settings-get", seq: seq });
+        });
+    }
+    // the timer fields -> the start request; false = a field is wrong (said on the form)
+    function sendTimers() {
+        var tr = env.form.timersRequest(), bad = Object.keys(tr.errors)[0];
+        if (bad) {
+            var tn = $("timersnote"); if (tn) tn.textContent = tr.errors[bad];
+            env.setStatus(tr.errors[bad], "err"); return false;
+        }
+        ctl.setTimers(tr.timers);
+        return true;
+    }
     function connect() {
         var po = !popoutUsed && env.popoutApp ? env.popoutApp() : null;      // a pop-out opened for a running application
         popoutUsed = true;
         if (po && !curApp) return connectFromPopout(po);
         curApp = null; ctl.setApp(null);
         var tgt = $("target").value;
+        takeStreamSeed();
         if (companionWanted(tgt) && !companionMapped()) {          // the toggle is on but there is no account yet: set it up first
             refreshCompanion(tgt);
             env.setStatus("Set up the separate account first (Session window), then press Connect.", "err");
@@ -837,13 +867,9 @@
         }
         ctl.setMode(companionWanted(tgt) ? "companion" : "login");
         curMode = companionWanted(tgt) ? "companion" : "login";
+        var savedTimers = !timersTouched && !!(env.timerDefaults && env.timerDefaults());
         if (timersTouched && env.form.timersRequest) {              // send what the user typed (minutes -> seconds), validated here and again by the broker
-            var tr = env.form.timersRequest(), bad = Object.keys(tr.errors)[0];
-            if (bad) {
-                var tn = $("timersnote"); if (tn) tn.textContent = tr.errors[bad];
-                env.setStatus(tr.errors[bad], "err"); return Promise.resolve();
-            }
-            ctl.setTimers(tr.timers);
+            if (!sendTimers()) return Promise.resolve();
         }
         ctl.setConnection(env.connection ? env.connection() : null);     // the Connection profile: read when the desktop is started
         ctl.setTransport(env.transport ? env.transport() : null);        // the Transport: likewise (a running desktop keeps its own; the start reply says which)
@@ -856,7 +882,13 @@
         $("selkies-bar").hidden = false; setBar("Starting…");
         env.setBusy(true);
         refresh("isolated");
-        return ctl.begin().then(function () {
+        // Saved timer defaults go only to a NEW desktop: look first (a failed look sends nothing)
+        var first = !savedTimers ? null : ctl.probe().then(function (r) {
+            if (!r || !r.ok) return;
+            probeInfo = r;
+            if (isActive && !intentional && !desktopRunning()) { if (env.applyDefaults) env.applyDefaults(true); sendTimers(); }
+        }, function () { /* nothing is sent */ });
+        return (first ? first.then(function () { return isActive && !intentional ? ctl.begin() : Promise.reject(new Error("cancelled")); }) : ctl.begin()).then(function () {
             showFrame();
             if (!tickTimer) tickTimer = global.setInterval(tick, 1000);
             tick();
@@ -974,6 +1006,7 @@
     function connectApp(req, info) {
         if (!ctl || !usable()) { env.setStatus(why(probeInfo ? probeInfo.reason : "not-installed"), "err"); return Promise.reject(new Error("unavailable")); }
         if (isActive) finish(true);                                 // one stream per page: leave the desktop or the other application
+        takeStreamSeed();
         curApp = { id: info.id, name: info.name || info.id, mode: info.mode || "login", sid: info.sid || null };
         curMode = curApp.mode;
         ctl.setMode(curMode); ctl.setApp(req);
@@ -1085,6 +1118,7 @@
         if (cs) cs.addEventListener("click", setupCompanion);
         probed = ctl.probe().then(function (r) { probeInfo = r && r.ok ? r : null; startIdleWatcher(); refresh($("target").value); idleNote(); return loadCompanion(); },
                          function () { probeInfo = null; refresh($("target").value); }).then(function () { /* settled */ }, function () { /* settled */ });
+        probed.then(function () { if (env.onProbe) env.onProbe(); });     // the Selkies tab and its saved defaults wait for this
     }
     // An application's pop-out ALWAYS connects through the Selkies application path (re-attach or start by id and mode), whatever the
     // Streaming/Source fields say, and only once the probe has answered. Selkies unusable: the reason is shown, nothing else is tried.
@@ -1112,6 +1146,7 @@
                                  return { "selkies.usable": usable(), "companion.mapped": companionMapped(),
                                           "wm.openbox": !!(w.openbox && w.openbox.available), "wm.matchbox": !!(w.matchbox && w.matchbox.available) };
                              },
+                             installed: function () { return !!(probeInfo && probeInfo.installed); }, desktopRunning: desktopRunning, modeInfo: modeInfo, readStreamSettings: readStreamSettings,
                              companionWanted: companionWanted, listRows: listRows, shimsFor: shimsFor, shimsReport: shimsReport, setTimersOf: setTimersOf, timersFromMinutes: timersFromMinutes,
                              _state: function () { return ctl ? ctl.state() : null; } };
 })(window);

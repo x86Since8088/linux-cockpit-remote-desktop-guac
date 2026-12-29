@@ -509,6 +509,12 @@
                 // The frame reports its WebRTC connection's state (selkies/0027): fixed words only, never data. The page decides what a state means.
                 if (typeof m.state !== "string" || typeof m.ice !== "string" || !has(RTC_STATES, m.state) || !has(RTC_STATES, m.ice)) return bad("bad rtc state");
                 if (opts.onRtc) opts.onRtc(m.state, m.ice);
+            } else if (m.t === "settings") {
+                // The frame's answer to "settings-get" (selkies/0029, "Copy from the open desktop"): short [name, value] text pairs only.
+                if (typeof m.seq !== "number" || !Array.isArray(m.values) || m.values.length > 64 || !m.values.every(function (p) {
+                    return Array.isArray(p) && p.length === 2 && p.every(function (x) { return typeof x === "string" && x.length <= 64; });
+                })) return bad("bad settings");
+                if (opts.onSettings) opts.onSettings(m.seq, m.values);
             } else if (m.t === "close") {
                 if (streams[id]) streams[id].close();
             } else if (opts.onClip && (m.t === "clip-out" || m.t === "clip-need" || m.t === "clip-gesture")) {

@@ -104,8 +104,10 @@
     function applyClipboardDefault(scenario) {
         var cb = $("opt-clipboard");
         if (!cb || !scenario) return;
+        if (defaultsLayer) defaultsLayer.forget("clip");
         // edy-rdp:schema session-types -- the per-target default is declared in the schema; a remembered choice beats it
         cb.checked = clipboardAutoDefault(scenario, loadClipPrefs(), sessionForm ? sessionForm.defaultFor(scenario, "clipboard") : false);
+        applyDefaultsToForm();   // a saved Selkies default beats the remembered choice (selkies-defaults.js)
         syncPassthroughFlags();
     }
     function syncPassthroughFlags() {
@@ -1657,6 +1659,8 @@
     // edy-rdp:schema apps-page -- the profile's session fields (the same ones the Session window has) applied to that window's fields when an application is launched.
     function applyAppSession(sess) {
         sess = sess || {};
+        // what an application's profile says is a choice of this visit: the saved defaults do not overwrite it
+        [["clipboard", "clip"], ["hide_pause_after", "hp"]].forEach(function (p) { if (defaultsLayer && sess[p[0]] !== undefined) defaultsLayer.choose(p[1]); });
         [["resolution", "resolution", "value"], ["scale", "scale", "value"], ["opt-clipboard", "clipboard", "checked"], ["opt-audio", "audio", "checked"], ["opt-hidepause", "hide_pause_after", "value"]].forEach(function (f) {
             var e = $(f[0]);
             if (!e || sess[f[1]] === undefined) return;
@@ -1882,6 +1886,7 @@
         // modes entirely -- they never show tabs and enterConnectMode() only
         // runs on the plain page.
         var wantTab = hashParam("tab");
+        if (wantTab === "selkies") pendingTab = wantTab;     // shown once the Selkies probe says it is installed
         selectTab("tab-" + (TAB_NAMES.indexOf(wantTab) >= 0 ? wantTab : "connect"));
         // Seed the Update tab's badge on load -- a plain read of the cached
         // status, never a live GitHub call (see refreshUpdateBadge()) -- so an
@@ -3077,6 +3082,7 @@
         sessionForm.setFacts({ admin: isAdmin });
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.refresh($("target").value);   // sets the Selkies facts, then syncs the form
         else sessionForm.sync();
+        applyDefaultsToForm();
         if (seatSyncUi) seatSyncUi();   // pop-out: monitor picker follows the chosen target
     }
 
@@ -4236,12 +4242,110 @@
         });
     }
 
+    // ---- saved Selkies defaults (selkies-defaults.js, schema/selkies-defaults.json; docs/SELKIES.md "Saved defaults") ----------
+    // Precedence on the Session form: URL hash value > a choice made in this page visit > saved default > last-used > built-in.
+    var DEFAULT_CONTROLS = [        // the form fields a saved default can fill: hash/control key, schema name, element
+        { key: "comp", name: "companion", id: "opt-companion", check: true }, { key: "clip", name: "clipboard", id: "opt-clipboard", check: true },
+        { key: "openin", name: "open_in", id: "opt-openin" }, { key: "hp", name: "hide_pause_after", id: "opt-hidepause" },
+        { key: "cn", name: "connection", id: "opt-connection" }, { key: "tr", name: "transport", id: "opt-transport" },
+        { key: "keep", name: "keep", id: "opt-keep", check: true, timer: true }, { key: "tdisc", name: "tdisc", id: "t-disc", timer: true },
+        { key: "tinput", name: "tinput", id: "t-input", timer: true }, { key: "tlife", name: "tlife", id: "t-life", timer: true }
+    ];
+    var defaults = null;            // {own, store, state} once loaded; null = no Selkies defaults on this page
+    var defaultsLayer = null, defaultsUi = null, pendingTab = null;
+    function defaultControl(key) { return DEFAULT_CONTROLS.filter(function (c) { return c.key === key; })[0] || null; }
+    function savedControlValues() {
+        var out = {}, v = defaults ? defaults.state.values.session : {};
+        DEFAULT_CONTROLS.forEach(function (c) {
+            if (Object.prototype.hasOwnProperty.call(v, c.name)) out[c.key] = c.check ? (v[c.name] ? "1" : "0") : String(v[c.name]);
+        });
+        return out;
+    }
+    // Put the saved defaults on the form while it describes a Selkies desktop (and take them back when it does not).
+    // Nothing is touched while a session is live; `starting` is selkies-ui asking during its own connect.
+    var applyingDefaults = false;
+    function applyDefaultsToForm(starting) {
+        if (!defaults || !defaultsLayer || applyingDefaults) return;
+        var sk = window.GuacSelkiesUI;
+        if (!sk || (!starting && (client || selkiesActive()))) return;
+        var on = !!(sk.usable && sk.usable()) && $("target").value === "isolated" && !!$("streaming") && $("streaming").value === "selkies";
+        var saved = savedControlValues();
+        var form = DEFAULT_CONTROLS.filter(function (c) { return !c.timer; }).map(function (c) { return c.key; });
+        var timers = DEFAULT_CONTROLS.filter(function (c) { return c.timer; }).map(function (c) { return c.key; });
+        applyingDefaults = true;
+        defaultsLayer.apply(saved, on, form);
+        defaultsLayer.apply(saved, on && !(sk.desktopRunning && sk.desktopRunning()), timers);
+        applyingDefaults = false;
+        if ($("target").value) sk.refresh($("target").value);     // notes, the companion's set-up box and the timers follow the values
+        syncPassthroughFlags();
+    }
+    function createDefaultsLayer() {
+        return window.GuacSelkiesDefaults.createLayer({
+            get: function (key) { var c = defaultControl(key), e = $(c.id); return c.check ? (e.checked ? "1" : "0") : e.value; },
+            set: function (key, v) { var c = defaultControl(key), e = $(c.id); if (c.check) e.checked = v === "1"; else e.value = v; },
+            can: function (key, v) {
+                var c = defaultControl(key), e = $(c.id);
+                if (!e) return false;
+                if (!e.options) return true;
+                return Array.prototype.some.call(e.options, function (o) { return o.value === v && !o.disabled; });
+            }
+        });
+    }
+    // The file and its schema. Never rejects and never holds the page up for long: no defaults is a normal answer.
+    function loadDefaults() {
+        var D = window.GuacSelkiesDefaults;
+        if (!D || typeof cockpit === "undefined" || !cockpit.file || !cockpit.user) return Promise.resolve(null);
+        var work = window.GuacSessionForm.loadAll(["schema/selkies-defaults.json", "schema/session-types.json"]).then(function (r) {
+            var own = r["edy-rdp:schema:selkies-defaults"], session = r["edy-rdp:schema:session-types"];
+            var store = D.createStore(cockpit, own, session);
+            return store.load().then(function (state) { return { own: own, session: session, store: store, state: state }; });
+        });
+        var late = new Promise(function (ok) { setTimeout(function () { ok(null); }, 4000); });
+        return Promise.race([work, late]).catch(function () { return null; });
+    }
+    function setupDefaults() {
+        if (!defaults) return;
+        defaultsLayer = createDefaultsLayer();
+        DEFAULT_CONTROLS.forEach(function (c) {
+            var el = $(c.id); if (!el) return;
+            var v = hashParam(c.key);
+            if (v !== null && !c.timer) defaultsLayer.fromUrl(c.key, v);
+            ["change", "input"].forEach(function (t) { el.addEventListener(t, function (ev) { if (ev.isTrusted) defaultsLayer.choose(c.key); }); });
+        });
+    }
+    function mountDefaults() {
+        var root = $("selkies-defaults-root"), sk = window.GuacSelkiesUI;
+        if (defaultsUi) { defaultsUi.shown(); return; }
+        if (!defaults) { root.textContent = "The saved defaults could not be loaded. Reload the page to try again."; return; }
+        defaultsUi = window.GuacSelkiesDefaults.mount({
+            root: root, own: defaults.own, session: defaults.session, store: defaults.store, state: defaults.state,
+            confirm: function (t) { return window.confirm(t); },
+            modeInfo: function () { return sk && sk.modeInfo ? sk.modeInfo() : null; },
+            copy: function () { return sk && sk.readStreamSettings ? sk.readStreamSettings() : null; },
+            onSaved: function (values) { defaults.state = Object.assign({}, defaults.state, { values: values }); applyDefaultsToForm(); saveControls(); }
+        });
+    }
+    function showSelkiesTab() {          // the tab exists only where Selkies is installed (the probe answers that)
+        var sk = window.GuacSelkiesUI, t = $("tab-selkies");
+        if (!t) return;
+        t.hidden = !(sk && sk.installed && sk.installed());
+        if (!t.hidden && pendingTab === "selkies") selectTab("tab-selkies");
+        pendingTab = null;
+    }
+
     // Tab names as they appear in the URL hash (?tab=connect etc.) -- the main
     // page only; pop-outs never show tabs at all (html.monitor .tabs is
     // display:none), so this never runs there.
-    var TAB_NAMES = ["connect", "apps", "sessions", "deskui", "deps", "update", "selftests", "architecture"];
+    var TAB_NAMES = ["connect", "apps", "sessions", "selkies", "deskui", "deps", "update", "selftests", "architecture"];
     function selectTab(id) {
         var name = id.replace(/^tab-/, "");
+        if (name === "selkies" && $("tab-selkies") && $("tab-selkies").hidden) { name = "connect"; id = "tab-connect"; }
+        var sd = $("panel-selkies");
+        if (name !== "selkies" && sd && !sd.hidden && defaultsUi && defaultsUi.dirty()) {          // unsaved changes: ask before leaving
+            if (!window.confirm("The Selkies defaults have unsaved changes. Leave the tab and drop them?")) return;
+            defaultsUi.discard();
+        }
+        if (name === "selkies") mountDefaults();
         TAB_NAMES.forEach(function (n) {
             var t = $("tab-" + n), pan = $("panel-" + n);
             if (!t || !pan) return;
@@ -4363,6 +4467,7 @@
     // via writeHash() -- no reload, no history spam, but the Cockpit shell
     // DOES see it (see writeHash's comment) -- and snapshot to localStorage.
     function saveControls() {
+        if (applyingDefaults) return;
         var keep = [], controlKeys = URL_CONTROLS.map(function (c) { return c.key; }), vals = {};
         _hashSegments().forEach(function (seg) {
             if (controlKeys.indexOf(_segKey(seg)) < 0) keep.push(seg);   // keep mode token(s)
@@ -4370,7 +4475,9 @@
         URL_CONTROLS.forEach(function (c) {
             var v = _controlValue(c); if (v === null) return;
             v = hashControlValue(c.key, v, controlHold, !!POPOUT_APP);
-            vals[c.key] = v;
+            vals[c.key] = defaultsLayer && defaultControl(c.key) ? defaultsLayer.lastUsed(c.key, v) : v;
+            // a field a saved default can fill goes into the hash only when a link set it or the user chose it, so a reload shows the default
+            if (defaultsLayer && c.key in savedControlValues() && !defaultsLayer.explicit(c.key)) return;
             keep.push(c.key + "=" + encodeURIComponent(v));
         });
         writeHash("#" + keep.join("&"));
@@ -4391,13 +4498,17 @@
             $("streaming").dispatchEvent(new Event("change"));   // selkies-ui remembers the engine per target; saveControls writes it
             refreshUi();
         }
+        applyDefaultsToForm();
         saveControls();
+        showSelkiesTab();
     }
 
     var sessionForm = null;   // the Session form engine (sessionform.js + schema/session-types.json), created before the page starts
     function startPage() {
         $("tab-connect").addEventListener("click", function () { selectTab("tab-connect"); });
         $("tab-apps").addEventListener("click", function () { selectTab("tab-apps"); });
+        $("tab-selkies").addEventListener("click", function () { pendingTab = null; selectTab("tab-selkies"); });
+        window.addEventListener("beforeunload", function (ev) { if (defaultsUi && defaultsUi.dirty()) { ev.preventDefault(); ev.returnValue = ""; } });
         $("tab-sessions").addEventListener("click", function () { selectTab("tab-sessions"); });
         $("tab-deskui").addEventListener("click", function () { selectTab("tab-deskui"); });
         $("tab-deps").addEventListener("click", function () { selectTab("tab-deps"); });
@@ -4433,6 +4544,7 @@
         controlHold = {};
         ["target", "stream"].forEach(function (k) { var v = hashParam(k); if (v !== null) controlHold[k] = v; });
         loadControls();   // restore persisted toggles/selectors BEFORE any auto-connect
+        setupDefaults();  // saved Selkies defaults: listeners first, so a user's change is known before the form reacts to it
         applyClipboardDefault($("target").value);   // per-scenario Clipboard default beats the generic restored value (I76)
         // Session, Streaming, Sign in and the companion toggle drive the other fields: the form reports each change
         sessionForm.bind(function () { refreshUi(); });
@@ -4441,6 +4553,7 @@
         trackClipboardPermission();
         $("go").addEventListener("click", function () {
             unlockMediaFromGesture();
+            applyDefaultsToForm();
             // Session field "Open in: Pop-out window" for a Selkies desktop: Connect opens the desktop pop-out (the existing one: it
             // asks for the session first) instead of connecting in this page. window.open runs here, inside the click.
             if (desktopPopoutClick()) return;
@@ -4545,7 +4658,14 @@
         if (window.GuacSelkiesUI) window.GuacSelkiesUI.init({
             $: $, setStatus: setStatus, form: sessionForm,
             capture: { toast: showToast, locked: captureLocked, captured: function () { showToast(CAPTURE_TEXT); }, keyLock: kbLockEscape, keyUnlock: kbUnlock, esc: escValues, CLICK_TEXT: CAPTURE_CLICK_TEXT },
-            setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); },
+            setBusy: function (b) { setConnButtons(b ? "busy" : "idle"); if (!b) applyDefaultsToForm(); },
+            streamDefaults: function () { return defaults ? window.GuacSelkiesDefaults.seeds(defaults.own, defaults.state.values.stream) : []; },
+            timerDefaults: function () {
+                var v = defaults ? defaults.state.values.session : {};
+                return ["keep", "tdisc", "tinput", "tlife"].some(function (k) { return Object.prototype.hasOwnProperty.call(v, k); });
+            },
+            applyDefaults: applyDefaultsToForm,
+            onProbe: function () { showSelkiesTab(); applyDefaultsToForm(); },     // releaseControlHold rewrites the hash
             idleToast: showActionToast,
             popoutApp: function () { return POPOUT_APP; },
             clipboardOn: function () { var e = $("opt-clipboard"); return !e || e.checked; },                                                  // the session's Clipboard setting (#opt-clipboard / URL clip=): off = no clipboard bridge either way
@@ -4597,7 +4717,11 @@
     // The Session form is data: fetch schema/session-types.json (same origin, like the Selkies client files) before
     // the page starts. Without it the form keeps index.html's defaults and says so; nothing is connected for it.
     document.addEventListener("DOMContentLoaded", function () {
-        window.GuacSessionForm.load("schema/session-types.json").then(function (form) { sessionForm = form; startPage(); }, function (e) {
+        var saved = loadDefaults();
+        window.GuacSessionForm.load("schema/session-types.json").then(function (form) {
+            sessionForm = form;
+            return saved.then(function (d) { defaults = d; startPage(); });
+        }, function (e) {
             sessionForm = { setFacts: function () {}, sync: function () { return null; }, bind: function () {}, last: function () { return null; },
                             defaultFor: function () { return false; }, fieldState: function () { return { applies: false }; } };
             startPage();

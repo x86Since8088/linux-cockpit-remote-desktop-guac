@@ -1,3 +1,11 @@
+## 1.27.0.20261229 - 2026-12-29
+
+### Added
+- **A "Selkies" tab for saved default settings** (docs/SELKIES.md, "Saved defaults"), shown where Selkies is installed. "When a desktop starts" (open in, pause when hidden, clipboard, connection, transport, companion account, Keep Running and the three timers) fills the Session window; "Picture and stream" (encoder, frame rate, rate control, bitrate, quality, colour, CPU encoding, JPEG, sound bitrate, resolution, scaling, HiDPI) is written to the Selkies client's storage before it starts, in the page and in pop-outs. "Copy from the open desktop" fills the second group from the running client.
+- Stored per Linux user in `~/.config/edy-rdp/selkies-defaults.json` (folder 0700, file 0600, written as the user, never as root), schema `schema/selkies-defaults.json`; read as untrusted input; a second browser's save is detected.
+- Precedence: a value in the URL, then a choice made during this page visit, then the saved default, then the last-used value, then the built-in.
+- Upstream adapter record `selkies/0029`. With no defaults saved nothing changes.
+
 ## 1.26.2.20261229 - 2026-12-29
 
 ### Fixed (WebRTC transport, robustness)
