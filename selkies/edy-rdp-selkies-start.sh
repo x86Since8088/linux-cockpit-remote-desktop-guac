@@ -107,7 +107,9 @@ case "$phase" in
     uid_policy "$uid" || exit 2
     audio="${EDY_RDP_SELKIES_AUDIO:-on}"                       # strict, before anything is written
     wm=selkies
-    if [[ -n "$app" ]]; then audio="${4:-$audio}"; wm="${5:-selkies}"; fi
+    connection="${3:-adaptive}"                                # the desktop's Connection profile (prepare <uid> <connection>)
+    if [[ -n "$app" ]]; then audio="${4:-$audio}"; wm="${5:-selkies}"; connection="${6:-adaptive}"; fi
+    [[ "$connection" == adaptive || "$connection" == lan ]] || { echo "bad connection profile (adaptive|lan)" >&2; exit 2; }
     [[ "$audio" == on || "$audio" == off ]] || { echo "bad EDY_RDP_SELKIES_AUDIO (on|off)" >&2; exit 2; }
     [[ "$wm" == selkies || "$wm" == openbox || "$wm" == matchbox ]] || { echo "bad window manager" >&2; exit 2; }
     umask 077
@@ -137,7 +139,7 @@ case "$phase" in
     [[ "$bin" =~ ^/[A-Za-z0-9_./+-]+$ ]] || { echo "bad EDY_RDP_SELKIES_BIN" >&2; exit 2; }
     [[ "$sess" =~ ^[A-Za-z0-9_./\ -]+$ ]] || { echo "bad EDY_RDP_SELKIES_SESSION" >&2; exit 2; }
     tmp="$(mktemp -p "$SECRET_DIR" ".env.XXXXXX")"
-    printf 'EDY_RDP_SELKIES_BIN="%s"\nEDY_RDP_SELKIES_SESSION="%s"\nEDY_RDP_SELKIES_AUDIO="%s"\n' "$bin" "$sess" "$audio" > "$tmp"
+    printf 'EDY_RDP_SELKIES_BIN="%s"\nEDY_RDP_SELKIES_SESSION="%s"\nEDY_RDP_SELKIES_AUDIO="%s"\nEDY_RDP_SELKIES_CONNECTION="%s"\n' "$bin" "$sess" "$audio" "$connection" > "$tmp"
     [[ -z "$app" ]] || printf 'EDY_RDP_SELKIES_APP_WM="%s"\n' "$wm" >> "$tmp"
     chown root:root -- "$tmp"; chmod 0644 -- "$tmp"
     mv -f -- "$tmp" "$envfile"
@@ -191,6 +193,8 @@ case "$phase" in
     AUDIO="${EDY_RDP_SELKIES_AUDIO:-on}"
     [[ "$SESSION" =~ ^[A-Za-z0-9_./\ -]+$ ]] || { echo "bad EDY_RDP_SELKIES_SESSION" >&2; exit 2; }
     [[ "$AUDIO" == on || "$AUDIO" == off ]] || { echo "bad EDY_RDP_SELKIES_AUDIO (on|off)" >&2; exit 2; }
+    CONNECTION="${EDY_RDP_SELKIES_CONNECTION:-adaptive}"
+    [[ "$CONNECTION" == adaptive || "$CONNECTION" == lan ]] || { echo "bad EDY_RDP_SELKIES_CONNECTION (adaptive|lan)" >&2; exit 2; }
     [[ -x "$BIN" ]] || { echo "selkies not installed ($BIN)" >&2; exit 3; }
     [[ -r "$pwfile" ]] || { echo "password file missing" >&2; exit 3; }
     [[ -z "$app" || -r "$appfile" ]] || { echo "application profile missing" >&2; exit 3; }
@@ -265,6 +269,11 @@ case "$phase" in
             fi
         fi
     fi
+    # Connection profile (docs/SELKIES.md, "Connection profile"). adaptive adds nothing: Selkies' own congestion control. lan holds a fixed
+    # rate: --congestion-control=false keeps the chosen bitrate whatever the path carries; --video-bitrate=12000,1000-50000 is "initial,min-max"
+    # in kbps (12 Mbit/s to begin with, the sidebar slider 1 to 50 Mbit/s). A fixed list, never built from input.
+    conn_args=()
+    if [[ "$CONNECTION" == lan ]]; then conn_args=(--congestion-control=false --video-bitrate=12000,1000-50000); fi
     # upstream-patch: selkies/0020, selkies/0022
     exec "$BIN" session --host "${sess[@]}" \
       --mode=websockets --enable-dual-mode=false \
@@ -272,7 +281,7 @@ case "$phase" in
       --unix-socket="$sock" \
       --enable-basic-auth=true --basic-auth-user=edy --basic-auth-password-file="$pwfile" \
       --enable-resize=true --enable-clipboard=true \
-      "${audio_args[@]}" --microphone-enabled=false \
+      "${audio_args[@]}" "${conn_args[@]}" --microphone-enabled=false \
       --webcam-enabled=false --gamepad-enabled=false --uinput-gamepad=false --publish-input-devices=false \
       --printing-enabled=false --file-transfers=none \
       --command-enabled=false \

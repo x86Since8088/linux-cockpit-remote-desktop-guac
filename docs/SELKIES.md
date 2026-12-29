@@ -627,6 +627,40 @@ The server can be a throwaway `selkies session --host --session "sleep 3000" ...
 Limits: visibility is simulated (`document.hidden` + a `visibilitychange` event in the frame; a headless page cannot be hidden), headless Chromium
 refuses a real wake lock ("permission request denied") although the policy now allows it, and the harness serves plain http, not Cockpit.
 
+## Poor connection, rate cuts and the Connection profile (1.25.5)
+
+Selkies' own **congestion control** (`--congestion-control`, default on) steers the video rate of a WebSocket display. It reads the queue a
+display's frame round trip shows past the path's own and its jitter, and the frames the page reports lost or left out. When it decides the path
+is short it sends the page `CC_RATE <kbps>` and `CONNECTION poor` (the client's "Poor connection" banner) and cuts the encoder's rate. The
+server log (`journalctl --user -u edy-rdp-selkies`) names each cut: `Congestion control[primary]: video bitrate 8000 -> 471 kbps (round trip 5 ms
+over a 5 ms floor, 863 kbps delivered ...)`. A round trip at its floor with a low "delivered" figure is a stall or loss burst (typically Wi-Fi: a
+TCP connection in retransmit with `cwnd` 1-2), not a queue.
+
+**A cut rate is remembered per page for a day.** Selkies keeps the rate a page's display held for 10 s and starts that page's next stream
+there, "for a day or until the user sets a bitrate": a bad minute on Wi-Fi can leave the next sessions starting low. **Setting a bitrate in the
+sidebar (Video Settings) resets it.** A restarted server starts the page at the remembered rate too.
+
+### Session field `connection`
+
+`schema/session-types.json` (`properties.connection`, `x-fields.connection`, element `opt-connection` in `index.html`, URL control `cn=`).
+Visible only for the Isolated desktop with Selkies. Values:
+
+| Value | Selkies flags added | Use |
+|---|---|---|
+| `adaptive` (default) | none: today's behaviour | the internet, a shared or narrow link |
+| `lan` | `--congestion-control=false --video-bitrate=12000,1000-50000` | wired or good Wi-Fi, where the cuts and the banner are false alarms |
+
+`--congestion-control=false` "holds the chosen bitrate whatever the path carries, so a path slower than it lags or drops frames" (Selkies `--help`).
+`--video-bitrate` is `initial,min-max` in kbps: 12 Mbit/s to begin with (above the 8 Mbit/s the same Wi-Fi was seen to carry, so full-screen
+motion is not starved, yet far below a gigabit LAN) and a sidebar range of 1 to 50 Mbit/s so a slider slip cannot ask for 1 Gbit/s over Wi-Fi.
+Selkies' own back-pressure (a client more than a few frames behind has frames skipped) still protects a slow link; only the rate steering is off.
+
+The profile is applied **when the desktop starts**: the page sends `connection` with the `start` request, the root broker allow-lists it
+(`adaptive` or `lan`, anything else is `invalid / bad-connection`), hands it to `edy-rdp-selkies-start prepare <uid> <connection>` (validated again,
+written to the root-owned `<uid>.env`), and `run` maps it to the fixed flag list above. No page value ever reaches a command line. A desktop that
+is already running keeps the profile it started with until it is ended (**End session**) and started again. Applications (`run-app`) are not
+changed in 1.25.5 and always run adaptive.
+
 ## Pop-out clipboard (1.24.0)
 
 Scope: **pop-out windows only** (the in-page view has no clipboard bridge). Text both ways between the browser and the Selkies session.

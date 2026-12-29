@@ -791,6 +791,7 @@
             }
             ctl.setTimers(tr.timers);
         }
+        ctl.setConnection(env.connection ? env.connection() : null);     // the Connection profile: read when the desktop is started
         reconnectLeft = watcher ? watcher.takeLeft(companionWanted(tgt) ? "companion" : "login") : null;
         intentional = false; isActive = true; tries = 0; superseded = false;
         var dlg = global.document && global.document.getElementById("sessioncard");   // get the Session modal out of the way

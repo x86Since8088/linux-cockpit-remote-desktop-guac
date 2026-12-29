@@ -153,6 +153,8 @@
         function setTimersOf(publicHandle, timers) { return rpc({ op: "set-timers", public: publicHandle, timers: timers }, 15000); }
         var startTimers = null;      // sent with the next `start` (seconds + keep), then forgotten
         function setTimers(t) { startTimers = t || null; }
+        var startConnection = null;  // the Session window's Connection profile ("adaptive" | "lan"), sent with every desktop `start`; the broker allow-lists it
+        function setConnection(c) { startConnection = c === "lan" || c === "adaptive" ? c : null; }
         // The companion account (the broker acts only on the caller's own): status, set up (a few seconds), turn off.
         function companionStatus() { return rpc({ op: "companion-status" }, 15000); }
         function companionEnable() { return rpc({ op: "companion-enable" }, 120000); }
@@ -189,6 +191,7 @@
             // (an old link) it asks for the running session of that application. Never starts anything.
             if (app && app.resume) req = app.sid ? { op: "resume", mode: mode, app: app.resume, public: app.sid } : { op: "resume", mode: mode, app: app.resume };
             else if (app) { req.mode = mode; if (app.app) req.app = app.app; else req.catalog = app.catalog; }
+            if (startConnection && !app && req.op === "start") req.connection = startConnection;
             if (startTimers && !app) { req.timers = startTimers; startTimers = null; }
             return rpc(req, 90000).then(function (r) {
                 if (!r || !r.ok) {
@@ -341,7 +344,7 @@
                 return true;
             }, function () { return false; });
         }
-        return { probe: probe, list: list, shims: shims, shimsReport: shimsReport, stopPublic: stopPublic, setTimersOf: setTimersOf, appOp: appOp, setTimers: setTimers, companionStatus: companionStatus, companionEnable: companionEnable,
+        return { probe: probe, list: list, shims: shims, shimsReport: shimsReport, stopPublic: stopPublic, setTimersOf: setTimersOf, appOp: appOp, setTimers: setTimers, setConnection: setConnection, companionStatus: companionStatus, companionEnable: companionEnable,
                  companionDisable: companionDisable, setMode: setMode, setApp: setApp, begin: begin, refresh: refresh, openStream: openStream,
                  release: release, end: end, state: state, takeBack: takeBack, sessionGone: sessionGone };
     }
