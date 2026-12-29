@@ -751,7 +751,7 @@ browser --UDP--> 192.168.2.14:349xx --edy-rdp-webrtc-fwd (unprivileged)--> 10.25
 * **What may open a flow** (`webrtc/edy_rdp_webrtc.py`, `webrtc/edy_rdp_webrtc_fwd.py`): a datagram from a source with no flow is dropped
   silently unless it is a strictly parsed STUN Binding request whose USERNAME names an ICE ufrag registered for that port, whose
   MESSAGE-INTEGRITY verifies with that session's ICE password, from the one client IP registered for the port, with a transaction id not
-  already accepted from another source. Then the source address:port is mapped; a client that moves must pass the check again. Nothing is
+  already seen from another source. Then the source address:port is mapped; a client that moves must pass the check again. Nothing is
   ever sent to an unverified source (no reflection, no amplification). Flows, sessions and unverified datagrams are bounded.
 * **Who registers.** Only the root broker, over `/run/edy-rdp-webrtc/ctl.sock` (0600; `SO_PEERCRED` uid 0 is checked as well). The ufrag and
   password come from the SDP the broker itself relays; the port is the one the broker gave the session; the target is a constant. A user
@@ -773,12 +773,22 @@ browser --UDP--> 192.168.2.14:349xx --edy-rdp-webrtc-fwd (unprivileged)--> 10.25
 * **Test it** without touching the host: `python3 -m unittest tests/webrtc_test.py` and `bash tests/webrtc_nft_test.sh` (private
   network namespace; real `ip` and `nft` there).
 
-### Forwarder budgets and what remains (1.26.0 review)
-A datagram from a source with no flow is dropped on its source address first (only the registered client IP gets any further), then costs one token of
-its own source address:port bucket (20/s, burst 40) and one of a per-port ceiling (1000/s). Another host's flood therefore never touches the client's
-budget. **Remaining:** a host on the same network segment that sees the ufrag (it is in the clear in every ICE check) and spoofs the client's IP from
-many source ports can use up the per-port ceiling and delay NEW checks; flows already mapped, and the browser's repeated checks once the flood ends,
-are unaffected, and `status` shows `drop_ratelimit`. A full flow table evicts the oldest flow quiet for 2 s instead of refusing the newcomer.
+### Forwarder budgets and what remains (1.26.0 review, 1.26.2)
+A datagram from any source IP but the registered client's is dropped first and costs nothing. What claims the client's IP has its MESSAGE-INTEGRITY
+**verified before any budget is charged**, so forged packets can never use up what a genuine check needs, not even from the client's own address:port.
+A failure is only counted and dropped; past its budget (20/s, burst 40 per source address:port, and 1000/s per port over unmapped sources) it is
+counted as `drop_ratelimit`. Verified STUN on a known flow has its own limit (200/s, burst 400: a captured check sent over and over), and non-STUN
+traffic keeps the 4000/s flood guard. A success response names no key, so while a source is over its failure budget only the flow's last good client
+password and the newest one are tried. **Cost and what remains:** verification is one parse and one HMAC per datagram on one thread. Measured on
+loopback (46-thread host) with forged checks from the flow's own address:port: about 11 % of one core at 5,000/s and 50 to 65 % at 30,000/s (the
+receive path alone accounts for most of it), with every genuine check answered. A larger flood than one core can receive drops datagrams in the
+socket buffer, genuine ones included. A full flow table evicts the oldest flow quiet for 2 s instead of refusing the newcomer.
+
+**Replay.** The transaction id of EVERY verified check is remembered per session, not only the one that opened a flow, in a 256 KiB salted Bloom
+filter (4 MiB for all 16 sessions). It never forgets while the registration's port lives, so a captured check cannot open a flow from another
+source port; a retransmission from the same source, a client that moved (its new check has a new id) and a reconnect are unaffected. A false
+positive (about 0.3 % after a day at one check a second) refuses one check as a flow opener, and the browser's next one succeeds. The memory is the
+forwarder's: after the forwarder restarts, or the port is released, it starts empty.
 
 ### The relay filters by metadata before Selkies sees anything (1.26.0 owner requirement)
 Every datagram the forwarder receives meets these checks in this order, cheapest first; each drop has its own counter in `status` (`edy-rdp-webrtc-fwd` control op, per
@@ -786,14 +796,15 @@ port, no password, no ufrag, no client address) and **no dropped datagram is eve
 1. **the port has a live registration** (`drop_no_registration`);
 2. **the source IP is the registered client** (`drop_wrong_client`): costs nothing, spends no budget, and every rate limit below comes after it;
 3. **a known flow** (source IP and port): the first byte must be a WebRTC class (RFC 7983: STUN 0-3, DTLS 20-63, RTP/RTCP 128-191) with the class's minimum length and at
-   most 2048 bytes (`drop_not_webrtc`: ZRTP, TURN channel data, QUIC and anything else; `drop_bad_length`; `drop_oversize`); a per-source flood guard (4000/s) applies here;
+   most 2048 bytes (`drop_not_webrtc`: ZRTP, TURN channel data, QUIC and anything else; `drop_bad_length`; `drop_oversize`); a per-source flood guard (4000/s) applies to
+   everything but STUN;
 4. **STUN on a known flow** must be a well-formed Binding request with this session's ufrag and a valid MESSAGE-INTEGRITY (the browser's ICE and consent checks), verified like
-   the first one, rate limited per source (`drops{<reason>}`: `bad-mi`, `unknown-ufrag`, ...). Any other STUN class (responses, errors, indications) is dropped and counted
-   by type only (`drop_stun_class`, `stun_other{"0x0101": n}`). **Measured against a live session: Selkies does send checks of its own, and the browser answers each with a
+   the first one, verified first and limited after (`drops{<reason>}`: `bad-mi`, `unknown-ufrag`, ...). Any other STUN class (responses, errors, indications) is dropped and
+   counted by type only (`drop_stun_class`, `stun_other{"0x0101": n}`; 8 types by name per port, the rest as `other`). **Measured against a live session: Selkies does send checks of its own, and the browser answers each with a
    Binding success response (0x0101) that has no USERNAME and is signed with the browser's OWN ice-pwd; dropping those killed the connection after ~40 s.** They are therefore
    handled: the broker relays the browser's SDP answer, takes its ice-pwd and registers it with the forwarder (`cpwd`), and a response on a known flow must carry a valid
    MESSAGE-INTEGRITY keyed with it (`drops{response-bad-mi}` otherwise; with no client password known they are counted as `drop_stun_class`);
-5. **an unknown flow** is opened only by a valid signed Binding request (per-source budget, replay check, flow cap with eviction).
+5. **an unknown flow** is opened only by a valid signed Binding request (replay check, flow cap with eviction; failures have a per-source budget).
 Only what passes reaches Selkies.
 
 ### Accepted risk: other local accounts (owner decision)
@@ -841,6 +852,12 @@ When Selkies' offer (an SDP) passes through the relay, its ICE ufrag and passwor
 browser, after the caller, client address and listen address are checked again; a refusal closes the stream (audit line `event=webrtc result=refused
 reason=...`, never the password or an address). A desktop that ends tells the forwarder to forget its port; a desktop started before a broker
 restart is adopted from its `<uid>.env`, which is the single source of truth.
+
+**Renewal and restarts.** A registration lives one hour and the broker renews it at a third of that while the session lives; a registration the
+forwarder lost (it restarted) is made again from the ICE credentials the broker keeps in memory. Those credentials are never written to disk, so
+**after a broker restart** an adopted desktop is renewed by its port alone (the forwarder still has the credentials and the client address). If the
+forwarder lost it as well (both restarted, or the broker was down until it expired), media stops until the page reconnects (**Connect**, or a reload
+of the desktop window): the new signalling stream carries a new offer, which registers the desktop again. Nothing in the desktop is closed.
 
 ### If WebRTC does not connect: the fallback, and nothing is killed
 The sandboxed frame reports its connection state (shell adapter `selkies/0027`). The page waits 8 s from the signalling stream opening; on "failed", on

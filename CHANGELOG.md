@@ -6,6 +6,17 @@
 - Precedence: a value in the URL, then a choice made during this page visit, then the saved default, then the last-used value, then the built-in.
 - Upstream adapter record `selkies/0029`. With no defaults saved nothing changes.
 
+## 1.26.2.20261229 - 2026-12-29
+
+### Fixed (WebRTC transport, robustness)
+- **Forged packets no longer starve consent checks.** All flows of a session shared one 20/s STUN budget charged before the signature check. MESSAGE-INTEGRITY is now verified first; only failures are budgeted, verified STUN and media have separate limits.
+- **Replay of a later consent check** from another source port opened a second flow (only a flow's first transaction id was remembered). Every verified check is now remembered in a 256 KiB Bloom filter per session.
+- **`status` stays under the broker's 64 KiB limit:** unexpected STUN types are counted by name up to 8 per port, then as `other`.
+- **A desktop that ends while it is being registered or renewed** is no longer (re)registered; the broker rechecks under the forwarder lock and releases.
+- **Desktops adopted after a broker restart are renewed** (by port; no credential is stored on disk). If the forwarder lost the registration too, reconnecting the page restores it (docs/SELKIES.md).
+- **Switching to WebSocket restarts the no-input clock**, so a sweep during the switch cannot end the desktop.
+- **`deploy.sh --with-webrtc`** checks `EDY_RDP_WEBRTC_LISTEN_ADDRS` / `_CLIENT_NETS` in pre-flight, before anything changes. A failure while enabling no longer skips the firewall refresh and the later steps; the deploy finishes them and then reports `DEPLOY FAILED`.
+
 ## 1.26.1.20261229 - 2026-12-29
 
 ### Fixed

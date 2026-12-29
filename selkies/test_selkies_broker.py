@@ -834,7 +834,9 @@ class ConnectionProfile(unittest.TestCase):
         c = B.Config.from_env({})
         c.web_dir = tempfile.mkdtemp(); open(os.path.join(c.web_dir, "VERSION"), "w").write("2.3.0\n")
         c.uid_min, c.uid_max, c.getpwuid = 1, 2 ** 31, fake_pw
-        return B.Broker(c, sysd=Sd(), secret=b"s" * 32, audit_fn=lambda l: None)
+        b = B.Broker(c, sysd=Sd(), secret=b"s" * 32, audit_fn=lambda l: None)
+        b._wait_ready = lambda uid, app=None: True        # as make(): there is no Selkies socket to wait for on a test host
+        return b
 
     def test_the_allow_list_is_exactly_adaptive_and_lan(self):
         self.assertEqual(B.CONNECTIONS, ("adaptive", "lan"))
@@ -4018,6 +4020,125 @@ class WebRtcReview(unittest.TestCase):
     def _async(fn):
         async def co(): return fn()
         return co()
+
+    # -- a desktop that ends while its registration is being made (or renewed) is not registered -------------------------------------
+    def registrations_after_end(self, end_at, act):
+        """Run `act` with the forwarder recorded; `end_at` (an op name, or "mux") is the moment the desktop ends. Returns the ops in order."""
+        ops = []
+        def end():
+            with self.b._lock:
+                for s in list(self.b.sessions.values()):
+                    self.b._end_locked(s, "stopped")
+            self.pl.bound.clear()                             # its Selkies is gone, so the release does not wait for the socket
+            time.sleep(0.1)                                   # the release thread gets every chance to run first
+        def ctl(obj, **kw):
+            ops.append(obj["op"])
+            if obj["op"] == end_at:
+                end_at_done.append(1)
+                end()
+            return {"ok": True, "sessions": {}}
+        end_at_done = []
+        self.pl.ctl = ctl
+        if end_at == "mux":                                   # the last of the checks before the forwarder is asked
+            orig = self.pl.internal_sockets
+            def sockets(port):
+                out = orig(port)
+                end()
+                self.pl.internal_sockets = lambda p: []
+                return out
+            self.pl.internal_sockets = sockets
+        act()
+        time.sleep(0.5)
+        return ops
+
+    def test_a_desktop_that_ended_during_the_checks_is_not_registered(self):
+        st = self.stream(self.start()); self.pl.bound[next(iter(self.b.sessions.values())).wr_port] = [ME]
+        out = []
+        ops = self.registrations_after_end("mux", lambda: out.append(self.b.webrtc_register(st, self.offer)))
+        self.assertEqual((out, ops), ([False], ["release"]))
+        self.assertEqual(self.b._wr_creds, {})
+
+    def test_a_desktop_that_ends_while_registering_is_unregistered(self):
+        st = self.stream(self.start())
+        out = []
+        ops = self.registrations_after_end("register", lambda: out.append(self.b.webrtc_register(st, self.offer)))
+        self.assertEqual(out, [False])
+        self.assertEqual(ops[-1], "release", ops)
+        self.assertEqual((self.b._wr_creds, self.b._wr_due), ({}, {}))
+
+    def test_upkeep_does_not_bring_back_a_desktop_that_ended_meanwhile(self):
+        st = self.stream(self.start()); self.assertTrue(self.b.webrtc_register(st, self.offer))
+        self.clock.t += 11                                    # the forwarder "restarted": status knows no port
+        ops = self.registrations_after_end("status", self.b._wr_maintain)
+        self.assertNotIn("register", ops, ops)
+        self.assertEqual(self.b._wr_due, {})
+
+    def test_upkeep_takes_back_a_registration_the_end_overtook(self):
+        st = self.stream(self.start()); self.assertTrue(self.b.webrtc_register(st, self.offer))
+        self.clock.t += 11
+        ops = self.registrations_after_end("register", self.b._wr_maintain)
+        self.assertEqual(ops[-1], "release", ops)
+        self.assertEqual(self.b._wr_due, {})
+
+    # -- after a broker restart ------------------------------------------------------------------------------------------------------
+    def restarted(self):
+        """The running desktop adopted by a broker that knows no credentials (what restore() does)."""
+        self.stream(self.start())
+        old = next(iter(self.b.sessions.values()))
+        self.b._wr_creds.clear(); self.b._wr_due.clear(); self.b._wr_cpwd.clear(); self.b.streams.clear()
+        self.b._adopt_transport(old)
+        self.assertIsNone(old.wr_client)
+        self.pl.calls.clear()
+        return old
+
+    def test_an_adopted_desktops_registration_is_renewed_by_port_alone(self):
+        sess = self.restarted()
+        self.clock.t += 11
+        self.pl.reply = {"ok": True, "sessions": {str(sess.wr_port): {}}}
+        self.b._wr_maintain()
+        self.assertIn({"op": "renew", "port": sess.wr_port, "ttl": 3600.0}, self.pl.calls)
+        self.clock.t += 1300; self.pl.calls.clear(); self.b._wr_maintain()
+        self.assertIn("renew", [c["op"] for c in self.pl.calls], "and again a third of the lifetime later")
+        self.assertNotIn("register", [c["op"] for c in self.pl.calls])
+
+    def test_an_adopted_desktop_the_forwarder_lost_waits_for_the_page_to_reconnect(self):
+        sess = self.restarted()
+        self.clock.t += 11
+        self.pl.reply = {"ok": True, "sessions": {}}
+        self.b._wr_maintain()
+        self.assertEqual([c["op"] for c in self.pl.calls], ["status"], "no credentials: nothing to register with")
+        self.pl.reply = {"ok": True}
+        self.b._last_start.clear()
+        st = self.stream(self.start())                       # Connect on the running desktop: a new handle and signalling stream
+        self.assertIs(next(iter(self.b.sessions.values())), sess)
+        self.assertTrue(self.b.webrtc_register(st, self.offer), "the new offer registers it again")
+        self.assertEqual(sess.wr_client, "192.168.2.50")
+
+    def test_a_desktop_this_broker_started_is_not_renewed_before_it_registered(self):
+        self.start(); self.pl.calls.clear(); self.clock.t += 11
+        self.b._wr_maintain()
+        self.assertEqual(self.pl.calls, [])
+
+    # -- switching resets the no-input clock ------------------------------------------------------------------------------------------
+    def test_an_idle_sweep_during_the_switch_cannot_end_the_desktop(self):
+        r = self.start(); self.stream(r)
+        sess = next(iter(self.b.sessions.values()))
+        sess.o_input = 600
+        self.clock.t += 5000                                  # hours of typing over WebRTC, none of it visible to the broker
+        sess.last_active = self.clock.t
+        seen = []
+        orig_sh, orig_env = B._selkies_http, self.b._set_env_websocket
+        B._selkies_http = lambda *a, **k: 200
+        def during(uid):                                      # the sweep that runs before the page's old stream is gone
+            with self.b._lock:
+                seen.append(self.b._due(sess, self.b.now(), True))
+            return orig_env(uid)
+        self.b._set_env_websocket = during
+        try:
+            self.assertTrue(self.b.switch_transport(ME, r["public"])["ok"])
+        finally:
+            B._selkies_http = orig_sh
+        self.assertEqual(seen, [None])
 
 
 class WebRtcClientPwd(unittest.TestCase):

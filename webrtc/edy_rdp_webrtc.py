@@ -92,7 +92,7 @@ def mi_key_ok(data, mi_off, password):
     (bytes), computed with the header length counting the attribute (and nothing after it), compared in constant time."""
     body = bytearray(data[:mi_off - 4])
     body[2:4] = struct.pack(">H", mi_off - 4 + 24 - 20)
-    want = hmac.new(password, bytes(body), hashlib.sha1).digest()
+    want = hmac.digest(password, body, hashlib.sha1)            # one-shot: cheaper, and this runs for every check of a flood
     return hmac.compare_digest(want, bytes(data[mi_off:mi_off + 20]))
 
 
@@ -157,7 +157,7 @@ def check_binding_request(data, lookup):
 def check_binding_response(data, pwds):
     """A Binding SUCCESS response arriving from the client on a known flow: the answer to a check Selkies sent (a server may still send them under ICE-lite). It carries
     no USERNAME; its MESSAGE-INTEGRITY is keyed with the password of the side that ANSWERED, the browser's own ice-pwd (from the SDP answer the broker relayed),
-    so it is verified against the client passwords registered for the port. Raises StunError(reason); returns the transaction id."""
+    so it is verified against the client passwords registered for the port. Raises StunError(reason); returns the password that verified."""
     mtype, txid, attrs = parse_stun(data)
     if mtype != BINDING_SUCCESS:
         raise StunError("not-response")
@@ -180,9 +180,10 @@ def check_binding_response(data, pwds):
         body[2:4] = struct.pack(">H", fp - 4 + 8 - 20)
         if (binascii.crc32(bytes(body)) & 0xFFFFFFFF) ^ FINGERPRINT_XOR != struct.unpack(">I", data[fp:fp + 4])[0]:
             raise StunError("bad-fingerprint")
-    if not any(mi_key_ok(data, mi, p) for p in pwds):
-        raise StunError("bad-mi")
-    return txid
+    for p in pwds:
+        if mi_key_ok(data, mi, p):
+            return p
+    raise StunError("bad-mi")
 
 
 # ---- validators ----------------------------------------------------------------------------------------------------------------

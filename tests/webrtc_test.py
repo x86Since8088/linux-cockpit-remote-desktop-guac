@@ -480,6 +480,109 @@ class ForwarderTest(unittest.IsolatedAsyncioTestCase):
             self.fwd.on_datagram(sess, build(pw="w" * 30), e.getsockname())
         self.assertGreater(sess.count["drop_ratelimit"], before + 50)
 
+    # ---- forged packets never starve genuine checks (the MESSAGE-INTEGRITY is verified before any budget is charged) ------------------------
+    @staticmethod
+    def response(pw):
+        """A Binding success response signed with `pw`, as the browser answers a check Selkies sent."""
+        tx = os.urandom(12)
+        attrs = struct.pack(">HH", 0x0020, 8) + b"\x00\x01\x21\x12\xa4\x42\x01\x02"
+        hdr = struct.pack(">HHI", 0x0101, len(attrs) + 24, W.MAGIC) + tx
+        mac = hmac.new(pw.encode(), hdr + attrs, hashlib.sha1).digest()
+        return hdr + attrs + struct.pack(">HH", W.ATTR_MESSAGE_INTEGRITY, 20) + mac
+
+    async def forwarded(self, c, pkt, sess):
+        before = sess.count["c2s"]
+        c.sendto(pkt, ("127.0.0.2", self.port))
+        await asyncio.sleep(0.05)
+        return sess.count["c2s"] - before
+
+    async def test_forged_checks_from_the_flows_own_source_do_not_starve_its_genuine_checks(self):
+        c, sess = await self.flow()
+        src = c.getsockname()
+        for _ in range(500):                                          # bad signatures, claiming this very source
+            self.fwd.on_datagram(sess, build(pw="w" * 30), src)
+        self.assertEqual(await self.forwarded(c, build(), sess), 1, "the genuine consent check still passes")
+        for _ in range(int(F.FLOW_BURST) + 1000):                     # and far past the flow's own flood guard
+            self.fwd.on_datagram(sess, build(good_mi=False), src)
+        self.assertEqual(await self.forwarded(c, build(), sess), 1)
+        for _ in range(int(F.FLOW_BURST) + 1000):                     # media-looking junk uses up the MEDIA budget, not the checks'
+            self.fwd.on_datagram(sess, b"\x80" + b"\0" * 20, src)
+        self.assertEqual(await self.forwarded(c, build(), sess), 1)
+        self.assertGreater(sess.count["drop_ratelimit"], 1000, "failures past their budget are counted as rate limited")
+
+    async def test_forged_responses_do_not_starve_genuine_ones_even_for_an_older_password(self):
+        c, sess = await self.flow()
+        src = c.getsockname()
+        pwds = ["clientpassword%012d" % i for i in range(F.MAX_CREDS_PER_SESSION)]
+        for p in pwds:
+            self.assertTrue(self.fwd.client_pwd(self.port, p)["ok"])
+        self.assertEqual(await self.forwarded(c, self.response(pwds[3]), sess), 1)      # this flow's key is an OLD one
+        for _ in range(2000):
+            self.fwd.on_datagram(sess, self.response("w" * 30), src)
+        self.assertEqual(await self.forwarded(c, self.response(pwds[3]), sess), 1, "the flow's own key is still tried")
+        self.assertEqual(await self.forwarded(c, self.response(pwds[-1]), sess), 1, "and the newest one")
+        self.assertEqual(await self.forwarded(c, build(), sess), 1, "and consent checks")
+
+    async def test_forged_packets_before_the_flow_exists_do_not_block_its_first_check(self):
+        self.assertTrue((await self.reg())["ok"])
+        sess = self.fwd.sessions[self.port]
+        c = self.client()
+        for _ in range(int(F.UNVERIFIED_BURST) + 500):
+            self.fwd.on_datagram(sess, build(pw="w" * 30), c.getsockname())
+        c.sendto(build(), ("127.0.0.2", self.port))
+        self.assertIsNotNone(await self.rx(c))
+
+    async def test_a_verified_check_repeated_endlessly_is_still_bounded(self):
+        c, sess = await self.flow()
+        pkt = build()
+        for _ in range(int(F.VERIFIED_BURST) + 300):
+            self.fwd.on_datagram(sess, pkt, c.getsockname())
+        self.assertGreaterEqual(sess.count["drop_ratelimit"], 300)
+
+    # ---- replay: EVERY verified check is remembered, not only a flow's first ----------------------------------------------------------------
+    async def test_replay_of_a_later_consent_check_from_another_port_is_refused(self):
+        c, sess = await self.flow()
+        consent = build(tx=b"c" * 12)
+        self.assertEqual(await self.forwarded(c, consent, sess), 1)
+        other = self.client()
+        other.sendto(consent, ("127.0.0.2", self.port))
+        self.assertIsNone(await self.rx(other, 0.3))
+        self.assertEqual((sess.count["drop_replay"], len(sess.flows)), (1, 1))
+        other.sendto(build(), ("127.0.0.2", self.port))                 # a client that moved (NAT rebinding, reconnect): its FRESH check is accepted
+        self.assertIsNotNone(await self.rx(other))
+
+    async def test_replay_is_refused_however_many_checks_came_after_and_a_retransmission_is_not(self):
+        c, sess = await self.flow()
+        old = build(tx=b"o" * 12)
+        self.fwd.on_datagram(sess, old, c.getsockname())
+        for i in range(3000):                                          # hours of consent checks
+            self.clock.t += 0.01
+            self.fwd.on_datagram(sess, build(tx=i.to_bytes(12, "big")), c.getsockname())
+        other = self.client()
+        other.sendto(old, ("127.0.0.2", self.port))
+        self.assertIsNone(await self.rx(other, 0.3))
+        self.assertEqual(sess.count["drop_replay"], 1)
+        self.clock.t += F.IDLE_SECONDS + 1
+        self.fwd.reap()                                                # the flow idled out; the same source retransmits the same check
+        self.assertEqual(len(sess.flows), 0)
+        c.sendto(old, ("127.0.0.2", self.port))
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(sess.flows), 1, "a retransmission from the same source is not a replay")
+        self.assertLessEqual(len(sess.seen.bits), 1 << 18, "constant memory")
+
+    # ---- the status reply stays under the broker's 64 KiB control limit -----------------------------------------------------------------------
+    async def test_status_stays_small_whatever_stun_types_arrive(self):
+        c, sess = await self.flow()
+        for mt in range(2, 1024):
+            self.fwd.on_datagram(sess, struct.pack(">HHI", mt, 0, W.MAGIC) + os.urandom(12), c.getsockname())
+        self.assertLessEqual(len(sess.stun_other), getattr(F, "STUN_OTHER_KEYS", 8) + 1)
+        self.assertEqual(sum(sess.stun_other.values()), sess.count["drop_stun_class"], "nothing is lost: the rest is 'other'")
+        for k in sess.count:                                           # the worst reply: every session as full as this one, with huge numbers
+            sess.count[k] = 10 ** 15
+        one = self.fwd.status()["sessions"][str(self.port)]
+        worst = {"ok": True, "sessions": {str(34900 + i): one for i in range(F.MAX_SESSIONS)}, "total_flows": 96, "max_sessions": 16, "ctl": {}}
+        self.assertLess(len(json.dumps(worst, separators=(",", ":"))), 60000)
+
     async def test_status_shows_every_counter_without_a_secret(self):
         c, sess = await self.flow()
         await self.silent(c, b"\xff" * 30, sess, "drop_not_webrtc")
@@ -499,7 +602,7 @@ class ForwarderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got, F.MAX_FLOWS_PER_SESSION)
         self.assertGreaterEqual(self.fwd.sessions[self.port].count["drop_flow_cap"], 3)
 
-    async def test_unverified_rate_limit_drops_unread(self):
+    async def test_unverified_failures_past_their_budget_are_counted_as_rate_limited(self):
         self.assertTrue((await self.reg())["ok"])
         sess = self.fwd.sessions[self.port]
         c = self.client()
@@ -694,6 +797,67 @@ class Consistency(unittest.TestCase):
         self.assertIn("edywrtc0", sh); self.assertIn(W.INTERNAL_ADDR, sh); self.assertEqual(W.INTERNAL_IFACE, "edywrtc0")
         self.assertIn('TABLE="inet %s"' % W.NFT_TABLE, sh)
         self.assertTrue(subprocess.run(["bash", "-n", os.path.join(SRC, "webrtc/edy-rdp-webrtc-net.sh")]).returncode == 0)
+
+
+def shell_function(src, name):
+    m = re.search(r"(?ms)^%s\(\) \{.*?^\}\n" % re.escape(name), src)
+    return m.group(0) if m else ""
+
+
+class DeployWebRtc(unittest.TestCase):
+    """deploy.sh --with-webrtc: bad settings stop it before anything changes; a failure while enabling does not skip the rest."""
+
+    def staged(self, envtext):
+        d = tempfile.mkdtemp()
+        root = os.path.join(d, "root", "opt", "cockpit-guac-rdp")
+        os.makedirs(root)
+        with open(os.path.join(root, ".env"), "w") as fh:
+            fh.write(envtext)
+        r = subprocess.run(["bash", os.path.join(SRC, "deploy.sh"), "--with-webrtc"], env=dict(os.environ, DESTDIR=os.path.join(d, "root"), JOURNAL_STREAM="t"),
+                           capture_output=True, text=True, timeout=600)
+        return r, root
+
+    def test_bad_listen_addresses_stop_the_deploy_in_preflight(self):
+        base = read(".envdefault")
+        for value, extra in (("", ""), ("127.0.0.1", ""), ("192.168.2.14,nonsense", ""), ("10.251.79.1", ""), ("192.168.2.14", "8.8.8.0/24")):
+            with self.subTest(addrs=value, nets=extra):
+                env = re.sub(r"(?m)^EDY_RDP_WEBRTC_LISTEN_ADDRS=.*$", "EDY_RDP_WEBRTC_LISTEN_ADDRS=" + value, base)
+                if extra:
+                    env += "EDY_RDP_WEBRTC_CLIENT_NETS=%s\n" % extra
+                r, root = self.staged(env)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("EDY_RDP_WEBRTC_" + ("CLIENT_NETS" if extra else "LISTEN_ADDRS"), r.stderr)
+                self.assertIn("Nothing was changed", r.stderr)
+                self.assertEqual(os.listdir(root), [".env"], "nothing was copied or swapped")
+
+    def test_a_failure_while_enabling_does_not_skip_the_firewall_refresh_or_the_later_steps(self):
+        dep = read("deploy.sh")
+        d = tempfile.mkdtemp()
+        env = os.path.join(d, ".env")
+        with open(env, "w") as fh:
+            fh.write("EDY_RDP_WEBRTC_LISTEN_ADDRS=192.168.2.14\n")
+        stubs = "".join("%s() { echo CALL %s; }\n" % (n, n) for n in
+                        ("preflight", "copy_declared_payload_into", "remove_old_payload", "run_depsnapshot", "install_deps", "migrate_legacy_env", "migrate_group_rename",
+                         "migrate_shadow_group_rename", "migrate_pulse_auto_defaults", "create_users", "ensure_shadow_group", "pull_image", "ensure_acl_tools",
+                         "install_selkies", "enable_selkies", "refresh_active_webrtc", "refresh_active_firewall"))
+        script = ("set -Eeuo pipefail\n" + stubs
+                  + "install() { :; }; mv() { :; }; ln() { :; }; getent() { return 0; }\n"
+                  + "systemctl() { [[ \"$*\" != 'restart edy-rdp-webrtc-fwd.service' ]]; }\n"
+                  + "env_get() { echo 192.168.2.14; }\n"
+                  + "".join(shell_function(dep, n) for n in ("enable_webrtc", "do_deploy"))
+                  + "".join(l + "\n" for l in dep.splitlines() if re.match(r"(say|ok|warn|die|step)\(\)", l))
+                  + "D=''; ROOT_D=%s; NEW=$ROOT_D/payload-x; VERSION=x; ENVF=%s; PROJECT=p; ROOT=$ROOT_D; SELF=deploy.sh; RELAY_GROUP=g; KEEP=2; OWN=()\n" % (d, env)
+                  + "WITH_WEBRTC=1; WITH_UNITS=0; WITH_DEPS=0; WITH_USERS=0; WITH_IMAGE=0; WITH_SELKIES=0; WITH_ALRD=0\n"
+                  + "mkdir -p $ROOT_D/payload; printf '#!/bin/sh\\n' > $ROOT_D/payload/install.sh; chmod +x $ROOT_D/payload/install.sh\n"
+                  + "systemd-tmpfiles() { :; }\ndo_deploy\n")
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("CALL refresh_active_firewall", out)
+        self.assertIn("CALL run_depsnapshot", out.split("CALL refresh_active_firewall", 1)[1], "the later steps ran")
+        self.assertIn("could not start edy-rdp-webrtc-fwd.service", out)
+        self.assertNotIn("Nothing was enabled", out)
+        self.assertNotIn("DEPLOY OK", out)
 
 
 class NetScript(unittest.TestCase):

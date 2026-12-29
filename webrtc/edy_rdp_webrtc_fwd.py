@@ -22,6 +22,7 @@ SECRETS. ICE passwords live in this process's memory only. They are never logged
 import argparse
 import asyncio
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -44,22 +45,53 @@ MAX_CREDS_PER_SESSION = 16      # one per (re)connect of the page; the oldest is
 MAX_DATAGRAM = 2048             # a WebRTC datagram is under the path MTU
 IDLE_SECONDS = 60.0             # a flow with no packet either way for this long is closed (ICE consent checks come every ~5 s)
 MAX_TTL = 24 * 3600.0           # a registration the broker forgot to release dies after this
-# Work done for a source that has no flow yet (parse + one HMAC per datagram). Spent ONLY by datagrams from the registered client IP (every other
-# source is dropped before it costs anything), per source address:port, so one noisy port cannot starve the client's real one; a second, large
-# per-port cap bounds the total. What remains (docs/SELKIES.md): a host on the same network segment that knows a ufrag (it is in the clear in every
-# ICE check) and spoofs the client's IP with many different source ports can use up the per-port cap and make NEW checks wait; flows that are already
-# mapped carry on, the browser repeats its checks, and the flood is visible in `status` (drop_ratelimit).
+# MESSAGE-INTEGRITY is verified BEFORE any budget is charged, so a flood of forged packets can never use up what a genuine check needs: a check that
+# verifies spends none of the FAILURE budgets below, and a failure spends nothing a success uses. Verification is one parse and one HMAC per datagram
+# (datagrams from any other source IP than the registered client's are dropped before even that), on one thread: a flood costs at most one core.
+# Failures are only counted and dropped; past their budget they are counted as drop_ratelimit. The budgets are per source address:port (SRC_*) with a
+# per-port ceiling over unmapped sources (UNVERIFIED_*). What DID verify on a known flow has its own limit (a captured check sent again and again).
 FLOW_RATE = 4000.0              # a known flow's flood guard (media, data channel and RTCP of one browser stay far below it)
 FLOW_BURST = 8000.0
+VERIFIED_RATE = 200.0           # verified STUN forwarded per flow (ICE and consent checks are a few a second)
+VERIFIED_BURST = 400.0
 SRC_RATE = 20.0
 SRC_BURST = 40.0
 SRC_TABLE = 256                 # source buckets kept (oldest forgotten)
 UNVERIFIED_RATE = 1000.0        # per-port ceiling over all sources
 UNVERIFIED_BURST = 2000.0
 FLOW_EVICT_IDLE = 2.0           # a full table evicts its oldest flow if that one has been quiet this long (reconnect churn), else refuses the newcomer
-TXID_MEMORY = 512               # recent accepted STUN transaction ids kept (a replay of one from another source is refused)
+REPLAY_BITS = 1 << 21           # per session: a 256 KiB Bloom filter of EVERY verified check's transaction id, so a captured one cannot open a flow from
+REPLAY_HASHES = 7               # another source however late it is replayed. It never forgets; a false positive (about 0.3 % after a day of one check a
+                                # second) only refuses that one check as a flow opener, and the browser's next check has a new transaction id.
+STUN_OTHER_KEYS = 8             # distinct STUN message types counted by name per port; the rest are "other" (keeps `status` far under the broker's 64 KiB)
 CTL_LINE_MAX = 4096
 COUNTERS = ("rx", "drop_no_registration", "drop_not_webrtc", "drop_bad_length", "drop_stun_class", "rx_unmapped", "drop_ratelimit", "drop_wrong_client", "drop_flow_cap", "drop_replay", "drop_oversize", "drop_opening", "evicted_flows", "accepted", "c2s", "s2c", "expired_flows")
+
+
+class SeenChecks:
+    """Which verified checks (transaction id, and the source it came from) a session has seen, in constant memory. Salted per instance."""
+
+    def __init__(self):
+        self.bits, self.salt = bytearray(REPLAY_BITS // 8), os.urandom(16)
+
+    def _positions(self, key):
+        d = hashlib.blake2b(key, key=self.salt, digest_size=4 * REPLAY_HASHES).digest()
+        return [int.from_bytes(d[i:i + 4], "big") % REPLAY_BITS for i in range(0, len(d), 4)]
+
+    def _has(self, key):
+        return all(self.bits[p >> 3] & (1 << (p & 7)) for p in self._positions(key))
+
+    def _set(self, key):
+        for p in self._positions(key):
+            self.bits[p >> 3] |= 1 << (p & 7)
+
+    def add(self, txid, addr):
+        self._set(b"t" + txid)
+        self._set(b"a" + txid + ("%s:%d" % addr[:2]).encode())
+
+    def replayed(self, txid, addr):
+        """True if this transaction id was seen, but not from this source (a retransmission comes from the same one)."""
+        return self._has(b"t" + txid) and not self._has(b"a" + txid + ("%s:%d" % addr[:2]).encode())
 
 
 class Session:
@@ -72,16 +104,13 @@ class Session:
         self.expires = now + ttl
         self.tokens, self.tokens_at = UNVERIFIED_BURST, now
         self.src = OrderedDict()                    # (ip, port) -> [tokens, at]
-        self.fbuckets = OrderedDict()               # known flows: (ip, port) -> [tokens, at]
+        self.fbuckets = OrderedDict()               # known flows: (ip, port) media, ("ok"|"bad", ip, port) STUN -> [tokens, at]
         self.cpwds = OrderedDict()                  # the client's own ice-pwd values (from its SDP answer): they key its Binding SUCCESS responses
         self.stun_other = {}                        # STUN message types (not requests) that arrived on known flows, as "0x0101" -> n
-        self.txids = OrderedDict()                  # txid -> source it was accepted from
+        self.seen = SeenChecks()                    # every verified check: replay from another source opens nothing
         self.transport = None
         self.count = {k: 0 for k in COUNTERS}
         self.drops = {}                             # StunError reason -> n
-
-    def client_key(self):
-        return (self.client, 0)
 
     def lookup(self, ufrag):
         return self.creds.get(ufrag)
@@ -93,6 +122,7 @@ class Flow(asyncio.DatagramProtocol):
     def __init__(self, fwd, sess, src, now):
         self.fwd, self.sess, self.src, self.last = fwd, sess, src, now
         self.tr = None
+        self.rkey = None                            # the client password that last verified a response on this flow
 
     def connection_made(self, tr):
         self.tr = tr
@@ -137,7 +167,7 @@ class Forwarder:
     #   1  the port has a live registration                              drop_no_registration
     #   2  the source IP is the registered client                        drop_wrong_client     (costs nothing; every rate limit below comes AFTER this and is per source)
     #   3  a KNOWN flow (source IP and port): the first byte is a WebRTC class (RFC 7983: STUN 0-3, DTLS 20-63, RTP/RTCP 128-191) with a sane length
-    #                                                                    drop_not_webrtc, drop_bad_length, drop_oversize
+    #                                                                    drop_not_webrtc, drop_bad_length, drop_oversize; non-STUN then spends the flow's budget
     #   4  STUN on a known flow: well-formed, this session's ufrag, valid MESSAGE-INTEGRITY (a Binding request); other STUN classes see STUN_OTHER below
     #                                                                    drops{<stun reason>}, drop_stun_class
     #   5  an UNKNOWN flow: only a valid signed Binding request opens one  drops{<stun reason>}, drop_replay, drop_flow_cap
@@ -173,35 +203,54 @@ class Forwarder:
         b[0] -= 1.0
         return True
 
-    def _known_stun(self, sess, data, now):
+    def _failed(self, sess, addr, reason, now):
+        """Count a datagram that did not verify. Its own budget: nothing a genuine check needs is spent here."""
+        if self._take(sess.fbuckets, ("bad",) + addr[:2], SRC_RATE, SRC_BURST, now):
+            sess.drops[reason] = sess.drops.get(reason, 0) + 1
+        else:
+            sess.count["drop_ratelimit"] += 1
+
+    def _check_response(self, sess, addr, data):
+        """Verify a success response. A response names no key, so junk would cost one HMAC per registered client password: the flow's last good one
+        and the newest are always tried (a genuine response is one of them), the older ones only while this source's failure budget lasts."""
+        flow = sess.flows[addr]
+        keys = list(reversed(sess.cpwds.values()))          # newest first
+        if flow.rkey in keys:
+            keys.remove(flow.rkey)
+            keys.insert(0, flow.rkey)
+        b = sess.fbuckets.get(("bad",) + addr[:2])
+        if b is not None and b[0] + (self.now() - b[1]) * SRC_RATE < 1.0:
+            keys = keys[:2]
+        flow.rkey = W.check_binding_response(data, keys)
+
+    def _known_stun(self, sess, addr, data, now):
         """Step 4. Returns True to forward. What arrives on a known flow (measured, docs/SELKIES.md): Binding requests (ICE and consent checks, with USERNAME and
-        MESSAGE-INTEGRITY keyed with the server's password: verified like the first one); under ICE-lite Selkies sends no checks of its own, so there are no
-        responses to them, and anything else of the STUN class (responses, indications, errors) is not part of the conversation and is dropped and counted."""
-        mtype = (data[0] << 8) | data[1] if len(data) >= 2 else -1
+        MESSAGE-INTEGRITY keyed with the server's password: verified like the first one) and the browser's Binding success responses to the checks Selkies sends;
+        anything else of the STUN class (indications, errors) is not part of the conversation and is dropped and counted. Verified FIRST, limited after."""
+        mtype = (data[0] << 8) | data[1]
         if mtype == W.BINDING_SUCCESS and sess.cpwds:
             # the browser's answer to a check Selkies sent (measured: they arrive on every live session and the connection dies if they are dropped)
-            if not self._take(sess.src, ("stun",) + sess.client_key(), SRC_RATE, SRC_BURST, now):
-                sess.count["drop_ratelimit"] += 1
-                return False
             try:
-                W.check_binding_response(data, [p.encode() for p in sess.cpwds])
+                self._check_response(sess, addr, data)
             except W.StunError as exc:
-                k = "response-" + exc.reason
-                sess.drops[k] = sess.drops.get(k, 0) + 1
+                self._failed(sess, addr, "response-" + exc.reason, now)
                 return False
-            return True
-        if mtype != W.BINDING_REQUEST:
+        elif mtype != W.BINDING_REQUEST:
             sess.count["drop_stun_class"] += 1
-            k = "0x%04x" % mtype if mtype >= 0 else "short"
+            k = "0x%04x" % mtype
+            if k not in sess.stun_other and len(sess.stun_other) - ("other" in sess.stun_other) >= STUN_OTHER_KEYS:
+                k = "other"
             sess.stun_other[k] = sess.stun_other.get(k, 0) + 1
             return False
-        if not self._take(sess.src, ("stun",) + sess.client_key(), SRC_RATE, SRC_BURST, now):
+        else:
+            try:
+                _ufrag, txid = W.check_binding_request(data, sess.lookup)
+            except W.StunError as exc:
+                self._failed(sess, addr, exc.reason, now)
+                return False
+            sess.seen.add(txid, addr)               # every check, not only a flow's first: none of them may open a flow from elsewhere
+        if not self._take(sess.fbuckets, ("ok",) + addr[:2], VERIFIED_RATE, VERIFIED_BURST, now):
             sess.count["drop_ratelimit"] += 1
-            return False
-        try:
-            W.check_binding_request(data, sess.lookup)
-        except W.StunError as exc:
-            sess.drops[exc.reason] = sess.drops.get(exc.reason, 0) + 1
             return False
         return True
 
@@ -217,9 +266,6 @@ class Forwarder:
         flow = sess.flows.get(addr)
         if flow is not None:
             # 3: a known flow
-            if not self._take(sess.fbuckets, addr, FLOW_RATE, FLOW_BURST, now):     # per-source flood guard, after step 2
-                sess.count["drop_ratelimit"] += 1
-                return
             if len(data) > MAX_DATAGRAM:
                 sess.count["drop_oversize"] += 1
                 return
@@ -227,7 +273,11 @@ class Forwarder:
             if why is not None:
                 sess.count[why] += 1
                 return
-            if data[0] <= 3 and not self._known_stun(sess, data, now):                 # 4
+            if data[0] <= 3:                        # 4: STUN is verified before any budget, so junk (of any class) cannot starve a consent check
+                if not self._known_stun(sess, addr, data, now):
+                    return
+            elif not self._take(sess.fbuckets, addr, FLOW_RATE, FLOW_BURST, now):      # the media flood guard, per source, after step 2
+                sess.count["drop_ratelimit"] += 1
                 return
             flow.last = now
             if flow.tr is None:                     # its upstream socket is still being made: ICE retransmits, drop this one
@@ -241,28 +291,19 @@ class Forwarder:
         if len(data) > W.MAX_STUN:
             sess.count["drop_oversize"] += 1
             return
-        b = sess.src.get(addr)
-        if b is None:
-            b = sess.src[addr] = [SRC_BURST, now]
-            while len(sess.src) > SRC_TABLE:
-                sess.src.popitem(last=False)
-        else:
-            sess.src.move_to_end(addr)
-        b[0] = min(SRC_BURST, b[0] + (now - b[1]) * SRC_RATE); b[1] = now
-        sess.tokens = min(UNVERIFIED_BURST, sess.tokens + (now - sess.tokens_at) * UNVERIFIED_RATE)
-        sess.tokens_at = now
-        if b[0] < 1.0 or sess.tokens < 1.0:         # bounded work: dropped unread
-            sess.count["drop_ratelimit"] += 1
-            return
-        b[0] -= 1.0
-        sess.tokens -= 1.0
         try:
             _ufrag, txid = W.check_binding_request(data, sess.lookup)
         except W.StunError as exc:
-            sess.drops[exc.reason] = sess.drops.get(exc.reason, 0) + 1
+            # the failure budgets: per source, and a ceiling over all sources of this port
+            sess.tokens = min(UNVERIFIED_BURST, sess.tokens + (now - sess.tokens_at) * UNVERIFIED_RATE)
+            sess.tokens_at = now
+            if sess.tokens >= 1.0 and self._take(sess.src, addr, SRC_RATE, SRC_BURST, now):
+                sess.tokens -= 1.0
+                sess.drops[exc.reason] = sess.drops.get(exc.reason, 0) + 1
+            else:
+                sess.count["drop_ratelimit"] += 1
             return
-        seen = sess.txids.get(txid)
-        if seen is not None and seen != addr:       # the same check replayed from another source port
+        if sess.seen.replayed(txid, addr):          # a check already seen, replayed from another source port
             sess.count["drop_replay"] += 1
             return
         if len(sess.flows) >= MAX_FLOWS_PER_SESSION or self.total_flows >= MAX_FLOWS_TOTAL:
@@ -274,9 +315,7 @@ class Forwarder:
             if len(sess.flows) >= MAX_FLOWS_PER_SESSION or self.total_flows >= MAX_FLOWS_TOTAL:
                 sess.count["drop_flow_cap"] += 1
                 return
-        sess.txids[txid] = addr
-        while len(sess.txids) > TXID_MEMORY:
-            sess.txids.popitem(last=False)
+        sess.seen.add(txid, addr)
         flow = Flow(self, sess, addr, now)
         sess.flows[addr] = flow                     # reserve before the socket exists: a second copy of the packet finds the entry
         self.total_flows += 1
@@ -362,7 +401,7 @@ class Forwarder:
         if not W.valid_pwd(pwd):
             return {"ok": False, "error": "bad-credentials"}
         sess.cpwds.pop(pwd, None)
-        sess.cpwds[pwd] = True
+        sess.cpwds[pwd] = pwd.encode()
         while len(sess.cpwds) > MAX_CREDS_PER_SESSION:
             sess.cpwds.popitem(last=False)
         return {"ok": True}
