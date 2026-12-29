@@ -227,7 +227,7 @@ removes both, stops each user's desktop and undoes broker-enabled linger. Re-dep
 (its own `install.sh` places it); the new `/usr/lib/systemd/user/edy-rdp-selkies.service` stays as an unused file the old code never
 starts (delete it by hand or `--uninstall` the newer payload first). `deploy.sh --with-selkies` stops leftover `edy-rdp-selkies@*` instances.
 
-Selkies is started as `selkies session --mode=websockets --use-cpu=true --encoder=h264enc --unix-socket=...`.
+Selkies is started as `selkies session --mode=websockets --use-cpu=true --encoder=h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg --unix-socket=...` (the list is explained in "Encoder choice" below).
 Flags turned **off** for v1 (explicit on the command line so a changed upstream default cannot turn one back on):
 
 | flag | why |
@@ -508,6 +508,24 @@ The same broker, unit, frame and key handling stream a single application: see `
 `edy-rdp-selkies-app-exec`, window managers). Broker ops `start` (with `app` or `catalog`) and `resume`; settings `EDY_RDP_SELKIES_MAX_APPS` and
 `EDY_RDP_SELKIES_APP_WM`. The desktop path is unchanged except: the per-user stream cap allows the desktop plus the applications, `stop` releases the
 user's lingering manager only when nothing else of that user is running, and `probe` and `list` carry the extra application fields.
+
+## Encoder choice (1.25.6)
+
+**Video Settings has an Encoder menu.** The start script passes `--encoder=h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg`. A list is an allow-list and its
+first entry is the default, so every new desktop and every single-application session starts on **H.264 on the CPU** (`--use-cpu=true` is unchanged)
+and the user can pick another encoder in Video Settings. A single value (the old `--encoder=h264enc`) makes Selkies send
+`encoder {allowed:["h264enc"], overridden:true}` and the client then draws no Encoder menu at all. Leaving the flag out also offers all six, but then the
+default is whatever Selkies ships; the list pins it.
+
+**CPU cost.** Every encoder runs in software on the CPU unless the GPU takes it, so a choice other than H.264 costs more host CPU for the same picture.
+Measured at about 1590x990 with a moving 30 fps picture (percent of one core, the whole Selkies unit including its Xvfb): H.264 about 40, VP8 about 40,
+JPEG about 40, AV1 about 70, H.265 about 70, VP9 about 110 (8 threads). A pick of VP9, AV1 or H.265 is a real load on a shared host; H.264 stays the cheap default.
+The client greys out an encoder its browser cannot decode (for example "H.265 (Unsupported Browser)" in Chromium builds without HEVC).
+
+**What is remembered.** The sandboxed frame keeps nothing between visits (its storage is in-memory), but the server keeps the last chosen encoder for
+the life of the desktop, so a reconnect to the same desktop resumes on it and the next new desktop starts on H.264 again. A browser that cannot decode the
+encoder it is given steps to one it can decode by itself (measured: H.265 to H.264 to AV1 in about 5 seconds, moving picture, no black screen), and a stored
+value the server does not offer is ignored in favour of the default.
 
 ## Known limits
 

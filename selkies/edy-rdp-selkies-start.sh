@@ -274,10 +274,14 @@ case "$phase" in
     # in kbps (12 Mbit/s to begin with, the sidebar slider 1 to 50 Mbit/s). A fixed list, never built from input.
     conn_args=()
     if [[ "$CONNECTION" == lan ]]; then conn_args=(--congestion-control=false --video-bitrate=12000,1000-50000); fi
+    # Encoder (docs/SELKIES.md, "Encoder choice"): a LIST, never a single value. One value makes Selkies send encoder {allowed:[that one],
+    # overridden:true} and the client then draws no Encoder menu; a list is an allow-list whose FIRST entry is the default, so new sessions
+    # (desktops and single applications alike) start on H.264 on the CPU (--use-cpu=true, unchanged) and the user can pick another in
+    # Video Settings. The client greys out what its browser cannot decode. A fixed string, never built from input.
     # upstream-patch: selkies/0020, selkies/0022
     exec "$BIN" session --host "${sess[@]}" \
       --mode=websockets --enable-dual-mode=false \
-      --use-cpu=true --encoder=h264enc \
+      --use-cpu=true --encoder=h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg \
       --unix-socket="$sock" \
       --enable-basic-auth=true --basic-auth-user=edy --basic-auth-password-file="$pwfile" \
       --enable-resize=true --enable-clipboard=true \

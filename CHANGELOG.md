@@ -9,6 +9,12 @@
 - The UDP range is inside the TCP-only Wayland VNC range that `/etc/sysctl.d/90-edy-rdp-headless.conf` already keeps away from the ephemeral allocator; no sysctl change.
 - Tests: `tests/webrtc_test.py` (42: parser malformed/truncated/oversized/wrong-password/replay, forwarder on loopback, control protocol, nft/unit/installer/.env consistency, the net script with recorded `ip`/`nft`), `tests/webrtc_nft_test.sh` (staged install/upgrade/uninstall, and in a private network namespace the real script and table with real datagrams, including a mutation check).
 
+## 1.25.6.20261228 - 2026-12-28
+
+### Changed
+- **Selkies Video Settings: the Encoder menu is unlocked.** The start script passed `--encoder=h264enc`, which makes the server send `encoder {allowed:["h264enc"], overridden:true}` and the client draws no Encoder menu. It now passes the list `--encoder=h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg`: H.264 on the CPU stays the default for every new desktop and single-application session (`--use-cpu=true` unchanged), and the user can switch live. Verified in headless Chromium against a throwaway desktop (menu present, enabled, default H.264; H.264, VP8, VP9, AV1 and JPEG decode a moving picture; H.265 is greyed out by the client in that Chromium and was only checked server-side; switching back recovers). A stored encoder the browser cannot decode or the server does not offer does not leave a black screen. Non-H.264 encoders cost more CPU: see "Encoder choice" in `docs/SELKIES.md`.
+- Tests: `EncoderChoice` in `selkies/test_selkies_broker.py`; `tests/golden/modes.json` carries the list in all six modes.
+
 ## 1.25.5.20261228 - 2026-12-28
 
 ### Added

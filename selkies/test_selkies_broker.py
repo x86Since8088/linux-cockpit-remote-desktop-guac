@@ -881,6 +881,21 @@ class ConnectionProfile(unittest.TestCase):
         self.assertIn("bad EDY_RDP_SELKIES_CONNECTION", src)
 
 
+class EncoderChoice(unittest.TestCase):
+    """1.25.6: --encoder is a LIST (first entry = the default), never one value: a single value makes Selkies send
+    encoder {allowed:[it], overridden:true} and the client draws no Encoder menu. H.264 on the CPU stays the default."""
+    WANT = "--encoder=h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg"
+
+    def test_start_script_passes_the_encoder_list_with_h264_first_and_cpu_unchanged(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "edy-rdp-selkies-start.sh")).read()
+        self.assertIn("--use-cpu=true " + self.WANT, src)
+        self.assertEqual(src.count("--encoder="), 1)                                  # one exec line serves the desktop and the application
+        self.assertNotIn("--encoder=h264enc \\", src)                                  # the locked single value is gone
+        lst = [x for x in self.WANT.split("=", 1)[1].split(",")]
+        self.assertEqual(lst[0], "h264enc")
+        self.assertEqual(len(lst), len(set(lst)))
+
+
 # ------------------------------------------------------------------ 1.13.0: the desktop runs in the user's own manager
 
 class FakeRun:
