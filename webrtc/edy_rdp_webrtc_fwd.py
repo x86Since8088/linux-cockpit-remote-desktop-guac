@@ -246,6 +246,24 @@ class Forwarder:
         log.info("port %d: released", port)
         return {"ok": True, "released": True}
 
+    def route(self, client):
+        """Which of OUR addresses the kernel would use to reach `client` (a UDP connect() sends nothing). This is how the broker learns the
+        listen address server-side: the address the return path leaves from, never a value the page names. None unless it is a configured one."""
+        c = W.ipv4(client)
+        if c is None or not any(c in n for n in self.client_nets):
+            return {"ok": False, "error": "bad-client"}
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((str(c), 9))
+            src = s.getsockname()[0]
+        except OSError:
+            return {"ok": False, "error": "no-route"}
+        finally:
+            s.close()
+        if src not in self.listen_addrs:
+            return {"ok": False, "error": "not-listed", "src": src}
+        return {"ok": True, "src": src}
+
     def status(self):
         """Counters and shape only: no ufrag, no password, no client address."""
         return {"ok": True, "sessions": {str(p): {"flows": len(s.flows), "creds": len(s.creds), "count": dict(s.count), "drops": dict(s.drops)}
@@ -281,6 +299,8 @@ class Forwarder:
             return await self.register(req)
         if op == "release":
             return self.release(req.get("port"))
+        if op == "route":
+            return self.route(req.get("client"))
         if op == "status":
             return self.status()
         self.global_count["ctl_bad"] += 1

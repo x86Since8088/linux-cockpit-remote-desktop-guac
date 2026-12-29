@@ -68,7 +68,9 @@
     function facts() {
         var inst = !!(probeInfo && probeInfo.installed), us = usable();
         var sentence = inst && !us ? why(probeInfo.reason) : "";
+        var wr = probeInfo && probeInfo.webrtc ? probeInfo.webrtc : null;       // WebRTC availability for THIS page and login (the broker decides; docs/SELKIES.md)
         return { "selkies.installed": inst, "selkies.usable": us, "selkies.why": sentence, "selkies.whyShort": sentence.replace(/\.$/, ""),
+                 "webrtc.available": !!(wr && wr.available), "webrtc.why": wr && !wr.available ? String(wr.text || "not available").replace(/\.$/, "") : "",
                  active: isActive, "companion.name": companionName(), "companion.mapped": companionMapped() };
     }
     // re-apply the Session form with the current facts, then the part of the companion UI the schema cannot express (its text)
@@ -448,10 +450,13 @@
                 var ch = new MessageChannel();
                 bridge = lib.createPortBridge(ctl, ch.port1, {
                     onStreamOpen: onStreamOpen, onStreamClose: onStreamClose, onClip: clip ? clip.onFrame : null,
+                    onRtc: function (st, ice) { rtcWatch.state(st, ice); },
                     onViolation: function (why) { setBar("The Selkies frame misbehaved (" + why + "); connection closed."); env.setStatus("Selkies frame closed: " + why, "err"); }
                 });
                 f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);   // "*": an opaque origin cannot be named
-                ch.port1.postMessage(popout ? popoutBoot(boot) : boot);
+                var bootMsg = popout ? popoutBoot(boot) : boot;
+                if (ctl.state().transport === "webrtc") bootMsg = Object.assign({}, bootMsg, { transport: "webrtc" });     // the shell then speaks WebRTC signalling (selkies/0027)
+                ch.port1.postMessage(bootMsg);
             }).catch(function (e) { env.setStatus("Could not load the Selkies client: " + (e && e.message), "err"); finish(true); });
         };
         global.addEventListener("message", msgListener);
@@ -461,7 +466,55 @@
         box.appendChild(wrap);
     }
 
+    // ---- the WebRTC transport: say plainly when it does not connect, and offer WebSocket WITHOUT ending the desktop ---------------------------------
+    // The frame reports its connection state (selkies/0027); lib.createRtcWatch decides "did not connect". Nothing here ends, restarts or kills
+    // anything on its own: the desktop and every application in it keep running until the user chooses the button, and the harder choice (end the
+    // desktop) is a separate, confirmed one.
+    var rtcToast = null;
+    function closeRtcToast() { if (rtcToast) { rtcToast.close(); rtcToast = null; } }
+    function rtcWhyText(code) {
+        var T = (env.form && env.form.schema && env.form.schema["x-rtc"]) || {};
+        return (T.why && T.why[code]) || "WebRTC did not connect.";
+    }
+    function showRtcFallback(code) {
+        if (!isActive || intentional || !env.idleToast) return;
+        var T = (env.form && env.form.schema && env.form.schema["x-rtc"]) || {};
+        closeRtcToast();
+        var text = (T.failed || "{why} Your desktop and everything running in it is still there and nothing has been closed.").replace("{why}", rtcWhyText(code));
+        setBar(rtcWhyText(code));
+        rtcToast = env.idleToast("webrtc-fallback", text, T.button || "Use WebSocket instead", switchToWebSocket);
+    }
+    // (a page whose selkies-client.js is an older cached copy has no watcher: then there is simply no fallback prompt, never an error)
+    var rtcWatch = ((lib && lib.createRtcWatch) || function () { return { start: function () {}, state: function () {}, closed: function () {}, reset: function () {}, stop: function () {} }; })(
+        { timeoutMs: 8000, lostMs: 10000, onFail: showRtcFallback, onUp: closeRtcToast });
+    function switchToWebSocket() {
+        closeRtcToast();
+        var T = (env.form && env.form.schema && env.form.schema["x-rtc"]) || {};
+        setBar(T.switching || "Switching to WebSocket…");
+        ctl.switchTransport().then(function (r) {
+            if (!r || !r.ok) throw new Error((r && r.reason) || "switch-failed");
+            closeBridge(); rtcWatch.reset();
+            ctl.setTransport("websocket");
+            return ctl.begin().then(function () { if (isActive && !intentional) showFrame(); });
+        }).catch(function () {
+            // The desktop cannot be switched in place. Say so, and offer the one thing left: end it and start again over WebSocket, only on an explicit yes.
+            var msg = T.cannotSwitch || "The desktop could not be switched to WebSocket while it runs. Its applications are still running. End the desktop and start it again over WebSocket? Unsaved work in it is lost.";
+            if (global.confirm(msg)) {
+                intentional = true;
+                ctl.end().then(function () {
+                    finish(false); closeRtcToast();
+                    var sel = $("opt-transport"); if (sel) sel.value = "websocket";
+                    ctl.setTransport("websocket");
+                    connect();
+                });
+            } else {
+                rtcToast = env.idleToast ? env.idleToast("webrtc-fallback", T.kept || "Still trying WebRTC. The desktop was not changed.", null, null) : null;
+            }
+        });
+    }
+
     function onStreamOpen() {
+        if (ctl.state().transport === "webrtc") rtcWatch.start();
         tries = 0;
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
         env.setStatus(reconnectLeft !== null && watcher ? watcher.reconnectedText(reconnectLeft) : W().connected);
@@ -499,6 +552,7 @@
                function (e) { env.setStatus("Could not take it back: " + why(e && e.message), "err"); finish(false); });
     }
     function onStreamClose(info) {
+        if (ctl && ctl.state().transport === "webrtc" && isActive && !intentional && !(info && (info.target || info.reason === "superseded"))) rtcWatch.closed();
         if (info && info.target && isActive && !intentional) { onTargetClosed(info.target); return; }      // the broker's explicit event, never a dropped connection
         if (info && info.reason === "superseded" && isActive && !intentional) { showSuperseded(); return; }
         if (!isActive || intentional || superseded) return;
@@ -792,6 +846,8 @@
             ctl.setTimers(tr.timers);
         }
         ctl.setConnection(env.connection ? env.connection() : null);     // the Connection profile: read when the desktop is started
+        ctl.setTransport(env.transport ? env.transport() : null);        // the Transport: likewise (a running desktop keeps its own; the start reply says which)
+        rtcWatch.reset(); closeRtcToast();
         reconnectLeft = watcher ? watcher.takeLeft(companionWanted(tgt) ? "companion" : "login") : null;
         intentional = false; isActive = true; tries = 0; superseded = false;
         var dlg = global.document && global.document.getElementById("sessioncard");   // get the Session modal out of the way

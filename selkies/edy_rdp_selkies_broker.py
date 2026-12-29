@@ -68,6 +68,9 @@ import threading
 import time
 import urllib.parse
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "webrtc"))   # the WebRTC transport's shared module (payload/webrtc)
+import edy_rdp_webrtc as WR
+import edy_rdp_webrtc_plan as WP
 import edy_rdp_apps as AP
 import edy_rdp_appctl as CT
 import edy_rdp_shims as SH
@@ -101,6 +104,9 @@ RELAY_USER = "edy-relay"
 # The Session window's Connection profile (schema/session-types.json "connection"): the only values that may reach the start helper. The helper
 # maps each to a fixed set of Selkies flags; nothing the page sends is ever put on a command line.
 CONNECTIONS = ("adaptive", "lan")
+# The Session window's Transport (schema "transport"): the only values that may reach the start helper. webrtc needs the forwarder and a direct client
+# (edy_rdp_webrtc_plan.py decides); nothing the page sends is ever put on a command line (the port and address come from the broker itself).
+TRANSPORTS = ("websocket", "webrtc")
 # Idle timer defaults per desktop type when neither its own setting nor EDY_RDP_SELKIES_IDLE_TTL is set.
 # "private" / "personal" are the container desktops of a later phase: nothing uses them yet.
 IDLE_TTL_DEFAULTS = {"login": 900.0, "companion": 3600.0, "private": 900.0, "personal": 3600.0}
@@ -109,6 +115,8 @@ APP_OPS = ("app-close", "app-kill", "app-restart", "app-log", "app-ls", "app-get
            "app-windows", "app-win-focus", "app-win-close")   # the application bar (act on the caller's own session by sid)
 MODES = ("login", "companion")              # desktop modes: the user's own login, or the separate companion account
 _PATH_RE = re.compile(r"^/api/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")
+_SIGNAL_RE = re.compile(r"^/api/webrtc/signaling/(\?[A-Za-z0-9_.=&%~-]{0,256})?\Z")      # the ONE WebSocket a WebRTC desktop has: signalling only
+_HOST_RE = re.compile(r"^[0-9.]{7,15}\Z")                                                  # the page's location.hostname as a hint: an IPv4 literal or nothing
 _PROTO_RE = re.compile(r"^[A-Za-z0-9_.=+/, -]{0,512}\Z")      # no CR, LF or other control bytes
 _CLIENT_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}\Z")             # a page's random, NON-secret id (supersede detection)
 SUPERSEDED = {"superseded": True}                                # the control frame sent to the page that lost the desktop
@@ -197,6 +205,7 @@ class Config:
         self.allow_keep_running = True
         self.max_upload = CT.DEFAULT_MAX_UPLOAD   # bytes one file upload to an application's working folder may have (EDY_RDP_SELKIES_MAX_UPLOAD)
         self.max_apps = DEFAULT_MAX_APPS    # one-application sessions per user (EDY_RDP_SELKIES_MAX_APPS); the normal desktops do not count
+        self.webrtc = None                  # a WP.Planner when the WebRTC transport is configured (EDY_RDP_WEBRTC_LISTEN_ADDRS), else None = WebSocket only
         self.audio_ok = True                # EDY_RDP_SELKIES_AUDIO is not "off": an application's own Sound setting can still turn it off
         self.app_wm = "selkies"             # the window manager of an application with none chosen (EDY_RDP_SELKIES_APP_WM)
         self.app_schema_dir = None          # where app-profile.json lives (None: next to the payload's selkies/ directory)
@@ -331,6 +340,7 @@ class Config:
                    web_dir=env.get("EDY_RDP_SELKIES_WEB") or None,
                    cpu_quota=cpu, memory_max=mem, tasks_max=tasks, limits_error=err,
                    start_helper=env.get("EDY_RDP_SELKIES_START") or START_HELPER,
+                   webrtc=(lambda p: p if p.addrs and p.nets else None)(WP.Planner.from_env(env)),
                    admin_group=env.get("EDY_RDP_ADMIN_GROUP") or "sudo")
 
 
@@ -427,6 +437,34 @@ def _read_shim_result(path, owner_uid):
     reason = doc.get("reason") if doc.get("reason") in ("locked", "unavailable", "failed", "refused") else "failed"
     shim = doc.get("shim") if isinstance(doc.get("shim"), str) and SH.SHIM_ID_RE.match(doc.get("shim")) else ""
     return {"ok": False, "reason": reason, "shim": shim or "unit", "message": clean(doc.get("message"), 300)}
+
+
+def _selkies_http(cfg, run_uid, method, path, body=None):
+    """One small HTTP request to the desktop's OWN Selkies socket with the upstream Basic auth (the same peer check and secret as an attach);
+    returns the status code. Used for the one thing the broker asks of the HTTP surface: POST /api/switch (dual mode)."""
+    pw = _read_secret(secret_file(cfg, run_uid), cfg.secret_uid)
+    sp = sock_path(cfg, run_uid)
+    if os.path.islink(sp) or not stat.S_ISSOCK(os.lstat(sp).st_mode):
+        raise ValueError("not a socket")
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.settimeout(20)
+        s.connect(sp)
+        verify_upstream_peer(s, run_uid)
+        data = json.dumps(body, separators=(",", ":")).encode() if body is not None else b""
+        auth = base64.b64encode((BASIC_USER + ":" + pw).encode()).decode()
+        s.sendall(("%s %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                   "Connection: close\r\n\r\n" % (method, path, auth, len(data))).encode() + data)
+        head = b""
+        while b"\r\n" not in head and len(head) < 8192:
+            c = s.recv(1024)
+            if not c:
+                break
+            head += c
+        m = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
+        return int(m.group(1)) if m else None
+    finally:
+        s.close()
 
 
 class Systemd:
@@ -655,7 +693,10 @@ class Systemd:
                 conn = (spec or {}).get("connection", "adaptive")
                 if conn not in CONNECTIONS:                  # belt and braces: the broker's own allow-list again before the helper
                     conn = "adaptive"
-                ok = self._helper("prepare", uid, conn)
+                if (spec or {}).get("transport") == "webrtc":
+                    ok = self._helper("prepare", uid, conn, "webrtc", str(spec["wr_port"]), spec["wr_listen"])
+                else:
+                    ok = self._helper("prepare", uid, conn)
             if not ok:
                 self.stop(uid, app)
                 return False
@@ -755,7 +796,7 @@ def target_closed_event(sess, why, keep=False):
 class Session:
     """One running Selkies desktop (a unit invocation) of one owner and mode."""
     __slots__ = ("uid", "gen", "invocation", "started", "last_active", "public", "mode", "run_uid",
-                 "last_input", "o_disc", "o_input", "o_life", "keep", "app", "app_name", "app_icon", "shims")
+                 "last_input", "o_disc", "o_input", "o_life", "keep", "app", "app_name", "app_icon", "shims", "transport", "wr_port", "wr_listen", "wr_client")
 
     def __init__(self, uid, gen, invocation, now, public, mode="login", run_uid=None, app=None, app_name="", app_icon=""):
         # uid = the OWNER (the real user who asked); run_uid = the account the desktop runs as
@@ -769,6 +810,8 @@ class Session:
         self.keep = False                                # Keep Running: idle and disconnected timers do not end it
         self.app, self.app_name, self.app_icon = app, app_name, app_icon   # a one-application session: its id, name and icon (None = the desktop)
         self.shims = []                                  # ids of the shims applied to this session (docs/SHIMS.md)
+        self.transport = "websocket"                     # "webrtc": media over UDP through the forwarder; only the signalling is a WebSocket
+        self.wr_port, self.wr_listen, self.wr_client = None, None, None   # the WebRTC desktop's UDP port, forwarder address and registered client
 
 
 class Stream:
@@ -778,6 +821,7 @@ class Stream:
 
     def __init__(self, uid, gen, bridge, closer=None, client=None):
         self.uid, self.gen, self.bridge = uid, gen, bridge
+        self.host = None                # the attaching page's location.hostname (an IPv4 literal hint; WebRTC availability only)
         self.client = client            # the attaching page's random id (not a secret); None = legacy page
         self._closer = closer
         self.closed = False
@@ -877,6 +921,7 @@ class Broker:
         self._last_start = {}
         self._last_companion = {}
         self._probe_cache = None
+        self._wr_ports = set()  # UDP ports of the WebRTC desktops (running or starting)
 
     # -- primitives ----------------------------------------------------------
     def H(self, value):
@@ -950,7 +995,7 @@ class Broker:
         self._probe_cache = (now, ver, cver)
         return ver, cver
 
-    def probe(self, uid):
+    def probe(self, uid, bridge=None, host=None):
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "probe", count=False)
         with self._lock:
@@ -975,13 +1020,179 @@ class Broker:
             apps = [dict({"app": x.app, "name": x.app_name, "icon": x.app_icon, "mode": x.mode, "public": x.public},
                          **self._idle_locked(x, now)) for x in self.sessions.values() if x.app and x.uid == uid]
         comp = self.companions.active_for(uid)
-        return {"ok": True, "installed": ver is not None, "version": ver, "client": cver,
+        wr = self._webrtc_view(uid, bridge, host)
+        return {"ok": True, "webrtc": wr, "installed": ver is not None, "version": ver, "client": cver,
                 "pinned": PINNED_VERSION, "usable": reason is None, "reason": reason,
                 "ttl": int(self.cfg.key_ttl), "session": lives["login"], "sessions": lives,
                 "apps": apps, "max_apps": self.cfg.max_apps, "app_wm": self.cfg.app_wm, "app_wms": self.app_wms(),
                 "modes": {"login": dict({"available": True, "reason": None}, **idle["login"]),
                           "companion": dict({"available": comp is not None,
                                              "reason": None if comp else "no-companion"}, **idle["companion"])}}
+
+    # -- the WebRTC transport (docs/SELKIES.md, "WebRTC transport") --------------------------------------------------------------
+    @staticmethod
+    def _host_hint(host):
+        """The page's location.hostname as a HINT (an IPv4 literal), or None. It can only make WebRTC unavailable; it never picks an address."""
+        return host if isinstance(host, str) and _HOST_RE.match(host) else None
+
+    def _webrtc_plan(self, uid, bridge, host):
+        pl = self.cfg.webrtc
+        if pl is None:
+            return {"ok": False, "reason": "not-configured"}
+        if not bridge:
+            return {"ok": False, "reason": "no-cockpit-session"}
+        return pl.plan(uid, bridge[0], self._host_hint(host))
+
+    def _webrtc_view(self, uid, bridge, host):
+        """What the Session window shows: {"available", "reason", "text"}; an unavailable transport says why in plain words."""
+        plan = self._webrtc_plan(uid, bridge, host)
+        with self._lock:
+            full = len(self._wr_ports) >= WR.PORT_MAX - WR.PORT_MIN + 1
+        if plan["ok"] and full:
+            plan = {"ok": False, "reason": "no-ports"}
+        if plan["ok"]:
+            return {"available": True, "reason": None, "text": ""}
+        return {"available": False, "reason": plan["reason"], "text": WP.REASONS.get(plan["reason"], "")}
+
+    def _wr_take_port(self):
+        with self._lock:
+            for p in range(WR.PORT_MIN, WR.PORT_MAX + 1):
+                if p not in self._wr_ports:
+                    self._wr_ports.add(p)
+                    return p
+        return None
+
+    def _wr_free_port(self, port):
+        with self._lock:
+            self._wr_ports.discard(port)
+        self._wr_release_async(port)
+
+    def _wr_release_async(self, port):
+        """Tell the forwarder to forget a port (a session ended): off the caller's thread, so a lock is never held across the socket."""
+        if port is None or self.cfg.webrtc is None:
+            return
+        def run():
+            try:
+                self.cfg.webrtc.ctl({"op": "release", "port": port})
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    def _env_file(self, run_uid):
+        return os.path.join(self.cfg.secret_dir, "%d.env" % run_uid)
+
+    def _adopt_transport(self, sess):
+        """Set a DESKTOP session's transport from what its start helper wrote (<uid>.env, root-owned): the single source, so a session adopted
+        after a broker restart agrees with the running Selkies. Anything unreadable or invalid is WebSocket."""
+        sess.transport, sess.wr_port, sess.wr_listen, sess.wr_client = "websocket", None, None, None
+        if sess.app:
+            return
+        try:
+            st = os.lstat(self._env_file(sess.run_uid))
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != self.cfg.secret_uid or st.st_size > 4096:
+                return
+            with open(self._env_file(sess.run_uid)) as fh:
+                kv = dict(m.groups() for m in re.finditer(r'^([A-Z_]+)="([^"\n]*)"$', fh.read(), re.M))
+        except OSError:
+            return
+        port = kv.get("EDY_RDP_SELKIES_WEBRTC_PORT", "")
+        ip = kv.get("EDY_RDP_SELKIES_WEBRTC_IP", "")
+        if kv.get("EDY_RDP_SELKIES_TRANSPORT") == "webrtc" and port.isdigit() and WR.valid_port(int(port)) and WR.ipv4(ip) is not None and str(WR.ipv4(ip)) == ip:
+            sess.transport, sess.wr_port, sess.wr_listen = "webrtc", int(port), ip
+            self._wr_ports.add(sess.wr_port)
+
+    def _set_env_websocket(self, run_uid):
+        """After a switch to WebSocket: the env file says so too (a restart of the unit, or an adoption after a broker restart, then agrees)."""
+        path = self._env_file(run_uid)
+        try:
+            with open(path) as fh:
+                keep = [l for l in fh.read().splitlines() if not l.startswith(("EDY_RDP_SELKIES_TRANSPORT=", "EDY_RDP_SELKIES_WEBRTC_"))]
+            tmp = path + ".new"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w") as fh:
+                fh.write("\n".join(keep) + "\n")
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
+
+    def stream_transport(self, st):
+        with self._lock:
+            sess = self.sessions.get(st.gen)
+            return sess.transport if sess is not None else "websocket"
+
+    def webrtc_register(self, st, text):
+        """Called by the broker's relay for every text frame the session's Selkies sends a WebRTC page. When it carries the server's SDP, the ICE
+        ufrag and password are registered with the forwarder BEFORE the frame is passed on (so the browser's first check finds them). The
+        caller is re-validated every time (its own login session, its client address, the listen address the session started with).
+        False = do not pass the frame on and close the stream; the page then offers WebSocket. Never logs the password or an address."""
+        ice = WP.sdp_ice(text)
+        if ice is None:
+            return True
+        with self._lock:
+            sess = self.sessions.get(st.gen)
+            if sess is None or sess.transport != "webrtc" or sess.uid != st.uid:
+                return True
+            port, listen, old_client = sess.wr_port, sess.wr_listen, sess.wr_client
+        plan = self._webrtc_plan(st.uid, st.bridge, st.host)
+        if not plan["ok"] or plan["listen"] != listen:
+            self.audit("webrtc", st.uid, "refused", pub=sess.public, reason=plan.get("reason", "address-changed"))
+            return False
+        try:
+            if old_client is not None and old_client != plan["client"]:
+                self.cfg.webrtc.ctl({"op": "release", "port": port})        # a different client now: the old registration and its flows go
+            r = self.cfg.webrtc.ctl({"op": "register", "port": port, "listen": listen, "client": plan["client"],
+                                     "ufrag": ice[0], "pwd": ice[1], "ttl": 3600})
+        except (OSError, ValueError):
+            self.audit("webrtc", st.uid, "refused", pub=sess.public, reason="forwarder-down")
+            return False
+        if not r.get("ok"):
+            self.audit("webrtc", st.uid, "refused", pub=sess.public, reason="register-" + str(r.get("error", "failed"))[:24])
+            return False
+        with self._lock:
+            sess.wr_client = plan["client"]
+        self.audit("webrtc", st.uid, "ok", pub=sess.public, port=port)
+        return True
+
+    def switch_transport(self, uid, public):
+        """The user's own WebRTC desktop -> WebSocket WITHOUT ending it (Selkies dual mode, POST /api/switch on the session's own socket). The
+        desktop, its applications and its login session are untouched; only the stream is renegotiated. Anything that fails changes nothing."""
+        if not self.cfg.uid_ok(uid):
+            return self._fail(uid, "switch-transport", why="uid-policy")
+        if not isinstance(public, str) or not PUBLIC_RE.match(public):
+            return self._fail(uid, "switch-transport", count=False, why="bad-request")
+        with self._lock:
+            if self._locked(uid):
+                return dict(DENIED)
+            sess = None
+            for x in self.sessions.values():
+                if not x.app and x.uid == uid and _ct_eq(x.public, public):
+                    sess = x
+            if sess is None:
+                return {"ok": False, "error": "unavailable", "reason": "not-running"}
+            if sess.transport != "webrtc":
+                return {"ok": True, "transport": "websocket", "changed": False}
+            run_uid, port = sess.run_uid, sess.wr_port
+        try:
+            code = _selkies_http(self.cfg, run_uid, "POST", "/api/switch", {"mode": "websockets"})
+        except (OSError, ValueError):
+            code = None
+        if code != 200:
+            self.audit("switch-transport", uid, "failed", pub=sess.public, code=code)
+            return {"ok": False, "error": "unavailable", "reason": "switch-failed"}
+        with self._lock:
+            if self.sessions.get(sess.gen) is not sess:
+                return {"ok": False, "error": "unavailable", "reason": "not-running"}
+            sess.transport, sess.wr_client = "websocket", None
+            sess.wr_port, sess.wr_listen = None, None
+            self._wr_ports.discard(port)
+            for st in self.streams:                      # the page's signalling stream ends; it reconnects over the WebSocket
+                if st.gen == sess.gen:
+                    st.close()
+        self._set_env_websocket(run_uid)
+        self._wr_release_async(port)
+        self.audit("switch-transport", uid, "ok", pub=sess.public)
+        return {"ok": True, "transport": "websocket", "changed": True}
 
     # -- session lifecycle ---------------------------------------------------
     # -- one-application sessions (docs/APPS.md) ---------------------------------------------------------------
@@ -1105,7 +1316,7 @@ class Broker:
         else:
             self.sysd.stop(run_uid)
 
-    def start(self, uid, mode=None, timers=None, profile=None, catalog=None, connection=None):
+    def start(self, uid, mode=None, timers=None, profile=None, catalog=None, connection=None, transport=None, host=None, bridge=None):
         """Start (idempotently) the caller's own Selkies unit and mint a session handle. mode "login" runs it as
         the caller; "companion" runs it as the caller's mapped companion account (one desktop per user and mode).
         With `profile` (the page's full application profile, validated here) or `catalog` (the id of an administrator's
@@ -1116,8 +1327,14 @@ class Broker:
         if not isinstance(connection, str) or connection not in CONNECTIONS:     # allow-list: only these names ever reach the helper
             self.audit("start", uid, "invalid", reason="bad-connection")
             return {"ok": False, "error": "invalid", "reason": "bad-connection"}
+        if transport is None:
+            transport = "websocket"
+        if not isinstance(transport, str) or transport not in TRANSPORTS:      # allow-list, like the connection profile
+            self.audit("start", uid, "invalid", reason="bad-transport")
+            return {"ok": False, "error": "invalid", "reason": "bad-transport"}
         prof = None
         if profile is not None or catalog is not None:
+            transport = "websocket"                                          # an application alone is WebSocket only
             if not self.cfg.uid_ok(uid):
                 return self._fail(uid, "start", why="uid-policy")
             prof, why = self._profile_for(profile, catalog)
@@ -1143,7 +1360,7 @@ class Broker:
             if req_timers is None:
                 return {"ok": False, "error": "invalid", "reason": "bad-timers"}
         if prof is None:
-            return self._start(uid, mode, req_timers, None, connection)
+            return self._start(uid, mode, req_timers, None, connection, transport, host, bridge)
         key = (uid, mode, prof["id"])
         with self._lock:
             mine = {k for k in self.by_app if k[0] == uid} | {k for k in self._app_pending if k[0] == uid}
@@ -1200,7 +1417,7 @@ class Broker:
         return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode,
                 "timers": view, "clamped": [], "app": app, "app_name": sess.app_name}
 
-    def _start(self, uid, mode, req_timers, prof, connection="adaptive"):
+    def _start(self, uid, mode, req_timers, prof, connection="adaptive", transport="websocket", host=None, bridge=None):
         app_id = prof["id"] if prof else None
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "start", why="uid-policy")
@@ -1224,10 +1441,22 @@ class Broker:
         if not pr.get("usable"):
             self.audit("start", uid, "unavailable", reason=pr.get("reason"))
             return {"ok": False, "error": "unavailable", "reason": pr.get("reason")}
+        wr_port = None
         with self._start_locks[run_uid]:
             active, inv = self._state(run_uid, app_id)
             plan = self._shim_plan(uid, mode, prof, with_lock=not active)
             if not active:
+                wr = None
+                if transport == "webrtc" and not app_id:
+                    wp = self._webrtc_plan(uid, bridge, host)                # the caller must be a direct client, the address one of ours
+                    if not wp["ok"]:
+                        self.audit("start", uid, "unavailable", reason="webrtc-" + wp["reason"])
+                        return {"ok": False, "error": "unavailable", "reason": "webrtc-" + wp["reason"], "message": WP.REASONS.get(wp["reason"], "")}
+                    wr_port = self._wr_take_port()
+                    if wr_port is None:
+                        self.audit("start", uid, "unavailable", reason="webrtc-no-ports")
+                        return {"ok": False, "error": "unavailable", "reason": "webrtc-no-ports", "message": WP.REASONS["no-ports"]}
+                    wr = {"transport": "webrtc", "wr_port": wr_port, "wr_listen": wp["listen"]}
                 if plan and plan["locked"]:                       # one profile in use elsewhere (Steam in the login AND the Separate account)
                     lk = plan["locked"]
                     self.audit("start", uid, "unavailable", reason="shim-locked", shim=lk["id"])
@@ -1245,10 +1474,12 @@ class Broker:
                         spec["shims"] = shims_spec
                     started = self.sysd.start(run_uid, app=app_id, spec=spec)
                 elif shims_spec:
-                    started = self.sysd.start(run_uid, spec={"shims": shims_spec, "connection": connection})
+                    started = self.sysd.start(run_uid, spec=dict({"shims": shims_spec, "connection": connection}, **(wr or {})))
                 else:
-                    started = self.sysd.start(run_uid, spec={"connection": connection})
+                    started = self.sysd.start(run_uid, spec=dict({"connection": connection}, **(wr or {})))
                 if not started:
+                    if wr_port is not None:
+                        self._wr_free_port(wr_port)
                     why = getattr(self.sysd, "shim_failure", {}).pop((run_uid, app_id), None)
                     if why:
                         self.audit("start", uid, "unavailable", reason="shim-" + why["reason"], shim=why["shim"])
@@ -1258,6 +1489,8 @@ class Broker:
                 ready = self._wait_ready(run_uid, app_id) if app_id else self._wait_ready(run_uid)   # the socket first: state() is "the listener answers"
                 active, inv = self._state(run_uid, app_id)
                 if not ready or not active:
+                    if wr_port is not None:
+                        self._wr_free_port(wr_port)
                     self._stop_unit(run_uid, app_id)
                     self.audit("start", uid, "unavailable", reason="not-ready")
                     return {"ok": False, "error": "unavailable", "reason": "not-ready"}
@@ -1267,11 +1500,14 @@ class Broker:
                 if sess and sess.invocation != inv:     # the unit restarted: nothing of the old one survives
                     self._end_locked(sess, "restarted")
                     sess = None
+                if sess is not None and wr_port is not None:
+                    self._wr_ports.discard(wr_port)             # (cannot happen: a new unit means a new session) never leak a port
                 if sess is None:
                     gen = base64.urlsafe_b64encode(os.urandom(12)).decode()
                     sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid,
                                    app=app_id, app_name=prof["name"] if prof else "", app_icon=prof.get("icon", "") if prof else "")
                     sess.shims = list(plan["on"]) if plan else []
+                    self._adopt_transport(sess)                 # from what the start helper wrote: also right for a unit started before this broker
                     self.sessions[gen] = sess
                     if app_id:
                         self.by_app[(uid, mode, app_id)] = gen
@@ -1291,6 +1527,10 @@ class Broker:
                    "timers": view, "clamped": clamped}
             if app_id:
                 out["app"] = app_id
+            else:
+                out["transport"] = sess.transport           # what this desktop RUNS: the transport applies when it starts, a running one keeps its own
+                if transport != sess.transport:
+                    out["transport_wanted"] = transport
             return out
 
     def _wait_ready(self, uid, app=None):
@@ -1543,6 +1783,7 @@ class Broker:
                             pub = self._public(gen)
                         sess = Session(uid, gen, inv, self.now(), pub, mode, run_uid, app=app, app_name=app_name, app_icon=app_icon)
                         sess.started = min(started, self.now())
+                        self._adopt_transport(sess)
                         self.sessions[gen] = sess
                         if app is None:
                             self.by_uid[(uid, mode)] = gen
@@ -1571,7 +1812,7 @@ class Broker:
                     rows.append({"public": s.public, "uid": s.uid, "run_uid": s.run_uid, "mode": s.mode,
                                  "since": int(s.started),
                                  "streams": sum(1 for x in self.streams if x.gen == s.gen and x.active and not x.closed),
-                                 "idle": int(now - s.last_active), "shims": list(s.shims)})
+                                 "idle": int(now - s.last_active), "shims": list(s.shims), "transport": s.transport})
                     if s.app:
                         rows[-1].update({"app": s.app, "app_name": s.app_name, "app_icon": s.app_icon})
                     rows[-1].update(rep_)
@@ -1733,6 +1974,9 @@ class Broker:
     def _end_locked(self, sess, why, keep=False):
         """Revoke every handle, key and stream (reserved or live) of one session."""
         self.sessions.pop(sess.gen, None)
+        if sess.wr_port is not None:
+            self._wr_ports.discard(sess.wr_port)
+            self._wr_release_async(sess.wr_port)            # the forwarder stops listening and forgets the ICE credentials with the desktop
         if self.by_uid.get((sess.uid, sess.mode)) == sess.gen:
             self.by_uid.pop((sess.uid, sess.mode), None)
         if sess.app and self.by_app.get((sess.uid, sess.mode, sess.app)) == sess.gen:
@@ -1879,7 +2123,7 @@ class Broker:
         self.audit("renew", uid, "ok", pub=sess.public, bridge=bridge[0])
         return {"ok": True, "key": nkey, "exp": exp, "ttl": int(self.cfg.key_ttl)}
 
-    def check_attach(self, uid, bridge, key, path, protocols, client=None, mode=None):
+    def check_attach(self, uid, bridge, key, path, protocols, client=None, mode=None, host=None):
         """The ONLY place a key's expiry is checked. On success the stream slot is RESERVED here,
         under the same lock: returns (session, stream, None); else (None, None, denied).
 
@@ -1892,7 +2136,7 @@ class Broker:
             if self._locked(uid):
                 return None, None, dict(DENIED)
             rec, sess = self._lookup_locked(key, uid, bridge)
-            if rec is None or not isinstance(path, str) or not _PATH_RE.match(path) \
+            if rec is None or not isinstance(path, str) or not (_SIGNAL_RE if sess.transport == "webrtc" else _PATH_RE).match(path) \
                or not isinstance(protocols or "", str) or not _PROTO_RE.match(protocols or "") \
                or (mode is not None and sess.mode != mode):
                 return None, None, self._fail(uid, "attach")
@@ -1901,6 +2145,7 @@ class Broker:
             if not isinstance(client, str) or not _CLIENT_RE.match(client):
                 client = None
             st = Stream(uid, sess.gen, tuple(bridge), client=client)
+            st.host = self._host_hint(host)
             if client is not None:
                 for old in self.streams:
                     if old.uid == uid and old.gen == sess.gen and not old.closed and not old.superseded \
@@ -2337,7 +2582,9 @@ class Server:
                 return b.stop(uid, public=req.get("public"), as_companion=True)
             return dict(DENIED)
         if op == "probe":
-            return b.probe(uid)
+            return b.probe(uid, bridge, req.get("host"))
+        if op == "switch-transport":
+            return b.switch_transport(uid, req.get("public"))
         if op == "shims":
             return b.shims_for(uid, mode or "login", profile=req.get("app"), catalog=req.get("catalog"))
         if op == "shims-report":
@@ -2349,7 +2596,8 @@ class Server:
         if op == "companion-disable":
             return b.companion_disable(uid)
         if op == "start":
-            return b.start(uid, mode, req.get("timers"), profile=req.get("app"), catalog=req.get("catalog"), connection=req.get("connection"))
+            return b.start(uid, mode, req.get("timers"), profile=req.get("app"), catalog=req.get("catalog"), connection=req.get("connection"),
+                           transport=req.get("transport"), host=req.get("host"), bridge=bridge)
         if op == "resume":
             if "public" in req:                                  # the pop-out's sid=: exactly that session
                 return b.resume(uid, mode, req.get("app"), public=req.get("public"))
@@ -2375,7 +2623,7 @@ class Server:
     def _attach(self, conn, uid, bridge, req):
         b = self.b
         sess, st, denied = b.check_attach(uid, bridge, req.get("key"), req.get("path"), req.get("protocols"),
-                                          req.get("client"), req.get("mode") if req.get("mode") in MODES else None)
+                                          req.get("client"), req.get("mode") if req.get("mode") in MODES else None, host=req.get("host"))
         if denied:
             ctrl(conn, denied)
             return
@@ -2489,6 +2737,7 @@ class Server:
     def _down(self, up, conn, st):                              # selkies -> browser
         rd = WsReader(up)
         upstream_gone = False
+        rtc = self.b.stream_transport(st) == "webrtc"
         try:
             while not st.closed:
                 m = rd.read()
@@ -2497,6 +2746,9 @@ class Server:
                     break
                 op, p = m
                 if op in (1, 2):
+                    if rtc and op == 1 and b"ice-ufrag" in p:           # the server's SDP: register its ICE credentials with the forwarder FIRST
+                        if not self.b.webrtc_register(st, p.decode("utf-8", "replace")):
+                            break
                     self._write(st, conn, op, p)
                 elif op == 9:
                     up.sendall(ws_frame(10, p))

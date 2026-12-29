@@ -496,5 +496,90 @@
    }
   },
   "xdg_data_dirs_has_selkies_dir_first_of_system": true
+ },
+ "login/desktop+webrtc": {
+  "after_reap_files": [],
+  "args": [
+   "--audio-enabled=false",
+   "--basic-auth-user=edy",
+   "--command-enabled=false",
+   "--desktop",
+   "--enable-basic-auth=true",
+   "--enable-clipboard=true",
+   "--enable-collab=false",
+   "--enable-dual-mode=true",
+   "--enable-metrics-http=false",
+   "--enable-player2=false",
+   "--enable-player3=false",
+   "--enable-player4=false",
+   "--enable-resize=true",
+   "--enable-shared=false",
+   "--enable-sharing=false",
+   "--encoder=h264enc",
+   "--file-transfers=none",
+   "--gamepad-enabled=false",
+   "--host",
+   "--microphone-enabled=false",
+   "--mode=webrtc",
+   "--pelorus=false",
+   "--printing-enabled=false",
+   "--publish-input-devices=false",
+   "--rtc-config-json=<T>/secret/1000.rtc.json",
+   "--second-screen=false",
+   "--stun-host=10.251.79.1",
+   "--stun-port=3478",
+   "--ui-show-core-buttons=false",
+   "--ui-show-logo=false",
+   "--ui-show-sidebar=true",
+   "--ui-sidebar-show-apps=false",
+   "--ui-sidebar-show-audio-settings=false",
+   "--ui-sidebar-show-files=false",
+   "--ui-sidebar-show-gamepads=false",
+   "--ui-sidebar-show-sharing=false",
+   "--ui-sidebar-show-webcam=false",
+   "--uinput-gamepad=false",
+   "--use-cpu=true",
+   "--webcam-enabled=false",
+   "--webrtc-ice-lite",
+   "--webrtc-ignore-interfaces=br-lab,bridge0,enp67s0,lo,podman0,tailscale0,veth9a,wg0",
+   "--webrtc-public-ip=192.168.2.14",
+   "--webrtc-udp-mux-port=34907",
+   "session"
+  ],
+  "decoy": {
+   "empty": true,
+   "exists": true,
+   "regular": true
+  },
+  "env": [
+   "ADW_DISABLE_PORTAL=1",
+   "CLUTTER_BACKEND=x11",
+   "DBUS_SESSION_BUS_ADDRESS=unix:path=<T>/rt/1000/bus",
+   "DISABLE_WAYLAND=1",
+   "EDY_RDP_SELKIES_INVOCATION=inv-golden",
+   "ELECTRON_OZONE_PLATFORM_HINT=x11",
+   "GDK_BACKEND=x11",
+   "GDK_DEBUG=no-portals",
+   "GIO_USE_PORTALS=0",
+   "GTK_USE_PORTAL=0",
+   "MOZ_ENABLE_WAYLAND=0",
+   "QT_QPA_PLATFORM=xcb",
+   "SDL_VIDEODRIVER=x11",
+   "WAYLAND_DISPLAY=<T>/rt/1000/edy-rdp-selkies-no-wayland",
+   "XDG_SESSION_TYPE=x11"
+  ],
+  "pin_config": "launchers = edy-rdp-selkies-logoff\n",
+  "rc": 0,
+  "reap_calls": [],
+  "x11_calls": [
+   "xhost +SI:localuser:<U> DISPLAY=:7 XAUTHORITY=<T>/rt/1000/Xauthority"
+  ],
+  "x11_files": {
+   "xauth_edy-rdp-selkies": {
+    "content": "COOKIE",
+    "mode": "0o600"
+   }
+  },
+  "xdg_data_dirs_has_selkies_dir_first_of_system": true
  }
 }

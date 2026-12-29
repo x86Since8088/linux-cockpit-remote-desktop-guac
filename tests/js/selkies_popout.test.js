@@ -149,12 +149,12 @@ test("focus gate parks a focus() made before any user activation and performs it
 test("the shell turns the adapters on only for a pop-out boot message", () => {
     const src = read("selkies/selkies-shell.js");
     assert.ok(/if \(m\.popout === true\)/.test(src) && /var cfg = \{ popout: false/.test(src));
-    ["seedSettings(stand", "cfg.popout && isStatusRequest", "cfg.popout ? cfg.hidePauseAfter : null", "cfg.popout && focusGate.park", "this === window && deliverSelfPost(window"].forEach((t) => assert.ok(src.includes(t), t));
+    ["seedSettings(stand", "(cfg.popout || cfg.transport === \"webrtc\") && isStatusRequest", "cfg.popout ? cfg.hidePauseAfter : null", "cfg.popout && focusGate.park", "this === window && deliverSelfPost(window"].forEach((t) => assert.ok(src.includes(t), t));
 });
 
 test("selkies-ui.js: the pop-out frame also delegates screen-wake-lock, the in-page frame does not; the boot message carries the pause setting", () => {
     const src = read("selkies-ui.js");
     assert.ok(src.includes('(popout ? "; screen-wake-lock" : "")'));
     assert.ok(!/focus-without-user-activation[^\n]*setAttribute|setAttribute[^\n]*focus-without-user-activation/.test(src), "an unrecognised token would only add a console warning");
-    assert.ok(src.includes("popout ? popoutBoot(boot) : boot"));
+    assert.ok(src.includes("popout ? popoutBoot(boot) : boot"));      // (1.26.1: the WebRTC transport is added to whichever boot message that is)
 });

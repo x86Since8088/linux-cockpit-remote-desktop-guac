@@ -27,6 +27,15 @@
 #            the private audio sink.
 #   cleanup  (root, from the broker) remove the password and settings files.
 #
+# WebRTC transport (docs/SELKIES.md, "WebRTC transport", since 1.26.1): the DESKTOP (never an application) can run Selkies in webrtc mode.
+#   prepare <uid> <connection> <transport> <port> <ip>   transport websocket|webrtc; for webrtc the port (34900-34963: the Selkies UDP mux
+#                                                         port AND the forwarder's public port) and the forwarder's listen address (an IPv4
+#                                                         literal the broker took from its own allow-list), and <uid>.rtc.json, a LOCAL-ONLY
+#                                                         ICE configuration (no STUN or TURN server at all: a third party is never offered)
+#   run                                                   Selkies is given ONE ICE address, the host-only 10.251.79.1 on edywrtc0, and told
+#                                                         to ignore every other interface; hostile or late-added interfaces are closed by
+#                                                         the nft guard (hardening/edy-rdp-webrtc.nft) whatever this list says
+#
 # One-application sessions (docs/APPS.md, since 1.17.0) have the same four phases with an "-app" suffix and one more argument,
 # the application id: prepare-app|run-app|cleanup-app|reap-app <uid> <app>. They run as the templated user unit
 # edy-rdp-selkies-app@<app>.service, with their own socket, password, settings, private audio sink and instance file:
@@ -65,6 +74,25 @@ uid_policy() {
     shell="$(getent passwd -- "$u" | cut -d: -f7)" || shell=""
     getent passwd -- "$u" >/dev/null || { echo "denied: no such uid" >&2; return 2; }
     case "${shell##*/}" in nologin|false) echo "denied: uid $u has no login shell" >&2; return 2 ;; esac
+    return 0
+}
+
+# The numbers of the WebRTC transport: ONE copy in webrtc/edy_rdp_webrtc.py, checked against these by tests/webrtc_test.py.
+WEBRTC_PORT_MIN=34900; WEBRTC_PORT_MAX=34963; WEBRTC_IFACE=edywrtc0; WEBRTC_ADDR=10.251.79.1
+SYS_NET="${EDY_RDP_SELKIES_SYS_NET:-/sys/class/net}"          # the override exists for the unit tests
+
+# webrtc_args_ok TRANSPORT PORT IP - the strict validation of what the broker hands over (exit status only; the reason goes to stderr).
+webrtc_args_ok() {
+    local t=$1 p=$2 ip=$3 o
+    case "$t" in
+      websocket) [[ -z "$p$ip" ]] || { echo "a websocket desktop takes no webrtc port or address" >&2; return 1; }; return 0 ;;
+      webrtc) ;;
+      *) echo "bad transport (websocket|webrtc)" >&2; return 1 ;;
+    esac
+    [[ "$p" =~ ^[0-9]{5}$ ]] && (( 10#$p >= WEBRTC_PORT_MIN && 10#$p <= WEBRTC_PORT_MAX )) || { echo "bad webrtc port" >&2; return 1; }
+    [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || { echo "bad webrtc address" >&2; return 1; }
+    for o in 1 2 3 4; do (( 10#${BASH_REMATCH[o]} <= 255 )) || { echo "bad webrtc address" >&2; return 1; }; done
+    [[ "$ip" != "$WEBRTC_ADDR" && "$ip" != 127.* && "$ip" != 0.* && "$ip" != 169.254.* ]] || { echo "refused webrtc address" >&2; return 1; }
     return 0
 }
 
@@ -110,6 +138,11 @@ case "$phase" in
     connection="${3:-adaptive}"                                # the desktop's Connection profile (prepare <uid> <connection>)
     if [[ -n "$app" ]]; then audio="${4:-$audio}"; wm="${5:-selkies}"; connection="${6:-adaptive}"; fi
     [[ "$connection" == adaptive || "$connection" == lan ]] || { echo "bad connection profile (adaptive|lan)" >&2; exit 2; }
+    transport=websocket; wr_port=""; wr_ip=""
+    if [[ -z "$app" ]]; then
+        transport="${4:-websocket}"; wr_port="${5:-}"; wr_ip="${6:-}"
+        webrtc_args_ok "$transport" "$wr_port" "$wr_ip" || exit 2
+    fi
     [[ "$audio" == on || "$audio" == off ]] || { echo "bad EDY_RDP_SELKIES_AUDIO (on|off)" >&2; exit 2; }
     [[ "$wm" == selkies || "$wm" == openbox || "$wm" == matchbox ]] || { echo "bad window manager" >&2; exit 2; }
     umask 077
@@ -140,12 +173,19 @@ case "$phase" in
     [[ "$sess" =~ ^[A-Za-z0-9_./\ -]+$ ]] || { echo "bad EDY_RDP_SELKIES_SESSION" >&2; exit 2; }
     tmp="$(mktemp -p "$SECRET_DIR" ".env.XXXXXX")"
     printf 'EDY_RDP_SELKIES_BIN="%s"\nEDY_RDP_SELKIES_SESSION="%s"\nEDY_RDP_SELKIES_AUDIO="%s"\nEDY_RDP_SELKIES_CONNECTION="%s"\n' "$bin" "$sess" "$audio" "$connection" > "$tmp"
+    if [[ "$transport" == webrtc ]]; then
+        printf 'EDY_RDP_SELKIES_TRANSPORT="webrtc"\nEDY_RDP_SELKIES_WEBRTC_PORT="%s"\nEDY_RDP_SELKIES_WEBRTC_IP="%s"\n' "$wr_port" "$wr_ip" >> "$tmp"
+        # a LOCAL-ONLY ICE configuration: no STUN or TURN server of anybody's. (Selkies would otherwise hand the browser Google's, Cloudflare's and
+        # OpenRelay's.) Not a secret: 0644, root-owned, next to the env file.
+        printf '{"lifetimeDuration":"86400s","iceServers":[],"blockStatus":"NOT_BLOCKED","iceTransportPolicy":"all"}\n' > "$SECRET_DIR/$tag.rtc.json"
+        chmod 0644 -- "$SECRET_DIR/$tag.rtc.json"
+    fi
     [[ -z "$app" ]] || printf 'EDY_RDP_SELKIES_APP_WM="%s"\n' "$wm" >> "$tmp"
     chown root:root -- "$tmp"; chmod 0644 -- "$tmp"
     mv -f -- "$tmp" "$envfile"
     ;;
   cleanup|cleanup-app)
-    rm -f -- "$pwfile" "$envfile" "$appfile"
+    rm -f -- "$pwfile" "$envfile" "$appfile" "$SECRET_DIR/$tag.rtc.json"
     ;;
   x11-session|x11-session-app)
     # the background helper of `run` (and the unit tests' entry): args after the uid [app]: the session PID
@@ -195,6 +235,9 @@ case "$phase" in
     [[ "$AUDIO" == on || "$AUDIO" == off ]] || { echo "bad EDY_RDP_SELKIES_AUDIO (on|off)" >&2; exit 2; }
     CONNECTION="${EDY_RDP_SELKIES_CONNECTION:-adaptive}"
     [[ "$CONNECTION" == adaptive || "$CONNECTION" == lan ]] || { echo "bad EDY_RDP_SELKIES_CONNECTION (adaptive|lan)" >&2; exit 2; }
+    TRANSPORT="${EDY_RDP_SELKIES_TRANSPORT:-websocket}"; WR_PORT="${EDY_RDP_SELKIES_WEBRTC_PORT:-}"; WR_IP="${EDY_RDP_SELKIES_WEBRTC_IP:-}"
+    [[ -z "$app" || "$TRANSPORT" == websocket ]] || { echo "an application session runs over WebSocket only" >&2; exit 2; }
+    webrtc_args_ok "$TRANSPORT" "$WR_PORT" "$WR_IP" || exit 2
     [[ -x "$BIN" ]] || { echo "selkies not installed ($BIN)" >&2; exit 3; }
     [[ -r "$pwfile" ]] || { echo "password file missing" >&2; exit 3; }
     [[ -z "$app" || -r "$appfile" ]] || { echo "application profile missing" >&2; exit 3; }
@@ -274,9 +317,28 @@ case "$phase" in
     # in kbps (12 Mbit/s to begin with, the sidebar slider 1 to 50 Mbit/s). A fixed list, never built from input.
     conn_args=()
     if [[ "$CONNECTION" == lan ]]; then conn_args=(--congestion-control=false --video-bitrate=12000,1000-50000); fi
-    # upstream-patch: selkies/0020, selkies/0022
+    # Transport (docs/SELKIES.md, "WebRTC transport"). websocket (the default) is exactly what it always was. webrtc: media, audio and input over
+    # UDP, only the signalling over the (brokered) WebSocket /api/webrtc/signaling/. Selkies gets ONE ICE address (edywrtc0, 10.251.79.1) and ignores
+    # every other interface; the mux port is the forwarder's public port; --webrtc-public-ip is the address the browser used (so the candidate it is
+    # offered is the forwarder's); ICE-lite (the server only answers checks); no STUN/TURN anywhere (rtc config file, and the STUN host is the dead
+    # host-only address, so Selkies never contacts a third party). --enable-dual-mode keeps /api/websockets served too, so the broker can switch
+    # a desktop whose WebRTC did not connect to WebSocket WITHOUT ending it (docs/SELKIES.md).
+    mode_args=(--mode=websockets --enable-dual-mode=false)
+    if [[ "$TRANSPORT" == webrtc ]]; then
+        [[ -d "$SYS_NET/$WEBRTC_IFACE" ]] || { echo "the WebRTC transport is not set up: no interface $WEBRTC_IFACE (edy-rdp-webrtc-net.service)" >&2; exit 3; }
+        [[ -r "$SECRET_DIR/$tag.rtc.json" ]] || { echo "the ICE configuration file is missing" >&2; exit 3; }
+        ignore=""
+        for d in "$SYS_NET"/*; do
+            n="${d##*/}"
+            [[ "$n" != "$WEBRTC_IFACE" && "$n" =~ ^[A-Za-z0-9_.:-]+$ ]] || continue
+            ignore+="${ignore:+,}$n"
+        done
+        mode_args=(--mode=webrtc --enable-dual-mode=true --webrtc-udp-mux-port="$WR_PORT" --webrtc-ice-lite --webrtc-public-ip="$WR_IP"
+                   "--webrtc-ignore-interfaces=$ignore" "--rtc-config-json=$SECRET_DIR/$tag.rtc.json" --stun-host="$WEBRTC_ADDR" --stun-port=3478)
+    fi
+    # upstream-patch: selkies/0020, selkies/0022, selkies/0028
     exec "$BIN" session --host "${sess[@]}" \
-      --mode=websockets --enable-dual-mode=false \
+      "${mode_args[@]}" \
       --use-cpu=true --encoder=h264enc \
       --unix-socket="$sock" \
       --enable-basic-auth=true --basic-auth-user=edy --basic-auth-password-file="$pwfile" \

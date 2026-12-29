@@ -195,6 +195,34 @@
     //    shell answers it locally and never touches the network.
     // upstream-patch: selkies/0008
     var STATUS_BODY = JSON.stringify({ current_mode: "websockets", enable_dual_mode: false });
+    // The WebRTC transport (docs/SELKIES.md, "WebRTC transport"): the page's boot message says {transport: "webrtc"} for a desktop that runs it; then the
+    // client is told so (the mode switcher stays hidden: the page offers its own, deliberate fallback), its WebSocket is the SIGNALLING one, and its
+    // /api/turn request is answered here with a configuration that has NO ICE server (the server's own default would name Google, Cloudflare and OpenRelay).
+    // upstream-patch: selkies/0027
+    var STATUS_BODY_RTC = JSON.stringify({ current_mode: "webrtc", enable_dual_mode: false });
+    function statusBodyFor(transport) { return transport === "webrtc" ? STATUS_BODY_RTC : STATUS_BODY; }
+    var TURN_BODY = JSON.stringify({ iceServers: [], iceTransportPolicy: "all", blockStatus: "NOT_BLOCKED", lifetimeDuration: "86400s" });
+    var SIGNAL_PATH = "/api/webrtc/signaling/";
+    function isTurnRequest(input, docUrl) {
+        try {
+            var raw = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : String(input));
+            var u = new URL(raw, docUrl), d = new URL(docUrl);
+            return u.protocol === d.protocol && u.host === d.host && /\/api\/turn$/.test(u.pathname);
+        } catch (e) { return false; }
+    }
+    // The ICE configuration a client may build a connection with: never a STUN or TURN server (a third party would learn the user's address and
+    // could be handed media), never relay-only. Whatever the client passes, the connection is made with host candidates only.
+    function sanitizeRtcConfig(c) {
+        var o = {};
+        if (c && typeof c === "object") Object.keys(c).forEach(function (k) { if (k !== "iceServers" && k !== "iceTransportPolicy") o[k] = c[k]; });
+        o.iceServers = []; o.iceTransportPolicy = "all";
+        return o;
+    }
+    // a signalling or media WebSocket URL of THIS document: which path is ours depends on the transport
+    function wsPathKind(pathname, transport) {
+        if (transport === "webrtc") return /\/api\/webrtc\/signaling\/?$/.test(pathname) ? "signal" : null;
+        return /\/api\/websockets$/.test(pathname) ? "ws" : null;
+    }
     function isStatusRequest(input, docUrl) {
         try {
             var raw = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : String(input));
@@ -472,7 +500,8 @@
     var api = { createMuter: createMuter, cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, createEscLadder: createEscLadder, escPlan: escPlan, ESC_RELEASE_MOUSE_MS: ESC_RELEASE_MOUSE_MS, ESC_EXIT_FULLSCREEN_MS: ESC_EXIT_FULLSCREEN_MS, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
                 rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
                 storagePrefix: storagePrefix, settingsSeeds: settingsSeeds, seedSettings: seedSettings, createHideDebounce: createHideDebounce,
-                isHideHandler: isHideHandler, isStatusRequest: isStatusRequest, STATUS_BODY: STATUS_BODY, classicInlineWorkers: classicInlineWorkers,
+                isHideHandler: isHideHandler, isStatusRequest: isStatusRequest, STATUS_BODY: STATUS_BODY, statusBodyFor: statusBodyFor, isTurnRequest: isTurnRequest,
+                TURN_BODY: TURN_BODY, sanitizeRtcConfig: sanitizeRtcConfig, wsPathKind: wsPathKind, SIGNAL_PATH: SIGNAL_PATH, classicInlineWorkers: classicInlineWorkers,
                 isRefusedSelfPost: isRefusedSelfPost, deliverSelfPost: deliverSelfPost, createFocusGate: createFocusGate,
                 createClipAssembler: createClipAssembler, clipSetMessages: clipSetMessages, isPasteKey: isPasteKey, createPasteGate: createPasteGate, b64ToText: b64ToText, CLIP_MAX: CLIP_MAX,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
@@ -486,7 +515,7 @@
     function defineAll(name, value) {
         try { Object.defineProperty(window, name, { value: value, configurable: true }); } catch (e) { /* keep going */ }
     }
-    var cfg = { popout: false, hidePauseAfter: 10, clip: false };       // set by the boot message; every pop-out adapter reads it when it runs
+    var cfg = { popout: false, hidePauseAfter: 10, clip: false, transport: "websocket" };       // set by the boot message; every pop-out adapter reads it when it runs
     var stand = memStorage();
     defineAll("localStorage", stand);
     defineAll("sessionStorage", memStorage());
@@ -499,9 +528,11 @@
     if (typeof window.fetch === "function") {
         var nativeFetch = window.fetch;
         window.fetch = function (input, init) {
-            // upstream-patch: selkies/0008
-            if (cfg.popout && isStatusRequest(input, window.location.href))
-                return Promise.resolve(new Response(STATUS_BODY, { status: 200, headers: { "Content-Type": "application/json" } }));
+            // upstream-patch: selkies/0008, selkies/0027
+            if ((cfg.popout || cfg.transport === "webrtc") && isStatusRequest(input, window.location.href))
+                return Promise.resolve(new Response(statusBodyFor(cfg.transport), { status: 200, headers: { "Content-Type": "application/json" } }));
+            if (cfg.transport === "webrtc" && isTurnRequest(input, window.location.href))
+                return Promise.resolve(new Response(TURN_BODY, { status: 200, headers: { "Content-Type": "application/json" } }));
             if (selfFetchDenied(input, window.location.href))
                 return Promise.reject(new TypeError("Failed to fetch (not available inside the sandboxed frame)"));
             return nativeFetch.apply(window, arguments);
@@ -603,7 +634,7 @@
             sockets[this._id] = this;
             var self = this;
             if (!port) { setTimeout(function () { self._closed(1006, "no-broker", false); }, 0); return; }
-            send({ t: "open", id: this._id, path: "/api/websockets" + u.search, protocols: protos.join(", ") });
+            send({ t: "open", id: this._id, path: (cfg.transport === "webrtc" ? SIGNAL_PATH : "/api/websockets") + u.search, protocols: protos.join(", ") });   // upstream-patch: selkies/0027
         }
         _emit(type, init) {
             var e = new Event(type);
@@ -650,13 +681,37 @@
         var u;
         try { u = new URL(url, window.location.href); } catch (e) { u = null; }
         // the document's REAL host (location.href keeps it even though location.origin is "null")
-        if (u && u.host === new URL(window.location.href).host && /\/api\/websockets$/.test(u.pathname))
+        if (u && u.host === new URL(window.location.href).host && wsPathKind(u.pathname, cfg.transport))          // upstream-patch: selkies/0027
             return new BrokerWebSocket(url, protocols);
         return protocols === undefined ? new Native(url) : new Native(url, protocols);   // blocked by connect-src anyway
     }
     Shim.prototype = Native.prototype;
     ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (k) { Shim[k] = Native[k]; });
     window.WebSocket = Shim;
+
+    // ---- 2b. RTCPeerConnection (upstream-patch: selkies/0027) ------------------------------------------------------------------------
+    // The package CSP cannot close the UDP path (connect-src does not govern WebRTC, and Chromium 151 does not honour a `webrtc 'block'` directive:
+    // docs/SELKIES.md), so the shell does what it can. A WebSocket desktop has no use for WebRTC: the constructor throws. A WebRTC desktop gets a
+    // connection with no ICE server at all, and the page is told every state change (to show the fallback when it never connects). This is a
+    // defence in depth against a mistake or a changed upstream default, NOT a boundary against hostile code inside the frame (docs/SELKIES.md).
+    (function () {
+        var Native = window.RTCPeerConnection;
+        if (typeof Native !== "function") return;
+        function Guard(config, constraints) {
+            if (cfg.transport !== "webrtc") throw new DOMException("WebRTC is not used by this session", "NotSupportedError");
+            var pc = new Native(sanitizeRtcConfig(config), constraints);
+            var report = function () { send({ t: "rtc", state: String(pc.connectionState || ""), ice: String(pc.iceConnectionState || "") }); };
+            pc.addEventListener("connectionstatechange", report);
+            pc.addEventListener("iceconnectionstatechange", report);
+            return pc;
+        }
+        Guard.prototype = Native.prototype;
+        if (typeof Native.generateCertificate === "function") Guard.generateCertificate = Native.generateCertificate.bind(Native);
+        var nativeSet = Native.prototype.setConfiguration;
+        if (typeof nativeSet === "function") Native.prototype.setConfiguration = function (c) { return nativeSet.call(this, sanitizeRtcConfig(c)); };
+        defineAll("RTCPeerConnection", Guard);
+        defineAll("webkitRTCPeerConnection", Guard);
+    })();
 
     function onPortMessage(ev) {
         var m = ev.data;
@@ -695,6 +750,7 @@
         if (booted) return;
         booted = true;
         var modules = m.modules, entry = m.entry;
+        if (m.transport === "webrtc") cfg.transport = "webrtc";    // upstream-patch: selkies/0027 (set once, before the client starts)
         if (m.popout === true) {                                  // a pop-out window (selkies-ui.js): the pop-out adapters switch on
             cfg.popout = true;
             cfg.clip = m.clip === true;

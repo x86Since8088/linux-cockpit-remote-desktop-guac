@@ -97,6 +97,12 @@
         <label for="opt-connection" title="Applied when the desktop starts. Adaptive lets Selkies lower the video rate when it thinks the path is slow. Fixed rate turns that off and holds 12 Mbit/s: for a wired or good Wi-Fi link where the rate cuts and the Poor connection banner are false alarms.">Connection</label>
         <select id="opt-connection"><option value="adaptive" selected>Adaptive (recommended)</option><option value="lan">Fixed rate (fast LAN or Wi-Fi)</option></select>
       </div>
+      <!-- The Selkies transport (schema "transport"; sent with the start request as tr=, applied when the desktop starts). WebRTC is offered only to a client that opened Cockpit directly on one of this host's addresses; the note says why it is unavailable. -->
+      <div class="f" id="transportwrap" hidden>
+        <label for="opt-transport" title="Applied when the desktop starts. WebSocket carries the picture, sound and input through this Cockpit connection and works everywhere. WebRTC sends them as UDP straight between your browser and this host: lower latency on a LAN or VPN, only when you opened Cockpit on one of this host's own addresses.">Transport</label>
+        <select id="opt-transport"><option value="websocket" selected>WebSocket (through Cockpit)</option><option value="webrtc">WebRTC (UDP, direct LAN or VPN)</option></select>
+        <span class="hint" id="transportnote"></span>
+      </div>
       <div class="f" id="hostwrap" hidden>
         <label for="host">Remote host</label>
         <input id="host" type="text" name="rdp-remote-host" placeholder="192.0.2.20"

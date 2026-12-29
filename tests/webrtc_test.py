@@ -384,6 +384,15 @@ class ForwarderTest(unittest.IsolatedAsyncioTestCase):
         for secret in (PW, UF, "127.0.0.3"):
             self.assertNotIn(secret, out)
 
+    async def test_route_names_our_own_return_address(self):
+        f = F.Forwarder(["127.0.0.1"], [ipaddress.ip_network("127.0.0.0/8")], internal="127.0.0.1", port_min=self.base, port_max=self.base + 7)
+        self.assertEqual(f.route("127.0.0.5"), {"ok": True, "src": "127.0.0.1"})
+        self.assertEqual(f.route("8.8.8.8")["error"], "bad-client")                 # not a private client network: never even asked of the kernel
+        self.assertEqual(f.route("nope")["error"], "bad-client")
+        f2 = F.Forwarder(["192.168.9.9"], [ipaddress.ip_network("127.0.0.0/8")], internal="127.0.0.1", port_min=self.base, port_max=self.base + 7)
+        self.assertEqual(f2.route("127.0.0.5")["error"], "not-listed")              # the route leaves from an address that is not a listed one
+        self.assertEqual((await f.ctl_dispatch({"op": "route", "client": "127.0.0.5"}))["src"], "127.0.0.1")
+
     async def test_session_limit(self):
         f = F.Forwarder(["127.0.0.2"], [ipaddress.ip_network("127.0.0.0/8")], internal="127.0.0.1", port_min=self.base, port_max=self.base + 7, max_sessions=1)
         self.assertTrue((await f.register(dict(port=self.base + 1, listen="127.0.0.2", client="127.0.0.3", ufrag=UF, pwd=PW)))["ok"])

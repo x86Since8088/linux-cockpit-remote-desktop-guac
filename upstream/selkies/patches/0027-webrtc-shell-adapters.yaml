@@ -1,0 +1,37 @@
+# edy-rdp:schema upstream-patch
+id: "0027"
+slug: webrtc-shell-adapters
+title: "WebRTC transport: status, signalling path, local /api/turn, and an RTCPeerConnection with no ICE server"
+why: >-
+  The opt-in WebRTC transport (docs/SELKIES.md, "WebRTC transport", 1.26.1) runs Selkies with --mode=webrtc. The client then (1) asks
+  fetch(`${base}/api/status`) which mode runs and expects {"current_mode":"webrtc"}; the shell answers it locally (for the in-page view too,
+  not only a pop-out), (2) opens ITS ONE WebSocket on /api/webrtc/signaling/ instead of /api/websockets: the shell's WebSocket replacement
+  carries it to the broker, which allows exactly the path of the session's transport, (3) fetches /api/turn for its ICE configuration, whose
+  server default names Google, Cloudflare and OpenRelay STUN/TURN servers: the shell answers with a configuration that has NO ICE server, and
+  (4) builds `new RTCPeerConnection(config)`: the shell passes it through a guard that removes any ICE server and a relay-only policy
+  (defence in depth: the server is also started with --rtc-config-json holding no server, and the STUN host is the dead host-only address),
+  reports its connection states to the page (the fallback to WebSocket), and makes the constructor throw in a WebSocket desktop. Depends on the
+  client keeping those four requests/constructions in that shape.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["statusBodyFor", "isTurnRequest", "TURN_BODY", "sanitizeRtcConfig", "wsPathKind", "SIGNAL_PATH", "Guard"]
+targets:
+  - glob: "selkies-core.js"
+anchors:
+  - file: "selkies-core.js"
+    literal: "/api/turn"
+    note: "the ICE configuration request the shell answers locally"
+  - file: "selkies-core.js"
+    literal: "iceServers"
+    note: "the peer configuration the client builds (the guard removes every server)"
+  - file: "selkies-core.js"
+    literal: "Failed to fetch TURN server details"
+    note: "the client tolerates the answer being unavailable"
+  - file: "assets/main-*.js"
+    literal: "/api/status"
+    note: "the startup mode probe"
+  - file: "assets/main-*.js"
+    literal: "current_mode"
