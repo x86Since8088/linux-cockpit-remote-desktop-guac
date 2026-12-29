@@ -99,7 +99,8 @@
         function state() {
             return { phase: phase, haveKey: !!key, expInMs: key ? Math.max(0, expMs - now()) : 0,
                      ttlMs: ttlMs, renewals: renewals, reissues: reissues, error: lastError,
-                     streams: streams.length, superseded: superseded, sid: publicId, target: targetEnded };
+                     streams: streams.length, superseded: superseded, sid: publicId, target: targetEnded,
+                     transport: transport, transportWanted: transportWanted };
         }
 
         // ---- one request/response over a fresh short channel --------------------
@@ -142,7 +143,7 @@
                               Math.max(5000, ttlMs / 2));
         }
 
-        function probe() { return rpc({ op: "probe" }, 15000); }
+        function probe() { var h = hostHint(); return rpc(h ? { op: "probe", host: h } : { op: "probe" }, 15000); }
         // The caller's desktops with their timers (administrators: everyone's), and a change of one's timers.
         function list() { return rpc({ op: "list" }, 15000); }
         // The shims (docs/SHIMS.md) matching an application profile (the broker validates it) or the plain desktop of `mode`, and the
@@ -155,6 +156,17 @@
         function setTimers(t) { startTimers = t || null; }
         var startConnection = null;  // the Session window's Connection profile ("adaptive" | "lan"), sent with every desktop `start`; the broker allow-lists it
         function setConnection(c) { startConnection = c === "lan" || c === "adaptive" ? c : null; }
+        // The Session window's Transport ("websocket" | "webrtc", docs/SELKIES.md "WebRTC transport"), sent with every desktop `start`; the broker allow-lists it
+        // and decides (from the Cockpit login and the route, never from this page) whether WebRTC may be used. A running desktop keeps the transport it
+        // started with: the reply says which ("transport"), and `transportWanted` when that is not what was asked for.
+        var startTransport = null, transport = "websocket", transportWanted = null;
+        function setTransport(t) { startTransport = t === "webrtc" || t === "websocket" ? t : null; }
+        // The page's host name as a HINT for availability only (an IPv4 literal, else nothing is sent): the broker never takes an address from it.
+        function hostHint() {
+            var h = global.location && typeof global.location.hostname === "string" ? global.location.hostname : "";
+            return /^[0-9.]{7,15}$/.test(h) ? h : "";
+        }
+        function switchTransport() { return publicId ? rpc({ op: "switch-transport", public: publicId }, 30000) : Promise.reject(new Error("no session")); }
         // The companion account (the broker acts only on the caller's own): status, set up (a few seconds), turn off.
         function companionStatus() { return rpc({ op: "companion-status" }, 15000); }
         function companionEnable() { return rpc({ op: "companion-enable" }, 120000); }
@@ -192,6 +204,7 @@
             if (app && app.resume) req = app.sid ? { op: "resume", mode: mode, app: app.resume, public: app.sid } : { op: "resume", mode: mode, app: app.resume };
             else if (app) { req.mode = mode; if (app.app) req.app = app.app; else req.catalog = app.catalog; }
             if (startConnection && !app && req.op === "start") req.connection = startConnection;
+            if (startTransport && !app && req.op === "start") { req.transport = startTransport; if (startTransport === "webrtc" && hostHint()) req.host = hostHint(); }
             if (startTimers && !app) { req.timers = startTimers; startTimers = null; }
             return rpc(req, 90000).then(function (r) {
                 if (!r || !r.ok) {
@@ -200,6 +213,7 @@
                 }
                 handle = r.session;
                 publicId = typeof r.public === "string" ? r.public : null;
+                if (!app) { transport = r.transport === "webrtc" ? "webrtc" : "websocket"; transportWanted = r.transport_wanted === "webrtc" || r.transport_wanted === "websocket" ? r.transport_wanted : null; }
                 ttlMs = (r.ttl || 600) * 1000;
                 return rpc({ op: "issue", session: handle }, 30000);
             }).then(function (r) {
@@ -292,7 +306,9 @@
                     });
                 });
                 ch.addEventListener("close", function (ev, o) { fin(1006, (o && o.problem) || "closed"); });
-                ch.send(ctrlFrame({ op: "attach", key: k, path: path, protocols: protocols || "", client: clientId }));
+                var areq = { op: "attach", key: k, path: path, protocols: protocols || "", client: clientId };
+                if (/^\/api\/webrtc\/signaling\//.test(path) && hostHint()) areq.host = hostHint();      // the page's address, a hint the broker re-checks (never trusted)
+                ch.send(ctrlFrame(areq));
             }).catch(function (e) { fin(1006, (e && e.message) || "no key"); });
             return self;
         }
@@ -344,7 +360,7 @@
                 return true;
             }, function () { return false; });
         }
-        return { probe: probe, list: list, shims: shims, shimsReport: shimsReport, stopPublic: stopPublic, setTimersOf: setTimersOf, appOp: appOp, setTimers: setTimers, setConnection: setConnection, companionStatus: companionStatus, companionEnable: companionEnable,
+        return { probe: probe, list: list, shims: shims, shimsReport: shimsReport, stopPublic: stopPublic, setTimersOf: setTimersOf, appOp: appOp, setTimers: setTimers, setConnection: setConnection, setTransport: setTransport, switchTransport: switchTransport, companionStatus: companionStatus, companionEnable: companionEnable,
                  companionDisable: companionDisable, setMode: setMode, setApp: setApp, begin: begin, refresh: refresh, openStream: openStream,
                  release: release, end: end, state: state, takeBack: takeBack, sessionGone: sessionGone };
     }
@@ -438,7 +454,8 @@
     // The frame is untrusted (it runs a third-party client under a relaxed CSP). It can ask for exactly
     // three things over its port: open a stream to /api/websockets, send bytes on a stream it opened, close
     // it. Everything else, and anything malformed, is dropped; a protocol violation closes the whole bridge.
-    var PATH_RE = /^\/api\/websockets(\?[A-Za-z0-9_.=&%~-]{0,256})?$/;
+    var PATH_RE = /^\/api\/(websockets|webrtc\/signaling\/)(\?[A-Za-z0-9_.=&%~-]{0,256})?$/;     // the media/input WebSocket, or a WebRTC desktop's signalling one (the broker allows the one of the session's transport)
+    var RTC_STATES = { "": 1, "new": 1, connecting: 1, connected: 1, checking: 1, completed: 1, disconnected: 1, failed: 1, closed: 1 };
     var PROTO_RE = /^[A-Za-z0-9_.=+\/, -]{0,512}$/;
     var MAX_MSG = 8 * 1024 * 1024;
     var CLIP_MAX = 1024 * 1024;        // bytes of clipboard text forwarded either way (a pop-out's clipboard bridge)
@@ -488,6 +505,10 @@
                 if (m.kind === 1 && typeof m.data === "string" && m.data.length <= MAX_MSG) st.send(1, enc.encode(m.data));
                 else if (m.kind === 2 && m.data instanceof ArrayBuffer && m.data.byteLength <= MAX_MSG) st.send(2, new Uint8Array(m.data));
                 else return bad("bad send");
+            } else if (m.t === "rtc") {
+                // The frame reports its WebRTC connection's state (selkies/0027): fixed words only, never data. The page decides what a state means.
+                if (typeof m.state !== "string" || typeof m.ice !== "string" || !has(RTC_STATES, m.state) || !has(RTC_STATES, m.ice)) return bad("bad rtc state");
+                if (opts.onRtc) opts.onRtc(m.state, m.ice);
             } else if (m.t === "close") {
                 if (streams[id]) streams[id].close();
             } else if (opts.onClip && (m.t === "clip-out" || m.t === "clip-need" || m.t === "clip-gesture")) {
@@ -573,7 +594,35 @@
                  state: function () { return state; }, pending: function () { return pending !== null; } };
     }
 
-    var api = { create: create, createIdleWatcher: createIdleWatcher, createPortBridge: createPortBridge, createClipboardSync: createClipboardSync, CLIP_MAX: CLIP_MAX, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
+    // ---- the WebRTC fallback decision (docs/SELKIES.md, "WebRTC transport"), pure so it is testable ----------------------------------------------
+    // Fed by the page: start() when the signalling stream opens, state() with every connection state the frame reports, closed() when a stream
+    // closes. It calls onFail(reason) at most once per start(): "failed" (ICE failed), "timeout" (not connected within timeoutMs of the stream opening),
+    // "signalling" (the stream closed twice and never connected) or "lost" (connected once, then failed or stayed disconnected). onUp() fires when connected.
+    // It decides nothing about the desktop: it never closes, switches or ends anything.
+    function createRtcWatch(o) {
+        var timer = null, up = false, failed = false, closes = 0, lostTimer = null;
+        var setT = o.setT || function (f, ms) { return global.setTimeout(f, ms); }, clrT = o.clrT || function (t) { global.clearTimeout(t); };
+        var timeoutMs = o.timeoutMs || 8000, lostMs = o.lostMs || 10000;
+        function fail(why) { if (failed) return; failed = true; clrT(timer); clrT(lostTimer); timer = lostTimer = null; o.onFail(why); }
+        return {
+            start: function () { failed = false; clrT(timer); if (!up) timer = setT(function () { timer = null; if (!up) fail("timeout"); }, timeoutMs); },
+            state: function (st, ice) {
+                if (st === "connected" || ((st === "" || st === "new") && (ice === "connected" || ice === "completed"))) {
+                    clrT(timer); clrT(lostTimer); timer = lostTimer = null; failed = false;
+                    if (!up) { up = true; if (o.onUp) o.onUp(); }
+                    return;
+                }
+                if (st === "failed" || ice === "failed") { fail(up ? "lost" : "failed"); return; }
+                if (st === "disconnected" && up && !lostTimer) lostTimer = setT(function () { lostTimer = null; fail("lost"); }, lostMs);
+            },
+            closed: function () { if (!up) { closes++; if (closes >= 2) fail("signalling"); } },
+            stop: function () { clrT(timer); clrT(lostTimer); timer = lostTimer = null; },
+            connected: function () { return up; },
+            reset: function () { clrT(timer); clrT(lostTimer); timer = lostTimer = null; up = false; failed = false; closes = 0; }
+        };
+    }
+
+    var api = { create: create, createRtcWatch: createRtcWatch, createIdleWatcher: createIdleWatcher, createPortBridge: createPortBridge, createClipboardSync: createClipboardSync, CLIP_MAX: CLIP_MAX, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
     if (typeof module !== "undefined" && module.exports) module.exports = api;
     else global.GuacSelkiesLib = api;
 })(typeof window !== "undefined" ? window : globalThis);

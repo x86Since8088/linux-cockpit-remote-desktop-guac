@@ -219,6 +219,15 @@
       ],
       "default": "adaptive",
       "description": "Selkies desktop only, applied when the desktop starts (a running desktop keeps the profile it started with until it is stopped). adaptive: Selkies' own congestion control steers the video rate to what the path carries (the default; right for the internet and a steady link). lan: congestion control off and a fixed bitrate (12 Mbit/s to begin with, 1 to 50 Mbit/s in the sidebar), for a wired or good Wi-Fi link where the rate cuts and the Poor connection banner are false alarms. A path slower than the fixed rate lags or drops frames instead of lowering the quality."
+    },
+    "transport": {
+      "title": "Transport",
+      "enum": [
+        "websocket",
+        "webrtc"
+      ],
+      "default": "websocket",
+      "description": "Selkies desktop only, applied when the desktop starts (a running desktop keeps the transport it started with until it is stopped). websocket: video, audio and input travel through this Cockpit connection (the default; works everywhere, including behind a front door). webrtc: they travel as UDP straight between your browser and this host, for a client that opened Cockpit DIRECTLY on one of this host's own addresses (the LAN, VPN or tailnet address); only the signalling uses the WebSocket. It is unavailable behind a front door or any other name, from a network the host does not serve, and where the forwarder is not enabled; the Session window then says why. If WebRTC does not connect, the page says so and offers WebSocket without ending the desktop."
     }
   },
   "required": [
@@ -257,7 +266,8 @@
     "tlife",
     "open_in",
     "hide_pause_after",
-    "connection"
+    "connection",
+    "transport"
   ],
   "x-fields": {
     "target": {
@@ -594,6 +604,90 @@
             "then": {
               "visible": true
             }
+          }
+        ]
+      }
+    },
+    "transport": {
+      "id": "opt-transport",
+      "kind": "select",
+      "wrap": "transportwrap",
+      "noteId": "transportnote",
+      "optionLabels": {
+        "websocket": "WebSocket (through Cockpit)",
+        "webrtc": "WebRTC (UDP, direct LAN or VPN)"
+      },
+      "base": {
+        "visible": false,
+        "requires": {
+          "visible": "selkies.installed"
+        },
+        "options": {
+          "websocket": {
+            "label": "WebSocket (through Cockpit)"
+          },
+          "webrtc": {
+            "label": "WebRTC (UDP, direct LAN or VPN)",
+            "disabled": true,
+            "reason": "{webrtc.why}"
+          }
+        },
+        "rules": [
+          {
+            "if": {
+              "target": "isolated",
+              "streaming": "selkies"
+            },
+            "then": {
+              "visible": true
+            }
+          },
+          {
+            "if": {
+              "target": "isolated",
+              "streaming": "selkies",
+              "webrtc.available": true
+            },
+            "then": {
+              "options": {
+                "webrtc": {
+                  "disabled": false,
+                  "reason": ""
+                }
+              }
+            }
+          }
+        ],
+        "notes": [
+          {
+            "if": {
+              "target": "isolated",
+              "streaming": "selkies",
+              "webrtc.available": false
+            },
+            "text": "WebRTC is not available here: {webrtc.why}. WebSocket works everywhere."
+          },
+          {
+            "if": {
+              "target": "isolated",
+              "streaming": "selkies",
+              "webrtc.available": true
+            },
+            "text": "Media and input go as UDP straight to this host; if WebRTC does not connect you are offered WebSocket without losing the desktop."
+          },
+          {
+            "if": {
+              "target": "isolated",
+              "streaming": "selkies",
+              "transport": "webrtc"
+            },
+            "text": "The no-input timer does not apply to a WebRTC desktop (the host cannot see input sent over UDP, so it cannot tell a desktop in use from an idle one); the disconnected timer and the maximum lifetime still do."
+          },
+          {
+            "if": {
+              "active": true
+            },
+            "text": "Applies when the desktop starts: a running desktop keeps its transport."
           }
         ]
       }
@@ -1044,5 +1138,18 @@
       "managed": false,
       "remote": true
     }
+  },
+  "x-rtc": {
+    "why": {
+      "timeout": "WebRTC did not connect within 8 seconds (UDP between this browser and the host may be blocked, or this browser reaches the host from another address than the one Cockpit saw).",
+      "failed": "WebRTC could not connect (the browser's connectivity checks failed).",
+      "signalling": "WebRTC could not start: the host refused or dropped its set-up twice.",
+      "lost": "The WebRTC connection was lost."
+    },
+    "failed": "{why} Your desktop and everything running in it is still there and nothing has been closed.",
+    "button": "Use WebSocket instead",
+    "switching": "Switching to WebSocket…",
+    "cannotSwitch": "The desktop could not be switched to WebSocket while it runs. Its applications are still running. End the desktop and start it again over WebSocket? Unsaved work in it is lost.",
+    "kept": "Still trying WebRTC. The desktop was not changed."
   }
 }

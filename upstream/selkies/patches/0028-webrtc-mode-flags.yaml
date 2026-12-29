@@ -1,0 +1,32 @@
+# edy-rdp:schema upstream-patch
+id: "0028"
+slug: webrtc-mode-flags
+title: "The server flags of a WebRTC desktop, and the signalling and switch endpoints"
+why: >-
+  A WebRTC desktop (1.26.1) is started with --mode=webrtc --enable-dual-mode=true --webrtc-udp-mux-port=PORT --webrtc-ice-lite
+  --webrtc-public-ip=ADDR --webrtc-ignore-interfaces=ALL-BUT-ONE --rtc-config-json=FILE --stun-host=10.251.79.1 --stun-port=3478
+  (edy-rdp-selkies-start.sh). Verified against 2.3.0: the mux port is bound once on every address that is not ignored (never loopback), ICE-lite
+  answers checks and sends none, --webrtc-public-ip replaces the host candidate's address, --rtc-config-json overrides every STUN/TURN
+  setting. The public port MUST equal the mux port (the candidate carries one number). The WebSocket /api/webrtc/signaling/ is the only
+  WebSocket in that mode (/api/websockets answers 409 unless dual mode is on) and POST /api/switch with {"mode":"websockets"} on the
+  session's own unix socket switches a running desktop to WebSocket without ending it (the broker's fallback). A flag that disappears makes
+  the session not start; a changed default could bind more addresses (the nft guard hardening/edy-rdp-webrtc.nft closes the range regardless).
+kind: behaviour-dependency
+status: active
+tree: server
+implementation:
+  file: selkies/edy-rdp-selkies-start.sh
+probes:
+  - kind: command
+    argv: ["{binary}", "--help"]
+    contains_all:
+      - "--webrtc-udp-mux-port"
+      - "--webrtc-ice-lite"
+      - "--webrtc-public-ip"
+      - "--webrtc-ignore-interfaces"
+      - "--rtc-config-json"
+      - "--stun-host"
+      - "--stun-port"
+      - "--enable-dual-mode"
+  - kind: binary-contains
+    contains_all: ["/api/webrtc/signaling/", "/api/switch", "/api/turn"]

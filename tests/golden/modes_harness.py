@@ -26,7 +26,7 @@ def norm(text, t):
     return text.replace(t, "<T>").replace("localuser:" + pwd.getpwuid(ME).pw_name, "localuser:<U>")
 
 
-def capture_one(script, runs_in, session, existing_gdk_debug=None, connection=None):
+def capture_one(script, runs_in, session, existing_gdk_debug=None, connection=None, transport=None):
     t = tempfile.mkdtemp(prefix="edy-golden-")
     rt = os.path.join(t, "rt"); d = os.path.join(rt, str(ME)); os.makedirs(d, mode=0o700)
     secret = os.path.join(t, "secret"); os.makedirs(secret)
@@ -55,6 +55,13 @@ def capture_one(script, runs_in, session, existing_gdk_debug=None, connection=No
         base["GDK_DEBUG"] = existing_gdk_debug
     if connection:
         base["EDY_RDP_SELKIES_CONNECTION"] = connection      # the Connection profile the prepare phase handed over (1.25.5)
+    if transport == "webrtc":                                # the WebRTC desktop (1.26.1): the prepare phase's hand-over, and a fake /sys/class/net
+        base.update(EDY_RDP_SELKIES_TRANSPORT="webrtc", EDY_RDP_SELKIES_WEBRTC_PORT="34907", EDY_RDP_SELKIES_WEBRTC_IP="192.168.2.14")
+        sysnet = os.path.join(t, "sysnet")
+        for n in ("lo", "enp67s0", "bridge0", "wg0", "tailscale0", "podman0", "edywrtc0", "br-lab", "veth9a"):
+            os.makedirs(os.path.join(sysnet, n))
+        base["EDY_RDP_SELKIES_SYS_NET"] = sysnet
+        open(os.path.join(secret, "%d.rtc.json" % ME), "w").write("{}")
     phase, extra = ("run", []) if session == "desktop" else ("run-app", ["gimp"])
     # the background helper `run` starts must not race the explicit one below: it gives up at once (wait 0)
     r = subprocess.run(["bash", script, phase, str(ME)] + extra, capture_output=True, text=True, env=dict(base, EDY_RDP_SELKIES_X11_WAIT="0"), timeout=60)
@@ -64,7 +71,7 @@ def capture_one(script, runs_in, session, existing_gdk_debug=None, connection=No
     out["env"] = sorted(norm(l, t) for l in env if l.split("=", 1)[0] in WATCH)
     xdd = [l for l in env if l.startswith("XDG_DATA_DIRS=")]
     out["xdg_data_dirs_has_selkies_dir_first_of_system"] = bool(xdd) and "/usr/share/edy-rdp/selkies-desktop:/usr/local/share:/usr/share" in xdd[0]
-    out["args"] = sorted(a for a in (open(fake + ".args").read().splitlines() if os.path.exists(fake + ".args") else [])
+    out["args"] = sorted(norm(a, t) for a in (open(fake + ".args").read().splitlines() if os.path.exists(fake + ".args") else [])
                          if not a.startswith("--unix-socket") and not a.startswith("--basic-auth-password-file"))
     nowl = os.path.join(d, "edy-rdp-selkies-no-wayland")
     out["decoy"] = {"exists": os.path.lexists(nowl), "regular": os.path.isfile(nowl) and not os.path.islink(nowl), "empty": os.path.isfile(nowl) and os.path.getsize(nowl) == 0}
@@ -106,6 +113,7 @@ def capture(script_dir):
         res["%s/%s" % (runs_in, session)] = capture_one(script, runs_in, session)
     res["login/desktop+gdk_debug"] = capture_one(script, "login", "desktop", "gl-disable")
     res["login/desktop+connection_lan"] = capture_one(script, "login", "desktop", None, "lan")
+    res["login/desktop+webrtc"] = capture_one(script, "login", "desktop", None, None, "webrtc")
     return res
 
 

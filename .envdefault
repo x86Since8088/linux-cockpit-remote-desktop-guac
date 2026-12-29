@@ -244,6 +244,9 @@ EDY_RDP_WEBRTC_LISTEN_ADDRS=
 # Networks a client may be in (private ranges and 100.64.0.0/10 only; a public network is refused). The broker restricts each session to
 # the ONE address the Cockpit login came from; this list is the outer bound.
 #EDY_RDP_WEBRTC_CLIENT_NETS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10
+# Addresses of reverse proxies (a front door) whose Cockpit logins must never be offered WebRTC (comma-separated IPv4). Optional extra: a page
+# opened on a name is already refused.
+#EDY_RDP_WEBRTC_PROXY_IPS=
 
 # --- the 3390 "Remote Login" door -------------------------------------------
 
