@@ -3423,6 +3423,7 @@ class FakePlanner(WP.Planner):
         self.plans = []
         self.reply = {"ok": True}
         self.ctl = self._ctl
+        self.bound = {}               # port -> uids of the sockets "bound" on the host-only address (what /proc/net/udp would show)
 
     def _ctl(self, obj, **kw):
         self.calls.append(obj)
@@ -3433,6 +3434,9 @@ class FakePlanner(WP.Planner):
     def plan(self, uid, pid, host):
         self.plans.append((uid, pid, host))
         return dict(self.result)
+
+    def internal_sockets(self, port):
+        return list(self.bound.get(port, []))
 
 
 class WebRtcBroker(unittest.TestCase):
@@ -3448,7 +3452,8 @@ class WebRtcBroker(unittest.TestCase):
         class Sd(FakeSysd):
             def start(s, uid, app=None, spec=None):
                 outer.spec = spec
-                if app is None and spec and spec.get("transport") == "webrtc":          # what the start helper's prepare writes
+                if app is None and spec and spec.get("transport") == "webrtc":          # what the start helper's prepare writes; and Selkies binds its mux port
+                    outer.pl.bound[spec["wr_port"]] = [ME]
                     open(os.path.join(outer.secdir, "%d.env" % uid), "w").write(
                         'EDY_RDP_SELKIES_BIN="/x"\nEDY_RDP_SELKIES_TRANSPORT="webrtc"\nEDY_RDP_SELKIES_WEBRTC_PORT="%d"\nEDY_RDP_SELKIES_WEBRTC_IP="%s"\n'
                         % (spec["wr_port"], spec["wr_listen"]))
@@ -3520,7 +3525,8 @@ class WebRtcBroker(unittest.TestCase):
         ports = sorted(s.wr_port for s in self.b.sessions.values())
         self.assertEqual(len(set(ports)), 2); self.assertIn(a, ports)
         self.assertEqual(self.b.stop(ME, session=r1["session"]), {"ok": True})
-        time.sleep(0.2)
+        self.pl.bound.pop(a, None)                                            # Selkies is gone: its mux socket with it
+        time.sleep(0.5)
         self.assertIn({"op": "release", "port": a}, self.pl.calls)
         self.assertNotIn(a, self.b._wr_ports)
 
@@ -3659,12 +3665,15 @@ class WebRtcBroker(unittest.TestCase):
             B._selkies_http = orig
         self.assertEqual(out, {"ok": True, "transport": "websocket", "changed": True})
         self.assertEqual(calls, [(ME, "POST", "/api/switch", {"mode": "websockets"})])
+        self.pl.bound.clear()                                                                  # Selkies closed its mux socket after the switch
+        time.sleep(0.5)
         self.assertEqual(self.sysd.stopped, [], "the desktop was NOT stopped")
         sess = next(iter(self.b.sessions.values()))
-        self.assertEqual((sess.transport, sess.wr_port), ("websocket", None)); self.assertEqual(self.b._wr_ports, set())
+        self.assertEqual((sess.transport, sess.wr_port), ("websocket", None))
         self.assertIn('EDY_RDP_SELKIES_TRANSPORT', "".join(open(os.path.join(self.secdir, "%d.env" % ME)).read()) + "EDY_RDP_SELKIES_TRANSPORT") 
         self.assertNotIn("webrtc", open(os.path.join(self.secdir, "%d.env" % ME)).read())
-        time.sleep(0.2)
+        time.sleep(0.5)
+        self.assertEqual(self.b._wr_ports, set())
         self.assertEqual([c["op"] for c in self.pl.calls], ["release"])
         self.assertEqual(self.b.switch_transport(ME, pub), {"ok": True, "transport": "websocket", "changed": False})
 
@@ -3759,3 +3768,253 @@ class WebRtcPlanner(unittest.TestCase):
             self.assertIsNone(WP.sdp_ice(bad), str(bad)[:40])
         deep = [[[[[["a=ice-ufrag:%s a=ice-pwd:%s" % (UFRAG, ICEPW)]]]]]]
         WP.sdp_ice(json.dumps(deep))                                     # bounded, never raises
+
+
+class WebRtcReview(unittest.TestCase):
+    """The independent review of 1.26.0/1.26.1: each test fails on the code before the fix."""
+
+    def setUp(self):
+        WebRtcBroker.setUp(self)
+        self.start = lambda **kw: self.b.start(ME, transport="webrtc", host="192.168.2.14", bridge=BR1, **kw)
+        self.offer = json.dumps({"sdp": SDP})
+
+    def stream(self, r):
+        iss = self.b.issue(ME, BR1, r["session"])
+        sess, st, d = self.b.check_attach(ME, BR1, iss["key"], "/api/webrtc/signaling/", "", None, None, "192.168.2.14")
+        self.assertIsNone(d)
+        return st
+
+    # -- 1. squatting: the port must be held by THIS desktop's Selkies -------------------------------------------------------------
+    def test_a_port_somebody_already_holds_is_never_handed_out(self):
+        self.pl.bound[WR.PORT_MIN] = [OTHER]; self.pl.bound[WR.PORT_MIN + 1] = [OTHER]
+        r = self.start()
+        self.assertTrue(r["ok"]); self.assertEqual(next(iter(self.b.sessions.values())).wr_port, WR.PORT_MIN + 2)
+
+    def test_registration_needs_the_mux_socket_to_belong_to_the_session_uid(self):
+        st = self.stream(self.start()); port = next(iter(self.b.sessions.values())).wr_port
+        for owners, why in (([OTHER], "mux-owner"), ([ME, OTHER], "mux-owner"), ([], "mux-unbound")):
+            self.pl.bound[port] = owners; self.pl.calls.clear(); self.lines.clear()
+            self.assertFalse(self.b.webrtc_register(st, self.offer), why)
+            self.assertEqual([c for c in self.pl.calls if c["op"] == "register"], [], "nothing was registered")
+            self.assertTrue(any("reason=" + why in l for l in self.lines), self.lines)
+        self.pl.bound[port] = [ME]
+        self.assertTrue(self.b.webrtc_register(st, self.offer))
+
+    # -- 5. the port leak, the cap ----------------------------------------------------------------------------------------------
+    def test_refused_starts_do_not_leak_ports(self):
+        self.b._shim_plan = lambda *a, **k: {"locked": {"id": "steam", "reason": "in use"}, "root": None, "on": [], "ctx": None}
+        for _ in range(WR.PORT_MAX - WR.PORT_MIN + 5):
+            self.b._last_start.clear()
+            self.assertEqual(self.start()["reason"], "shim-locked")
+        self.assertEqual(self.b._wr_ports, set())
+        self.b._shim_plan = lambda *a, **k: None
+        self.assertTrue(self.start()["ok"], "WebRTC still works for everybody")
+
+    def test_a_failed_start_and_an_exception_give_the_port_back(self):
+        self.sysd.start_ok = False
+        self.assertFalse(self.start()["ok"]); time.sleep(0.3); self.assertEqual(self.b._wr_ports, set())
+        self.sysd.start_ok = True; self.b._last_start.clear()
+        def boom(*a, **k): raise RuntimeError("x")
+        self.b._wait_ready = boom
+        with self.assertRaises(RuntimeError):
+            self.start()
+        time.sleep(0.3); self.assertEqual(self.b._wr_ports, set())
+
+    def test_a_user_holds_at_most_the_capped_number_of_ports(self):
+        self.b._wr_owner.update({34930: ME, 34931: ME}); self.b._wr_ports.update({34930, 34931})
+        r = self.start()
+        self.assertEqual(r["reason"], "webrtc-user-cap")
+        self.b._wr_owner[34930] = OTHER
+        self.b._last_start.clear()
+        self.assertTrue(self.start()["ok"])
+
+    # -- 4. input idle never ends a WebRTC desktop in use -------------------------------------------------------------------------
+    def test_the_no_input_timer_does_not_apply_to_a_webrtc_desktop(self):
+        r = self.start(); st = self.stream(r)
+        st.bind(lambda: None); self.assertTrue(self.b.activate_stream(st))
+        sess = next(iter(self.b.sessions.values())); sess.o_input = 60
+        self.clock.t += 3600
+        with self.b._lock:
+            att = self.b._attached_locked(sess)
+            self.assertTrue(att)
+            self.assertIsNone(self.b._due(sess, self.b.now(), att), "an attached WebRTC desktop with no visible input is NOT ended")
+            self.assertFalse(self.b._idle_locked(sess, self.b.now())["input_applies"])
+            self.assertIsNone(self.b._idle_locked(sess, self.b.now())["input_left"])
+        sess.transport = "websocket"                                                           # the same desktop over WebSocket still has it
+        with self.b._lock:
+            self.assertEqual(self.b._due(sess, self.b.now(), True), "input-idle")
+            self.assertTrue(self.b._idle_locked(sess, self.b.now())["input_applies"])
+
+    # -- 7a. the release cannot overtake a quick re-take; 7b. a stale registration is replaced -------------------------------------
+    def test_a_port_stays_reserved_until_the_forwarder_has_released_it(self):
+        r = self.start(); port = next(iter(self.b.sessions.values())).wr_port
+        gate = threading.Event(); orig = self.pl._ctl
+        def slow(obj, **kw):
+            if obj["op"] == "release": gate.wait(3)
+            return orig(obj, **kw)
+        self.pl.ctl = slow; self.pl.bound.pop(port, None)
+        self.b.stop(ME, session=r["session"])
+        time.sleep(0.2)
+        self.assertIn(port, self.b._wr_ports, "the release has not been answered: the port is NOT up for grabs")
+        self.b._last_start.clear()
+        r2 = self.start()
+        self.assertNotEqual(next(iter(self.b.sessions.values())).wr_port, port, "a new desktop got another port")
+        gate.set(); time.sleep(0.8)
+        self.assertNotIn(port, self.b._wr_ports)
+
+    def test_a_stale_registration_of_that_port_is_replaced_not_refused(self):
+        st = self.stream(self.start())
+        seq = []
+        def ctl(obj, **kw):
+            seq.append(obj["op"])
+            if obj["op"] == "register" and seq.count("register") == 1: return {"ok": False, "error": "conflict"}
+            return {"ok": True}
+        self.pl.ctl = ctl
+        self.assertTrue(self.b.webrtc_register(st, self.offer))
+        self.assertEqual(seq, ["register", "release", "register"])
+
+    def test_the_forwarder_registrations_nobody_owns_are_released_at_start(self):
+        self.start(); port = next(iter(self.b.sessions.values())).wr_port
+        calls = []
+        def ctl(obj, **kw):
+            calls.append(obj)
+            return {"ok": True, "sessions": {str(port): {}, "34950": {}, "34951": {}}} if obj["op"] == "status" else {"ok": True}
+        self.pl.ctl = ctl
+        self.b._wr_reconcile()
+        self.assertEqual(sorted(c["port"] for c in calls if c["op"] == "release"), [34950, 34951])
+
+    # -- 7d. a nested document ---------------------------------------------------------------------------------------------------
+    def test_sdp_ice_survives_a_deeply_nested_document(self):
+        self.assertIsNone(WP.sdp_ice("[" * 200000 + '"ice-ufrag"' + "]" * 200000))
+        self.assertIsNone(WP.sdp_ice('{"a":' * 100000 + '"ice-ufrag"' + "}" * 100000))
+
+    # -- 7e. the mux port is reused only after Selkies closed it ----------------------------------------------------------------
+    def test_a_mux_socket_that_outlives_the_switch_quarantines_the_port(self):
+        r = self.start(); port = next(iter(self.b.sessions.values())).wr_port
+        orig = B._selkies_http; B._selkies_http = lambda *a, **k: 200
+        import edy_rdp_selkies_broker as BB
+        real_time = time.time
+        try:
+            t0 = real_time()
+            time.time = lambda: t0 + (real_time() - t0) * 50                   # compress the 6 s settle wait for the test
+            self.assertTrue(self.b.switch_transport(ME, r["public"])["ok"])
+            time.sleep(0.5)
+        finally:
+            time.time = real_time; B._selkies_http = orig
+        self.assertIn(port, self.b._wr_ports); self.assertIn(port, self.b._wr_quarantine, "still bound: not back in the pool")
+        self.b._last_start.clear(); self.b._wr_owner.clear()
+        self.assertNotEqual(self.start()["ok"] and next(iter(self.b.sessions.values())).wr_port, port)
+        self.pl.bound.pop(port, None)
+        self.b._wr_maintain()
+        self.assertNotIn(port, self.b._wr_ports); self.assertNotIn(port, self.b._wr_quarantine)
+
+    # -- 6. addresses re-read per plan --------------------------------------------------------------------------------------------
+    def test_changed_listen_addresses_reach_a_running_planner(self):
+        d = tempfile.mkdtemp(); env = os.path.join(d, ".env")
+        open(env, "w").write("EDY_RDP_WEBRTC_LISTEN_ADDRS=\nEDY_RDP_WEBRTC_CLIENT_NETS=\n")
+        pl = WP.Planner.from_env({"EDY_RDP_ENV_FILE": env})
+        self.assertEqual(pl.plan(ME, 1, "192.168.2.14")["reason"], "not-configured")
+        time.sleep(0.01)
+        open(env, "w").write('EDY_RDP_WEBRTC_LISTEN_ADDRS="192.168.2.14, 172.16.0.1"\nEDY_RDP_WEBRTC_PROXY_IPS=192.168.2.16\n# comment\n')
+        pl.plan(ME, 1, "192.168.2.14")
+        self.assertEqual((pl.addrs, pl.proxies), (["192.168.2.14", "172.16.0.1"], {"192.168.2.16"}))
+        open(env + ".x", "w").write("")
+        open(env, "w").write("EDY_RDP_WEBRTC_LISTEN_ADDRS=127.0.0.1;reboot\n")                # garbage switches the transport OFF
+        pl.plan(ME, 1, "192.168.2.14")
+        self.assertEqual(pl.addrs, [])
+        self.assertIsNotNone(B.Config.from_env({"EDY_RDP_ENV_FILE": env}).webrtc, "a planner exists even while the list is empty: it can be switched on later")
+        self.assertIn("EDY_RDP_ENV_FILE=@ENV_FILE@", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd", "edy-rdp-selkies-broker.service.in")).read())
+
+    def test_internal_sockets_reads_proc_net_udp(self):
+        d = tempfile.mkdtemp(); os.makedirs(d + "/net")
+        hexport = "%04X" % 34905
+        open(d + "/net/udp", "w").write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+            "   1: 014FFB0A:%s 00000000:0000 07 00000000:00000000 00:00000000 00000000  1005        0 111 2 0 0\n"
+            "   2: 00000000:%s 00000000:0000 07 00000000:00000000 00:00000000 00000000  1007        0 112 2 0 0\n"
+            "   3: 0100A8C0:%s 00000000:0000 07 00000000:00000000 00:00000000 00000000  1008        0 113 2 0 0\n"
+            "   4: 014FFB0A:8000 00000000:0000 07 00000000:00000000 00:00000000 00000000  1009        0 114 2 0 0\n" % (hexport, hexport, hexport))
+        open(d + "/net/udp6", "w").write("  sl  local_address rem_address\n   1: 00000000000000000000000000000000:%s 00000000000000000000000000000000:0000 07 0:0 00:0 0 1010 0 115 2 0 0\n" % hexport)
+        pl = WP.Planner(["192.168.2.14"], WR.parse_nets(WR.DEFAULT_CLIENT_NETS), proc=d)
+        self.assertEqual(sorted(pl.internal_sockets(34905)), [1005, 1007, 1010], "the host-only address and the wildcards; not another address, not another port")
+        self.assertEqual(pl.internal_sockets(34906), [])
+
+    # -- 3. renewal and re-registration, proved with a flow that outlives the registration lifetime -------------------------------
+    def test_a_registration_is_renewed_and_comes_back_after_a_forwarder_restart(self):
+        """A REAL forwarder (loopback) driven by the broker's upkeep, both on one fake clock with a short lifetime: media keeps flowing past the ttl, and
+        after the forwarder loses everything (a restart) the next upkeep registers again."""
+        import asyncio, ipaddress, edy_rdp_webrtc_fwd as F
+        base = None
+        for b0 in range(46300, 47000, 16):
+            socks = []
+            try:
+                for a in ("127.0.0.1", "127.0.0.2"):
+                    t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); t.bind((a, b0)); socks.append(t)
+                base = b0; break
+            except OSError: pass
+            finally:
+                for t in socks: t.close()
+        loop = asyncio.new_event_loop(); threading.Thread(target=loop.run_forever, daemon=True).start()
+        clock = self.clock
+        mk = lambda: F.Forwarder(["127.0.0.2"], [ipaddress.ip_network("127.0.0.0/8")], internal="127.0.0.1", port_min=base, port_max=base, now=clock)
+        holder = {"f": mk()}
+        run = lambda co: asyncio.run_coroutine_threadsafe(co, loop).result(5)
+        def ctl(obj, **kw):
+            f = holder["f"]
+            if obj["op"] == "route": return {"ok": True, "src": "127.0.0.2"}
+            return run(f.ctl_dispatch(obj))
+        self.pl.ctl = ctl
+        self.b.cfg.wr_ttl = 30.0
+        # a desktop with a real Selkies stand-in (a UDP echo) on 127.0.0.1:base
+        echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); echo.bind(("127.0.0.1", base)); echo.settimeout(0.2)
+        stop = threading.Event()
+        def serve():
+            while not stop.is_set():
+                try: d, a = echo.recvfrom(4096); echo.sendto(b"E:" + d[:6], a)
+                except socket.timeout: pass
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            sess_port = base
+            WR.PORT_MIN, WR.PORT_MAX = base, base                              # the broker's range for this test
+            self.pl.result = {"ok": True, "listen": "127.0.0.2", "client": "127.0.0.3"}
+            self.pl.addrs = ["127.0.0.2"]
+            r = self.b.start(ME, transport="webrtc", host="192.168.2.14", bridge=BR1)
+            self.assertTrue(r["ok"], r); self.assertEqual(next(iter(self.b.sessions.values())).wr_port, base)
+            iss = self.b.issue(ME, BR1, r["session"])
+            sess, st, d = self.b.check_attach(ME, BR1, iss["key"], "/api/webrtc/signaling/", "", None, None, "192.168.2.14")
+            self.assertTrue(self.b.webrtc_register(st, self.offer))
+            client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); client.bind(("127.0.0.3", 0)); client.settimeout(1.0)
+            # the check carries the same ufrag/password the broker registered
+            sys_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests")
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("webrtc_test", os.path.join(sys_path, "webrtc_test.py")); T = importlib.util.module_from_spec(spec); spec.loader.exec_module(T)
+            chk = T.build(user=UFRAG + ":cli1", pw=ICEPW)
+            client.sendto(chk, ("127.0.0.2", base)); self.assertTrue(client.recvfrom(100)[0].startswith(b"E:"))
+            # NO upkeep: the registration (and with it the flow) dies at the ttl
+            ok_before = []
+            for step in range(8):                                               # 8 x 10 s = 80 s, ttl 30 s
+                clock.t += 10
+                run(self._async(lambda: holder["f"].reap()))
+                self.b._wr_maintain() if step >= 0 else None                    # the upkeep (renews at ttl/3, checks the forwarder every 10 s)
+                client.sendto(b"\x16\xfe\xfdmedia", ("127.0.0.2", base))
+                try: ok_before.append(client.recvfrom(100)[0].startswith(b"E:"))
+                except socket.timeout: ok_before.append(False)
+            self.assertTrue(all(ok_before), "media kept flowing for 80 s on a 30 s registration: %s" % ok_before)
+            # the forwarder restarts: every registration and flow is gone
+            for p in list(holder["f"].sessions): holder["f"].release(p)
+            holder["f"] = mk()
+            clock.t += 11; self.b._wr_maintain()                                # noticed at the next 10 s check, registered again from memory
+            self.assertIn(base, holder["f"].sessions)
+            client.sendto(T.build(user=UFRAG + ":cli2", pw=ICEPW), ("127.0.0.2", base)); self.assertTrue(client.recvfrom(100)[0].startswith(b"E:"), "the browser's next check opens a flow again")
+            # and WITHOUT the upkeep the registration would have died: the control
+            solo = mk(); run(solo.register({"port": base, "listen": "127.0.0.2", "client": "127.0.0.3", "ufrag": UFRAG, "pwd": ICEPW, "ttl": 30}))
+            clock.t += 31; solo.reap(); self.assertNotIn(base, solo.sessions)
+            solo.release(base)
+        finally:
+            stop.set()
+            for p in list(holder["f"].sessions): holder["f"].release(p)
+            WR.PORT_MIN, WR.PORT_MAX = 34900, 34963
+
+    @staticmethod
+    def _async(fn):
+        async def co(): return fn()
+        return co()

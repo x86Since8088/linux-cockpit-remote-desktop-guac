@@ -497,7 +497,24 @@
         };
     }
 
-    var api = { createMuter: createMuter, cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, createEscLadder: createEscLadder, escPlan: escPlan, ESC_RELEASE_MOUSE_MS: ESC_RELEASE_MOUSE_MS, ESC_EXIT_FULLSCREEN_MS: ESC_EXIT_FULLSCREEN_MS, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
+    // Every audio/video element the client makes, whenever it makes it: a WebRTC audio track is attached to an element created AFTER the user pressed
+    // Mute (or to a detached `new Audio()`), which a one-time sweep of the document misses. remember() mutes it at once if mute is on; apply() sets all.
+    // upstream-patch: selkies/0005
+    function createMediaTracker(isMuted) {
+        var seen = [];
+        return {
+            remember: function (el) {
+                if (!el) return el;
+                if (seen.indexOf(el) < 0) { seen.push(el); if (seen.length > 64) seen.shift(); }
+                if (isMuted()) el.muted = true;
+                return el;
+            },
+            apply: function (on) { seen.forEach(function (el) { el.muted = !!on; }); },
+            count: function () { return seen.length; }
+        };
+    }
+
+    var api = { createMuter: createMuter, createMediaTracker: createMediaTracker, cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, createEscLadder: createEscLadder, escPlan: escPlan, ESC_RELEASE_MOUSE_MS: ESC_RELEASE_MOUSE_MS, ESC_EXIT_FULLSCREEN_MS: ESC_EXIT_FULLSCREEN_MS, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
                 rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
                 storagePrefix: storagePrefix, settingsSeeds: settingsSeeds, seedSettings: seedSettings, createHideDebounce: createHideDebounce,
                 isHideHandler: isHideHandler, isStatusRequest: isStatusRequest, STATUS_BODY: STATUS_BODY, statusBodyFor: statusBodyFor, isTurnRequest: isTurnRequest,
@@ -611,8 +628,23 @@
             if (window.webkitAudioContext) window.webkitAudioContext = MutableAC;
         }
     } catch (e) { /* no AudioContext: nothing to mute */ }
+    var media = createMediaTracker(function () { return muter.muted(); });
+    try {
+        var nativePlay = window.HTMLMediaElement.prototype.play;
+        window.HTMLMediaElement.prototype.play = function () { media.remember(this); return nativePlay.apply(this, arguments); };
+        new MutationObserver(function (recs) {
+            recs.forEach(function (r) {
+                Array.prototype.forEach.call(r.addedNodes, function (n) {
+                    if (n.nodeType !== 1) return;
+                    if (n.tagName === "AUDIO" || n.tagName === "VIDEO") media.remember(n);
+                    else if (n.querySelectorAll) Array.prototype.forEach.call(n.querySelectorAll("audio,video"), function (el) { media.remember(el); });
+                });
+            });
+        }).observe(document, { childList: true, subtree: true });
+    } catch (e) { /* no media elements to follow */ }
     function setMuted(on) {
         muter.set(on);
+        media.apply(on);
         try { Array.prototype.forEach.call(document.querySelectorAll("audio,video"), function (el) { el.muted = !!on; }); } catch (e) { /* none */ }
     }
 

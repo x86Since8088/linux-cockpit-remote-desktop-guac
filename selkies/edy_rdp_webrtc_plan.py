@@ -14,6 +14,8 @@ Nothing here logs an ICE password or a client address.
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 
 import edy_rdp_webrtc as W
@@ -42,6 +44,8 @@ def sdp_ice(text):
     strings = []
     try:
         doc = json.loads(text)
+    except RecursionError:                      # a deeply nested document is not an SDP carrier
+        return None
     except ValueError:
         strings.append(text)
     else:
@@ -62,18 +66,87 @@ def sdp_ice(text):
     return None
 
 
+def read_env_file(path):
+    """KEY=value lines of the .env (the shell grammar the installer validates: optional quotes, # comments), only the keys WebRTC reads. {} on any problem."""
+    out = {}
+    try:
+        with open(path) as fh:
+            for line in fh.read(1 << 20).splitlines():
+                m = re.match(r"^(EDY_RDP_WEBRTC_[A-Z_]+)=(.*)$", line.strip())
+                if m:
+                    v = m.group(2).strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                        v = v[1:-1]
+                    out[m.group(1)] = v
+    except OSError:
+        return {}
+    return out
+
+
 class Planner:
-    def __init__(self, addrs, nets, proxy_ips=(), run=subprocess.run, ctl=W.ctl_call, proc="/proc", loginctl="/usr/bin/loginctl"):
+    def __init__(self, addrs, nets, proxy_ips=(), run=subprocess.run, ctl=W.ctl_call, proc="/proc", loginctl="/usr/bin/loginctl", env_file=None):
         self.addrs, self.nets = list(addrs), list(nets)
         self.proxies = set(proxy_ips)
         self.run, self.ctl, self.proc, self.loginctl = run, ctl, proc, loginctl
+        self.env_file, self._env_sig = env_file, None
 
     @classmethod
     def from_env(cls, env=os.environ):
         addrs = W.parse_addrs(env.get("EDY_RDP_WEBRTC_LISTEN_ADDRS", ""))
         nets = W.parse_nets(env.get("EDY_RDP_WEBRTC_CLIENT_NETS") or W.DEFAULT_CLIENT_NETS)
         proxies = W.parse_addrs(env.get("EDY_RDP_WEBRTC_PROXY_IPS", "")) or []
-        return cls(addrs or [], nets or [], proxies)
+        pl = cls(addrs or [], nets or [], proxies, env_file=env.get("EDY_RDP_ENV_FILE") or None)
+        if pl.env_file:
+            pl._env_sig = pl._sig()
+        return pl
+
+    def _sig(self):
+        try:
+            st = os.stat(self.env_file)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def refresh(self):
+        """Re-read the addresses, networks and proxies from the .env when it changed (a running broker must not need a restart: that would cut every
+        Selkies stream). Anything invalid switches the transport OFF (empty list), never on."""
+        if not self.env_file:
+            return
+        sig = self._sig()
+        if sig == self._env_sig:
+            return
+        self._env_sig = sig
+        kv = read_env_file(self.env_file)
+        addrs = W.parse_addrs(kv.get("EDY_RDP_WEBRTC_LISTEN_ADDRS", ""))
+        nets = W.parse_nets(kv.get("EDY_RDP_WEBRTC_CLIENT_NETS") or W.DEFAULT_CLIENT_NETS)
+        proxies = W.parse_addrs(kv.get("EDY_RDP_WEBRTC_PROXY_IPS", "")) or []
+        self.addrs, self.nets, self.proxies = list(addrs or []), list(nets or []), set(proxies)
+
+    # -- who holds the mux port on the host-only address ------------------------------------------------------------------------
+    def internal_sockets(self, port):
+        """uids of every UDP socket bound to INTERNAL_ADDR:port or to the wildcard on that port (/proc/net/udp, udp6). A squatter (a local user who
+        bound the port before the desktop's Selkies did) shows up here; so does a stale socket that outlived a switch to WebSocket."""
+        want = "%08X" % struct.unpack("<I", socket.inet_aton(W.INTERNAL_ADDR))[0]
+        out = []
+        for name, wild in (("udp", "0" * 8), ("udp6", "0" * 32)):
+            try:
+                with open("%s/net/%s" % (self.proc, name)) as fh:
+                    lines = fh.read(4 << 20).splitlines()[1:]
+            except OSError:
+                continue
+            for ln in lines:
+                f = ln.split()
+                if len(f) < 8 or ":" not in f[1]:
+                    continue
+                a, _, pt = f[1].rpartition(":")
+                try:
+                    if int(pt, 16) != port:
+                        continue
+                    if a == wild or (name == "udp" and a == want):
+                        out.append(int(f[7]))
+                except ValueError:
+                    continue
+        return out
 
     # -- the caller's Cockpit login --------------------------------------------------------------------------------------------
     def login_session(self, pid):
@@ -112,6 +185,7 @@ class Planner:
     # -- the whole decision ----------------------------------------------------------------------------------------------------
     def plan(self, uid, pid, host):
         """{"ok": True, "listen": addr, "client": addr} or {"ok": False, "reason": code}. `host` is the page's location.hostname (a hint)."""
+        self.refresh()
         if not self.addrs or not self.nets:
             return {"ok": False, "reason": "not-configured"}
         if not isinstance(host, str) or host not in self.addrs:

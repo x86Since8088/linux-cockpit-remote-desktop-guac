@@ -677,6 +677,14 @@
           },
           {
             "if": {
+              "target": "isolated",
+              "streaming": "selkies",
+              "transport": "webrtc"
+            },
+            "text": "The no-input timer does not apply to a WebRTC desktop (the host cannot see input sent over UDP, so it cannot tell a desktop in use from an idle one); the disconnected timer and the maximum lifetime still do."
+          },
+          {
+            "if": {
               "active": true
             },
             "text": "Applies when the desktop starts: a running desktop keeps its transport."

@@ -205,6 +205,8 @@ class Config:
         self.allow_keep_running = True
         self.max_upload = CT.DEFAULT_MAX_UPLOAD   # bytes one file upload to an application's working folder may have (EDY_RDP_SELKIES_MAX_UPLOAD)
         self.max_apps = DEFAULT_MAX_APPS    # one-application sessions per user (EDY_RDP_SELKIES_MAX_APPS); the normal desktops do not count
+        self.wr_ttl = 3600.0                # lifetime of a registration with the forwarder; the broker renews it at a third of this while the session lives
+        self.wr_max_per_uid = 2             # WebRTC desktops (login + companion) one user may hold ports for
         self.webrtc = None                  # a WP.Planner when the WebRTC transport is configured (EDY_RDP_WEBRTC_LISTEN_ADDRS), else None = WebSocket only
         self.audio_ok = True                # EDY_RDP_SELKIES_AUDIO is not "off": an application's own Sound setting can still turn it off
         self.app_wm = "selkies"             # the window manager of an application with none chosen (EDY_RDP_SELKIES_APP_WM)
@@ -340,7 +342,7 @@ class Config:
                    web_dir=env.get("EDY_RDP_SELKIES_WEB") or None,
                    cpu_quota=cpu, memory_max=mem, tasks_max=tasks, limits_error=err,
                    start_helper=env.get("EDY_RDP_SELKIES_START") or START_HELPER,
-                   webrtc=(lambda p: p if p.addrs and p.nets else None)(WP.Planner.from_env(env)),
+                   webrtc=(lambda p: p if (p.addrs and p.nets) or p.env_file else None)(WP.Planner.from_env(env)),
                    admin_group=env.get("EDY_RDP_ADMIN_GROUP") or "sudo")
 
 
@@ -921,7 +923,13 @@ class Broker:
         self._last_start = {}
         self._last_companion = {}
         self._probe_cache = None
-        self._wr_ports = set()  # UDP ports of the WebRTC desktops (running or starting)
+        self._wr_ports = set()  # UDP ports of the WebRTC desktops: running, starting, being released or quarantined (not reusable)
+        self._wr_owner = {}     # port -> the uid it was taken for (the per-user cap)
+        self._wr_creds = {}     # port -> (ufrag, pwd) of the latest registration, IN MEMORY ONLY: re-sent when the forwarder lost it
+        self._wr_due = {}       # port -> when the registration is next renewed
+        self._wr_quarantine = set()   # ports whose UDP socket outlived its desktop (not yet closed): not handed out again
+        self._wr_ctl_lock = threading.Lock()   # one forwarder conversation at a time, so a late release cannot overtake a newer register
+        self._wr_checked = 0.0
 
     # -- primitives ----------------------------------------------------------
     def H(self, value):
@@ -1054,29 +1062,118 @@ class Broker:
             return {"available": True, "reason": None, "text": ""}
         return {"available": False, "reason": plan["reason"], "text": WP.REASONS.get(plan["reason"], "")}
 
-    def _wr_take_port(self):
+    def _wr_take_port(self, uid):
+        """(port, None) or (None, reason). Skips a port some process already holds on the host-only address (a squatter) and enforces the per-user cap."""
+        pl = self.cfg.webrtc
         with self._lock:
+            if sum(1 for u in self._wr_owner.values() if u == uid) >= self.cfg.wr_max_per_uid:
+                return None, "user-cap"
             for p in range(WR.PORT_MIN, WR.PORT_MAX + 1):
-                if p not in self._wr_ports:
-                    self._wr_ports.add(p)
-                    return p
-        return None
+                if p in self._wr_ports:
+                    continue
+                if pl is not None and pl.internal_sockets(p):
+                    continue                                 # somebody already listens there: never hand it to a desktop
+                self._wr_ports.add(p)
+                self._wr_owner[p] = uid
+                return p, None
+        return None, "no-ports"
 
     def _wr_free_port(self, port):
-        with self._lock:
-            self._wr_ports.discard(port)
+        """Give a port back: the forwarder is told FIRST and the port stays reserved until it has answered, so a quick re-take cannot be overtaken by a late
+        release (and a desktop that starts on it never meets the old registration)."""
         self._wr_release_async(port)
 
-    def _wr_release_async(self, port):
-        """Tell the forwarder to forget a port (a session ended): off the caller's thread, so a lock is never held across the socket."""
-        if port is None or self.cfg.webrtc is None:
+    def _wr_release_async(self, port, settle=False):
+        """Tell the forwarder to forget a port, off the caller's thread. The port leaves `_wr_ports` only afterwards. With settle=True it also waits (up to
+        6 s) for the UDP socket on the host-only address to be closed (Selkies closes its mux port when it switches mode): one that is not closed puts the
+        port in quarantine instead of back in the pool."""
+        if port is None:
             return
         def run():
-            try:
-                self.cfg.webrtc.ctl({"op": "release", "port": port})
-            except (OSError, ValueError):
-                pass
+            with self._wr_ctl_lock:
+                if self.cfg.webrtc is not None:
+                    try:
+                        self.cfg.webrtc.ctl({"op": "release", "port": port})
+                    except (OSError, ValueError):
+                        pass
+            held = False
+            if settle and self.cfg.webrtc is not None:
+                end = time.time() + 6.0
+                while time.time() < end:
+                    if not self.cfg.webrtc.internal_sockets(port):
+                        break
+                    time.sleep(0.2)
+                else:
+                    held = True
+            with self._lock:
+                self._wr_creds.pop(port, None); self._wr_due.pop(port, None)
+                if held:
+                    self._wr_quarantine.add(port)           # stays reserved; the sweeper lets it go once the socket is gone
+                    self.audit("webrtc", 0, "quarantine", port=port)
+                else:
+                    self._wr_ports.discard(port); self._wr_owner.pop(port, None)
         threading.Thread(target=run, daemon=True).start()
+
+    def _wr_maintain(self):
+        """Called by the sweeper (every 2 s). Keeps every live WebRTC registration alive: renews it at a third of its lifetime and, noticing every
+        10 s that the forwarder no longer knows a port (it restarted), registers it again from the credentials kept in memory. Also lets
+        quarantined ports go when their socket is finally closed. Forwarder trouble is retried at the next pass, never fatal."""
+        pl = self.cfg.webrtc
+        if pl is None:
+            return
+        now = self.now()
+        with self._lock:
+            for p in [p for p in self._wr_quarantine if not pl.internal_sockets(p)]:
+                self._wr_quarantine.discard(p); self._wr_ports.discard(p); self._wr_owner.pop(p, None)
+            live = [(x.wr_port, x.wr_listen, x.wr_client, self._wr_creds.get(x.wr_port), x.public, x.uid)
+                    for x in self.sessions.values() if x.transport == "webrtc" and x.wr_port is not None and x.wr_client]
+            check = now - self._wr_checked >= 10.0
+            if check:
+                self._wr_checked = now
+        if not live:
+            return
+        known = None
+        if check:
+            try:
+                with self._wr_ctl_lock:
+                    st = pl.ctl({"op": "status"})
+                known = {int(k) for k in (st.get("sessions") or {})} if st.get("ok") else None
+            except (OSError, ValueError):
+                return
+        ttl = self.cfg.wr_ttl
+        for port, listen, client, creds, pub, uid in live:
+            lost = known is not None and port not in known
+            due = self._wr_due.get(port, 0) <= now
+            if not lost and not due:
+                continue
+            try:
+                with self._wr_ctl_lock:
+                    r = pl.ctl({"op": "renew", "port": port, "ttl": ttl}) if not lost else {"ok": False}
+                    if not r.get("ok") and creds is not None:
+                        r = pl.ctl({"op": "register", "port": port, "listen": listen, "client": client, "ufrag": creds[0], "pwd": creds[1], "ttl": ttl})
+                        self.audit("webrtc", uid, "re-registered" if r.get("ok") else "re-register-failed", pub=pub, port=port)
+            except (OSError, ValueError):
+                continue
+            if r.get("ok"):
+                self._wr_due[port] = now + ttl / 3.0
+
+    def _wr_reconcile(self):
+        """At broker start: the forwarder may hold registrations of desktops this broker no longer has (it was restarted, or a release was lost): release them."""
+        pl = self.cfg.webrtc
+        if pl is None:
+            return
+        try:
+            with self._wr_ctl_lock:
+                st = pl.ctl({"op": "status"})
+                if not st.get("ok"):
+                    return
+                with self._lock:
+                    mine = {x.wr_port for x in self.sessions.values() if x.wr_port is not None}
+                for k in (st.get("sessions") or {}):
+                    if int(k) not in mine:
+                        pl.ctl({"op": "release", "port": int(k)})
+        except (OSError, ValueError):
+            pass
 
     def _env_file(self, run_uid):
         return os.path.join(self.cfg.secret_dir, "%d.env" % run_uid)
@@ -1099,7 +1196,7 @@ class Broker:
         ip = kv.get("EDY_RDP_SELKIES_WEBRTC_IP", "")
         if kv.get("EDY_RDP_SELKIES_TRANSPORT") == "webrtc" and port.isdigit() and WR.valid_port(int(port)) and WR.ipv4(ip) is not None and str(WR.ipv4(ip)) == ip:
             sess.transport, sess.wr_port, sess.wr_listen = "webrtc", int(port), ip
-            self._wr_ports.add(sess.wr_port)
+            self._wr_ports.add(sess.wr_port); self._wr_owner[sess.wr_port] = sess.uid
 
     def _set_env_websocket(self, run_uid):
         """After a switch to WebSocket: the env file says so too (a restart of the unit, or an adoption after a broker restart, then agrees)."""
@@ -1138,11 +1235,23 @@ class Broker:
         if not plan["ok"] or plan["listen"] != listen:
             self.audit("webrtc", st.uid, "refused", pub=sess.public, reason=plan.get("reason", "address-changed"))
             return False
+        # WHO holds the mux port on the host-only address must be this desktop's own Selkies: a local user who bound the port first (or a socket that
+        # outlived a switch) would otherwise be handed the forwarder's traffic. No socket there at all means Selkies could not bind it: refused too, visibly.
+        owners = self.cfg.webrtc.internal_sockets(port)
+        if not owners or any(u != sess.run_uid for u in owners):
+            self.audit("webrtc", st.uid, "refused", pub=sess.public, reason="mux-owner" if owners else "mux-unbound", port=port)
+            return False
+        ttl = self.cfg.wr_ttl
+        req = {"op": "register", "port": port, "listen": listen, "client": plan["client"], "ufrag": ice[0], "pwd": ice[1], "ttl": ttl}
         try:
-            if old_client is not None and old_client != plan["client"]:
-                self.cfg.webrtc.ctl({"op": "release", "port": port})        # a different client now: the old registration and its flows go
-            r = self.cfg.webrtc.ctl({"op": "register", "port": port, "listen": listen, "client": plan["client"],
-                                     "ufrag": ice[0], "pwd": ice[1], "ttl": 3600})
+            with self._wr_ctl_lock:
+                if old_client is not None and old_client != plan["client"]:
+                    self.cfg.webrtc.ctl({"op": "release", "port": port})        # a different client now: the old registration and its flows go
+                r = self.cfg.webrtc.ctl(req)
+                if not r.get("ok") and r.get("error") == "conflict":
+                    # the broker is the only registrant of this port, so a conflict is a STALE registration (a lost release, a restarted broker): replace it
+                    self.cfg.webrtc.ctl({"op": "release", "port": port})
+                    r = self.cfg.webrtc.ctl(req)
         except (OSError, ValueError):
             self.audit("webrtc", st.uid, "refused", pub=sess.public, reason="forwarder-down")
             return False
@@ -1151,6 +1260,8 @@ class Broker:
             return False
         with self._lock:
             sess.wr_client = plan["client"]
+            self._wr_creds[port] = (ice[0], ice[1])
+            self._wr_due[port] = self.now() + ttl / 3.0
         self.audit("webrtc", st.uid, "ok", pub=sess.public, port=port)
         return True
 
@@ -1185,12 +1296,11 @@ class Broker:
                 return {"ok": False, "error": "unavailable", "reason": "not-running"}
             sess.transport, sess.wr_client = "websocket", None
             sess.wr_port, sess.wr_listen = None, None
-            self._wr_ports.discard(port)
             for st in self.streams:                      # the page's signalling stream ends; it reconnects over the WebSocket
                 if st.gen == sess.gen:
                     st.close()
         self._set_env_websocket(run_uid)
-        self._wr_release_async(port)
+        self._wr_release_async(port, settle=True)      # the port is reusable only once Selkies has CLOSED its mux socket (else: quarantine)
         self.audit("switch-transport", uid, "ok", pub=sess.public)
         return {"ok": True, "transport": "websocket", "changed": True}
 
@@ -1418,6 +1528,16 @@ class Broker:
                 "timers": view, "clamped": [], "app": app, "app_name": sess.app_name}
 
     def _start(self, uid, mode, req_timers, prof, connection="adaptive", transport="websocket", host=None, bridge=None):
+        """The start itself is `_start_inner`; this wrapper is what guarantees a WebRTC port taken for it is given back on EVERY path that does not end
+        with a session that owns it (a refusal, a failed start, an exception): 64 refused starts must never disable WebRTC for everybody."""
+        box = {"port": None, "bound": False}
+        try:
+            return self._start_inner(uid, mode, req_timers, prof, connection, transport, host, bridge, box)
+        finally:
+            if box["port"] is not None and not box["bound"]:
+                self._wr_free_port(box["port"])
+
+    def _start_inner(self, uid, mode, req_timers, prof, connection, transport, host, bridge, box):
         app_id = prof["id"] if prof else None
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "start", why="uid-policy")
@@ -1441,26 +1561,27 @@ class Broker:
         if not pr.get("usable"):
             self.audit("start", uid, "unavailable", reason=pr.get("reason"))
             return {"ok": False, "error": "unavailable", "reason": pr.get("reason")}
-        wr_port = None
+        wr_port = box["port"]
         with self._start_locks[run_uid]:
             active, inv = self._state(run_uid, app_id)
             plan = self._shim_plan(uid, mode, prof, with_lock=not active)
             if not active:
                 wr = None
+                if plan and plan["locked"]:                       # one profile in use elsewhere (Steam in the login AND the Separate account)
+                    lk = plan["locked"]
+                    self.audit("start", uid, "unavailable", reason="shim-locked", shim=lk["id"])
+                    return {"ok": False, "error": "unavailable", "reason": "shim-locked", "shim": lk["id"], "message": lk["reason"]}
                 if transport == "webrtc" and not app_id:
                     wp = self._webrtc_plan(uid, bridge, host)                # the caller must be a direct client, the address one of ours
                     if not wp["ok"]:
                         self.audit("start", uid, "unavailable", reason="webrtc-" + wp["reason"])
                         return {"ok": False, "error": "unavailable", "reason": "webrtc-" + wp["reason"], "message": WP.REASONS.get(wp["reason"], "")}
-                    wr_port = self._wr_take_port()
+                    wr_port, why_not = self._wr_take_port(uid)
                     if wr_port is None:
-                        self.audit("start", uid, "unavailable", reason="webrtc-no-ports")
-                        return {"ok": False, "error": "unavailable", "reason": "webrtc-no-ports", "message": WP.REASONS["no-ports"]}
+                        self.audit("start", uid, "unavailable", reason="webrtc-" + why_not)
+                        return {"ok": False, "error": "unavailable", "reason": "webrtc-" + why_not, "message": WP.REASONS.get(why_not, "")}
+                    box["port"] = wr_port
                     wr = {"transport": "webrtc", "wr_port": wr_port, "wr_listen": wp["listen"]}
-                if plan and plan["locked"]:                       # one profile in use elsewhere (Steam in the login AND the Separate account)
-                    lk = plan["locked"]
-                    self.audit("start", uid, "unavailable", reason="shim-locked", shim=lk["id"])
-                    return {"ok": False, "error": "unavailable", "reason": "shim-locked", "shim": lk["id"], "message": lk["reason"]}
                 if mode == "companion":
                     self.companions.grant_broker_access(run_uid)   # so its Log off button can reach us
                 shims_spec = None
@@ -1478,8 +1599,6 @@ class Broker:
                 else:
                     started = self.sysd.start(run_uid, spec=dict({"connection": connection}, **(wr or {})))
                 if not started:
-                    if wr_port is not None:
-                        self._wr_free_port(wr_port)
                     why = getattr(self.sysd, "shim_failure", {}).pop((run_uid, app_id), None)
                     if why:
                         self.audit("start", uid, "unavailable", reason="shim-" + why["reason"], shim=why["shim"])
@@ -1489,8 +1608,6 @@ class Broker:
                 ready = self._wait_ready(run_uid, app_id) if app_id else self._wait_ready(run_uid)   # the socket first: state() is "the listener answers"
                 active, inv = self._state(run_uid, app_id)
                 if not ready or not active:
-                    if wr_port is not None:
-                        self._wr_free_port(wr_port)
                     self._stop_unit(run_uid, app_id)
                     self.audit("start", uid, "unavailable", reason="not-ready")
                     return {"ok": False, "error": "unavailable", "reason": "not-ready"}
@@ -1500,14 +1617,13 @@ class Broker:
                 if sess and sess.invocation != inv:     # the unit restarted: nothing of the old one survives
                     self._end_locked(sess, "restarted")
                     sess = None
-                if sess is not None and wr_port is not None:
-                    self._wr_ports.discard(wr_port)             # (cannot happen: a new unit means a new session) never leak a port
                 if sess is None:
                     gen = base64.urlsafe_b64encode(os.urandom(12)).decode()
                     sess = Session(uid, gen, inv, self.now(), self._public(gen), mode, run_uid,
                                    app=app_id, app_name=prof["name"] if prof else "", app_icon=prof.get("icon", "") if prof else "")
                     sess.shims = list(plan["on"]) if plan else []
                     self._adopt_transport(sess)                 # from what the start helper wrote: also right for a unit started before this broker
+                    box["bound"] = sess.wr_port is not None and sess.wr_port == box["port"]
                     self.sessions[gen] = sess
                     if app_id:
                         self.by_app[(uid, mode, app_id)] = gen
@@ -1631,7 +1747,9 @@ class Broker:
         if keep:
             return None
         if attached:
-            return "input-idle" if inp and now - s.last_input >= inp else None
+            # the host cannot see input over WebRTC (it travels as encrypted UDP, the broker only relays the signalling): the no-input timer does NOT apply
+            # to a WebRTC desktop, and nothing may end one that is in use (the disconnected timer and the maximum lifetime still apply)
+            return "input-idle" if inp and s.transport != "webrtc" and now - s.last_input >= inp else None
         return "idle" if now - s.last_active >= disc else None
 
     def _idle_locked(self, s, now):
@@ -1641,11 +1759,11 @@ class Broker:
         attached = self._attached_locked(s)
         left = lambda ttl, since: max(0, int(math.ceil(ttl - (now - since))))
         idle_left = None if keep or attached else left(disc, s.last_active)
-        input_left = None if keep or not attached or not inp else left(inp, s.last_input)
+        input_left = None if keep or not attached or not inp or s.transport == "webrtc" else left(inp, s.last_input)
         life_left = left(life, s.started) if life else None
         w = lambda ttl, v: v is not None and v <= self.cfg.warn_for(s.mode, ttl)
         return {"idle_ttl": int(disc), "idle_left": idle_left, "warn": w(disc, idle_left),
-                "keep": keep, "input_ttl": int(inp), "input_left": input_left, "input_warn": w(inp, input_left),
+                "keep": keep, "input_ttl": int(inp), "input_applies": s.transport != "webrtc", "input_left": input_left, "input_warn": w(inp, input_left),
                 "life_ttl": int(life), "life_left": life_left, "life_warn": w(life, life_left),
                 "overrides": {"disconnected": s.o_disc, "input": s.o_input, "lifetime": s.o_life, "keep": bool(s.keep)}}
 
@@ -1800,6 +1918,8 @@ class Broker:
             self._persist_locked()
         if n:
             log.info("restored %d running desktop(s) with their timer settings", n)
+        if self.cfg.webrtc is not None:
+            threading.Thread(target=self._wr_reconcile, daemon=True).start()     # registrations of desktops this broker no longer has are released
         return n
 
     def list(self, uid, admin, companion=False):
@@ -1975,8 +2095,7 @@ class Broker:
         """Revoke every handle, key and stream (reserved or live) of one session."""
         self.sessions.pop(sess.gen, None)
         if sess.wr_port is not None:
-            self._wr_ports.discard(sess.wr_port)
-            self._wr_release_async(sess.wr_port)            # the forwarder stops listening and forgets the ICE credentials with the desktop
+            self._wr_release_async(sess.wr_port, settle=True)   # the forwarder stops listening and forgets the ICE credentials; the port is reusable after that
         if self.by_uid.get((sess.uid, sess.mode)) == sess.gen:
             self.by_uid.pop((sess.uid, sess.mode), None)
         if sess.app and self.by_app.get((sess.uid, sess.mode, sess.app)) == sess.gen:
@@ -2315,6 +2434,10 @@ class Broker:
                 self.audit("bridge-exit", st.uid, "ok", bridge=st.bridge[0])
             self.streams = [s for s in self.streams if not s.closed]
             sessions = list(self.sessions.values())
+        try:
+            self._wr_maintain()
+        except Exception:                                       # noqa: BLE001 -- never let the transport's upkeep stop the reaper
+            log.exception("webrtc upkeep failed")
         for s in sessions:
             if self._reap_if_gone(s):
                 continue

@@ -91,6 +91,22 @@ test("shell: the boot message selects the transport; only the literal \"webrtc\"
     assert.ok(!/stun:[a-z]|turn:[a-z]/i.test(src.replace(/\/\/.*$/gm, "")), "no STUN or TURN server URL in the shell's code");
 });
 
+test("shell: mute covers an audio/video element created or played AFTER the user muted, and unmute reaches it", () => {
+    const m = shell.createMuter(); const t = shell.createMediaTracker(() => m.muted());
+    const early = { muted: false }; t.remember(early);
+    m.set(true); t.apply(true);
+    assert.strictEqual(early.muted, true);
+    const late = { muted: false };                        // a WebRTC track attached to an element made later (never in the document)
+    t.remember(late);
+    assert.strictEqual(late.muted, true, "muted at once, because mute is on");
+    m.set(false); t.apply(false);
+    assert.deepStrictEqual([early.muted, late.muted], [false, false], "unmute reaches the detached one too");
+    for (let i = 0; i < 200; i++) t.remember({ muted: false });
+    assert.ok(t.count() <= 64, "bounded");
+    const src = read("selkies/selkies-shell.js");
+    assert.ok(src.includes("HTMLMediaElement.prototype.play = function () { media.remember(this)") && src.includes("new MutationObserver"));
+});
+
 // ---- the page client ------------------------------------------------------------------------------------------------------------------
 function rig(host) {
     const log = [], chans = [];
@@ -283,6 +299,14 @@ test("Session field transport: Selkies desktop only, WebSocket default, WebRTC e
     assert.deepStrictEqual(opts.map((o) => o[0]), SCHEMA.properties.transport.enum, "index.html offers exactly the schema values");
     opts.forEach((o) => assert.strictEqual(o[1], SCHEMA["x-fields"].transport.optionLabels[o[0]]));
     assert.ok(html.includes('id="transportwrap"') && html.includes('id="transportnote"'));
+});
+
+test("Session field: choosing WebRTC says the no-input timer does not apply to it", () => {
+  const facts = Object.assign({ admin: false, active: false, "companion.name": "me-selkies", "companion.mapped": false }, SEL, { "webrtc.available": true, "webrtc.why": "" });
+  const state = (tr) => ({ target: "isolated", streaming: "selkies", authmode: "auto", companion: false, host: "", port: "3389", user: "", pass: "", resolution: "window", scale: "fit",
+                           clipboard: false, audio: false, xmouse: true, trace: false, transport: tr });
+  assert.ok(/no-input timer does not apply to a WebRTC desktop/.test(form.evaluate(SCHEMA, state("webrtc"), facts, {}).fields.transport.note));
+  assert.ok(!/no-input timer/.test(form.evaluate(SCHEMA, state("websocket"), facts, {}).fields.transport.note));
 });
 
 test("Session field: a WebRTC pick falls back to WebSocket while WebRTC is unavailable (the select can never carry a disabled value)", () => {
