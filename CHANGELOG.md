@@ -1,3 +1,8 @@
+## 1.26.1.20261229 - 2026-12-29
+
+### Fixed
+- **A real (root) `./deploy.sh` of 1.26.x died in `install.sh` with `unrendered placeholder in hardening/edy-rdp-webrtc.nft`.** `@FWD_UID@` in that file is filled at load time by `edy-rdp-webrtc-net`; the installer now places it as shipped. Staged (`DESTDIR`) runs missed it because they only reported leftover placeholders; they now excuse `@RELAY_UID@` alone.
+
 ## 1.26.1.20261228 - 2026-12-28
 
 ### Review fixes (before anything was enabled anywhere)
