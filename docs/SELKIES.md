@@ -705,7 +705,7 @@ pop-out the shell hides `navigator.clipboard` from the client, so its own engine
 Selkies can stream over WebRTC instead of its WebSocket (media, audio and input then travel as UDP between the browser and Selkies; only the
 signalling uses the WebSocket). The transport is opt-in, for clients that open Cockpit **directly** on the host (the LAN address, the
 WireGuard address, the tailnet address); behind a front door only the WebSocket is offered. 1.26.0 ships the host side; the Session field
-that uses it arrives in the next release. Nothing here runs unless `./deploy.sh --with-webrtc` enabled it.
+that uses it arrived in 1.26.1 (next section). Nothing here runs unless `./deploy.sh --with-webrtc` enabled it.
 
 ```
 browser --UDP--> 192.168.2.14:349xx --edy-rdp-webrtc-fwd (unprivileged)--> 10.251.79.1:349xx (edywrtc0) = Selkies' only ICE address
@@ -738,3 +738,88 @@ browser --UDP--> 192.168.2.14:349xx --edy-rdp-webrtc-fwd (unprivileged)--> 10.25
   datagrams in; if a host does filter input, allow UDP 34900-34963 to the listed addresses.
 * **Test it** without touching the host: `python3 -m unittest tests/webrtc_test.py` and `bash tests/webrtc_nft_test.sh` (private
   network namespace; real `ip` and `nft` there).
+
+## WebRTC transport: the Session field, who may use it, the fallback and what does not work (1.26.1)
+
+Session window, Streaming = Selkies, field **Transport**: `WebSocket (through Cockpit)` (the default, exactly as before) or `WebRTC (UDP, direct
+LAN or VPN)`; URL control `tr=websocket|webrtc`; schema `transport` in `schema/session-types.json`, allow-listed by the page, the broker
+(`TRANSPORTS`) and the start helper. Like `connection` (the Connection profile) it applies **when the desktop starts**: a running desktop keeps
+the transport it started with (the start reply says which, and `transport_wanted` when it differs). The Connection profile and the Transport are
+independent: `lan` (fixed rate, `--congestion-control=false --video-bitrate=12000,1000-50000`) was run together with WebRTC and Selkies took both.
+Desktops only: an application started alone is always WebSocket.
+
+### When WebRTC is offered, and who decides
+The broker decides, never the page (`selkies/edy_rdp_webrtc_plan.py`). The option is disabled with the reason written under it unless:
+1. `EDY_RDP_WEBRTC_LISTEN_ADDRS` is set and the forwarder runs (else "not-configured" / "forwarder-down");
+2. the page was opened on **one of those addresses as an IPv4 literal** (`https://192.168.2.14:9090`). The page sends `location.hostname` as a
+   hint only when it is such a literal; any name (`edt1.os1.skarke.net`, a front-door name) makes the transport unavailable ("not-direct"). The hint
+   can only switch the transport OFF; it never chooses an address;
+3. the caller's own Cockpit login session is found from the pid the kernel reports for the broker connection (`SO_PEERCRED`, then
+   `/proc/<pid>/cgroup` `session-N.scope`, then `loginctl show-session N`): its `User` is the caller, `Service=cockpit`, `Remote=yes`,
+   `Class=user`, state active/online, and its `RemoteHost` is an IPv4 address inside `EDY_RDP_WEBRTC_CLIENT_NETS` (private ranges and
+   100.64.0.0/10 only), not a configured proxy (`EDY_RDP_WEBRTC_PROXY_IPS`) and not this host;
+4. the forwarder, asked `route`, says the kernel answers that client from the page's address (a UDP `connect()` sends nothing). That is the
+   **listen address**; it must be one of the configured ones and equal the page's hint ("route-mismatch" otherwise).
+
+**How the client is restricted.** The client address is the `RemoteHost` of the Cockpit login (logind). It is registered with the forwarder for
+the session's port, and the forwarder drops every datagram from any other source IP before it parses it. Cockpit and logind report the TCP peer
+of the login, so a client whose UDP leaves from another address than its TCP (split-tunnel VPN, a second interface) will not connect: the fallback
+below says so. Behind a front door the login's RemoteHost is the proxy or the real client and the page's address is a name, so the transport is
+unavailable (a later stage can add a front-door route).
+
+### What the broker does
+`start` (transport webrtc, desktop not running): plan, take the lowest free port of 34900-34963, hand `prepare <uid> <connection> webrtc <port>
+<listen>` to the start helper (validated again there), which writes `<uid>.env` (transport, port, address) and `<uid>.rtc.json` (an ICE
+configuration with **no** server) and `run` starts Selkies as
+`--mode=webrtc --enable-dual-mode=true --webrtc-udp-mux-port=PORT --webrtc-ice-lite --webrtc-public-ip=LISTEN --webrtc-ignore-interfaces=<every
+interface except edywrtc0> --rtc-config-json=FILE --stun-host=10.251.79.1 --stun-port=3478`. The encoder list is the 1.25.6 one without `jpeg`
+(WebSocket-only), so H.264 stays first and the default (verified: the stream is `video/H264`).
+`attach` takes the signalling path `/api/webrtc/signaling/` for a WebRTC desktop and `/api/websockets` for a WebSocket one, each refused on the other.
+When Selkies' offer (an SDP) passes through the relay, its ICE ufrag and password are registered with the forwarder **before** the frame reaches the
+browser, after the caller, client address and listen address are checked again; a refusal closes the stream (audit line `event=webrtc result=refused
+reason=...`, never the password or an address). A desktop that ends tells the forwarder to forget its port; a desktop started before a broker
+restart is adopted from its `<uid>.env`, which is the single source of truth.
+
+### If WebRTC does not connect: the fallback, and nothing is killed
+The sandboxed frame reports its connection state (shell adapter `selkies/0027`). The page waits 8 s from the signalling stream opening; on "failed", on
+no connection in time, on two closed set-ups, or on a connection lost for 10 s it says plainly (text in the schema, `x-rtc`): *WebRTC did not connect
+within 8 seconds (UDP between this browser and the host may be blocked, or this browser reaches the host from another address than the one Cockpit saw).
+Your desktop and everything running in it is still there and nothing has been closed.* with the button **Use WebSocket instead**. The button asks the
+broker `switch-transport`, which POSTs `{"mode":"websockets"}` to `/api/switch` on the desktop's own socket (Selkies dual mode, started with
+`--enable-dual-mode=true`): the desktop, its login session and its applications are untouched, only the stream is renegotiated (tested: the PIDs
+of the applications running in the desktop were the same before and after). If the switch fails the page says so and offers, behind an explicit
+confirmation dialog that names the loss of unsaved work, to end the desktop and start it again over WebSocket; nothing ends the desktop on its own.
+
+### `webrtc 'block'`: tested, and not honoured
+Chromium 151 (the Playwright build) did not honour the `webrtc 'block'` CSP directive in the sandboxed frame (a page served with it still gathered
+ICE candidates), so it is **not** added to the package CSP, and connect-src does not govern WebRTC either. The shell therefore does what it can
+(adapter `selkies/0027`, defence in depth, not a boundary against hostile code in the frame): in a WebSocket desktop `RTCPeerConnection` throws; in a
+WebRTC desktop the connection is made with no ICE server and a never-relay policy whatever the client asks (tested in the browser: the configuration
+that reached the engine was `iceServers: []`), `/api/turn` is answered locally, and the server is started with a configuration file without servers
+and a dead STUN host, so no third party is ever offered or contacted. **Remaining risk (accepted, documented):** the Selkies client is third-party
+code in an opaque-origin frame; a WebRTC-capable frame has a UDP path to any address its network allows (LAN hosts, for example) because the CSP
+cannot close it, in WebSocket sessions too (script that bypasses the shell's wrapper, for example through a child frame). The host-side guard
+(`hardening/edy-rdp-webrtc.nft`) protects the host's Selkies sockets, not the user's browser network.
+
+### Known gaps (tested, not fixed)
+* **Clipboard (including the pop-out clipboard bridge, patch 0016) does not work over WebRTC.** The bridge reads and writes the WebSocket text
+  protocol (`clipboard,...`, `cw`/`cr`); in WebRTC mode the session speaks JSON on the data channel (`{"type":...,"data":{"content":<base64>}}`) and
+  the frame has no `navigator.clipboard`. Measured against the same desktop: WebSocket carried the text both ways, WebRTC neither. Use WebSocket
+  when the clipboard matters.
+* **Hide-pause** (`hide_pause_after`) is a WebSocket feature (the client sends `STOP_VIDEO`); a hidden WebRTC window keeps streaming and the browser's own
+  background throttling applies. Nothing breaks (video continued while hidden and after).
+* Audio over WebRTC was **not tested** (a throwaway desktop could not be given a sound server without touching the user's real one). The page's mute
+  sets `muted` on every audio and video element of the frame, which is what a WebRTC audio track plays through, but that is not proven here.
+* Cursor shape, the Special keys menu and file/other sidebar actions were not exercised separately; keyboard (113 key presses, xev), mouse (button
+  presses and motion), screen resize (X went from 1280x720 to 1000x600 with the page) and pointer capture were.
+* The Esc hold ladder (4 s release of the captured mouse) was not exercised: headless Chromium does not run the browser's Esc handling, so the
+  same step does not release the lock over WebSocket either.
+* App-ended close: applications are WebSocket-only, so the pop-out close path is unchanged.
+* The logind lookup (`client_of`) was tested with a faked `loginctl` and `/proc` and, in the production broker sandbox, against a real session of
+  a throwaway user (it runs and answers "no Cockpit session" for a non-Cockpit one); a real direct Cockpit login was **not** used.
+
+### What a deploy creates (WebRTC)
+Interface `edywrtc0` (dummy, `10.251.79.1/32`, IPv6 off); nft table `inet edy_rdp_webrtc` (input hook, policy accept; the four rules for UDP
+34900-34963 above, set `fwd_addrs` filled from `EDY_RDP_WEBRTC_LISTEN_ADDRS`); units `edy-rdp-webrtc-net.service` and `edy-rdp-webrtc-fwd.service`
+(`DynamicUser`, `/run/edy-rdp-webrtc/ctl.sock` 0600); UDP listeners on the listed host addresses in 34900-34963, one per WebRTC desktop, opened on
+demand. `./deploy.sh --with-webrtc` and the `.env` key are the switch; nothing else changes on a host that does not use them.

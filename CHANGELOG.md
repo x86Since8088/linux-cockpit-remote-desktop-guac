@@ -1,3 +1,16 @@
+## 1.26.1.20261228 - 2026-12-28
+
+### Added (the opt-in WebRTC transport; default stays WebSocket; needs 1.26.0 and `deploy.sh --with-webrtc`)
+- **Session field "Transport" (`websocket` | `webrtc`), Selkies desktop only, URL control `tr=`.** WebRTC sends picture, sound and input as UDP straight to the host for a client that opened Cockpit directly on one of the host's own addresses; only the signalling uses the WebSocket. Disabled, with the reason under it, behind a front door or any name, for a client the host does not serve, or where the forwarder is off. Applies at desktop start; a running desktop keeps its transport.
+- **The broker decides, not the page** (`selkies/edy_rdp_webrtc_plan.py`): the client address is the `RemoteHost` of the caller's own Cockpit login (logind, via `SO_PEERCRED`), the listen address is what the kernel answers that client from (asked of the forwarder), the port is the broker's own; the page's host name is only a hint that can switch the transport off. The forwarder accepts a flow only from that one client IP. The ICE ufrag/password in Selkies' SDP are registered with the forwarder before the frame is passed on; a desktop's end releases the port.
+- **Start helper:** `prepare <uid> <connection> <transport> <port> <ip>` (validated), `<uid>.env` and a server-less `<uid>.rtc.json`; `run` passes `--mode=webrtc --enable-dual-mode=true --webrtc-udp-mux-port --webrtc-ice-lite --webrtc-public-ip --webrtc-ignore-interfaces=<all but edywrtc0> --rtc-config-json --stun-host=10.251.79.1`. The 1.25.6 encoder list without `jpeg` (WebSocket-only), H.264 first.
+- **Fallback:** if WebRTC does not connect (8 s, failed, lost, or two failed set-ups) the page says so plainly and offers "Use WebSocket instead", which switches the running desktop through Selkies dual mode (`POST /api/switch`) without ending it (the desktop's applications kept their PIDs); if that cannot be done it asks before ending the desktop. Nothing is closed silently.
+- **Shell adapters (`selkies/0027`):** the client's `/api/status` and `/api/turn` are answered locally (no ICE server), the WebSocket becomes the signalling one, `RTCPeerConnection` is built with no ICE server and reports its state; in a WebSocket desktop the constructor throws. `webrtc 'block'` was tested and Chromium 151 does not honour it, so it is not used (docs/SELKIES.md).
+- **Upstream records:** `0027` (runtime adapter), `0028` (server flags, signalling and switch endpoints).
+- Forwarder: control op `route`. `.envdefault`: `EDY_RDP_WEBRTC_PROXY_IPS`.
+- **Known gaps** (docs/SELKIES.md): the clipboard (and the 0016 bridge) does not work over WebRTC; hide-pause is a WebSocket feature; audio over WebRTC and the Esc ladder were not tested.
+- Tests: `WebRtcBroker`, `WebRtcPlanner` in `selkies/test_selkies_broker.py`, `tests/js/selkies_webrtc.test.js`, golden `login/desktop+webrtc`; end to end in throwaway network namespaces (Chromium, real broker, start script, Selkies, forwarder in its production sandbox).
+
 ## 1.26.0.20261228 - 2026-12-28
 
 ### Added (infrastructure for the opt-in WebRTC transport; nothing uses it yet, and nothing changes on a host that does not enable it)
