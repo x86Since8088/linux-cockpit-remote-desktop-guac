@@ -98,8 +98,19 @@
     function codecNames(modules) {           // the shipped codec modules (not reachable from the entry scripts)
         return Object.keys(modules).filter(function (n) { return /^codecs\//.test(n); });
     }
+    // The client's "decoder produced no output" watchdog learns of decoded frames from its video worker's once-a-second `wireStats`
+    // message, and the worker starts that timer only when it reads the socket itself. Here the page reads it (socket_worker=false:
+    // the shim cannot reach a Worker's WebSocket) and posts chunks, so a browser that decodes in that worker (Firefox) never hears
+    // of an output: software retry at 8 s and 15 s, then socket closed and reload at 22 s, forever, with a decoder that works.
+    // present() (the worker's one full-frame output) therefore reports it, at most once a second, in the message the client already reads.
+    // upstream-patch: selkies/0030
+    var PRESENT_ANCHOR = "presentedFrames++;\n  if (statsOpen) noteDecoded(f);";
+    var PRESENT_ALIVE = "presentedFrames++;\n  if (!wirePort && !(performance.now() - self.__edyAliveAt < 1000)) { self.__edyAliveAt = performance.now(); "
+        + "self.postMessage({ type: 'wireStats', gen: -1, chunks: 0, frames: 0, lastId: -1, presents: 1, rows: null }); }\n  if (statsOpen) noteDecoded(f);";
+    function reportDecoderOutput(text) { return text.indexOf(PRESENT_ANCHOR) < 0 ? text : text.split(PRESENT_ANCHOR).join(PRESENT_ALIVE); }
+
     function rewrite(name, text, urls, opts) {      // replace each relative specifier we know with its blob: URL
-        var out = rewriteCodecUrls(text.replace(IMPORT_RE, function (all, pre, q, spec) {
+        var out = rewriteCodecUrls(reportDecoderOutput(text).replace(IMPORT_RE, function (all, pre, q, spec) {
             var t = resolve(name, spec);
             return t in urls ? pre + q + urls[t] + q : all;
         }), urls);
@@ -576,6 +587,48 @@
         };
     }
 
+    // 1c. The client's decoder fallback lives in its storage, which a reload of this frame (and the page's new frame) wipes: it would
+    //     take the saved encoder again and fail again, without end. So the frame tells the page what it fell back to, and the page
+    //     hands it to the next frame in the boot message. Both directions carry fixed words and a small count, checked on both sides,
+    //     and nothing is stored outside the page's memory. A frame only reports when the boot message has `fallback` (a page that
+    //     would treat an unknown message as a violation never gets one).
+    // upstream-patch: selkies/0031
+    var ENCODER = /^(h264enc|h265enc|vp8enc|vp9enc|av1enc|jpeg)$/;
+    function fallbackState(local, session, prefix) {          // -> the report, or null
+        var use = local.getItem(prefix + "_encoder"), failed = local.getItem(prefix + "_encoder_pick"), crashes = Number(local.getItem(prefix + "_crash_count")) || 0;
+        if (!ENCODER.test(String(use))) return null;
+        return { t: "fallback", use: use, failed: ENCODER.test(String(failed)) && failed !== use ? failed : "",
+                 why: /decoder crash/.test(String(session.getItem(prefix + "_encoder_pick_tab"))) ? "crash" : "no-decoder",
+                 crashes: crashes >= 0 && crashes <= 99 && crashes === Math.floor(crashes) ? crashes : 0 };
+    }
+    function watchFallback(local, session, prefix, send, later) {
+        var queued = false;
+        function queue() {                        // after the client's whole fallback has written its keys
+            if (queued) return;
+            queued = true;
+            later(function () { queued = false; var m = fallbackState(local, session, prefix); if (m) send(m); });
+        }
+        function hook(store, method, key) {
+            var real = store[method];
+            store[method] = function (k) { var r = real.apply(this, arguments); if (String(k) === prefix + key) queue(); return r; };
+        }
+        hook(session, "setItem", "_encoder_pick_tab");          // the client switched encoders by itself
+        hook(local, "setItem", "_crash_count");                 // its decoder "crashed" (the last write before it reloads)
+        var remove = local.removeItem;                          // a minute of healthy picture clears the count: the page forgets it too
+        local.removeItem = function (k) { var r = remove.apply(this, arguments); if (String(k) === prefix + "_crash_count") send({ t: "fallback", use: "", failed: "", why: "healthy", crashes: 0 }); return r; };
+    }
+    // Before the client starts, after the saved defaults: an encoder that just failed in this window is not taken again.
+    function applyFallback(storage, fb, prefix) {             // returns the encoder it forced, or null
+        if (!fb || typeof fb !== "object") return null;
+        if (typeof fb.crashes === "number" && fb.crashes > 0 && fb.crashes <= 99 && fb.crashes === Math.floor(fb.crashes)) storage.setItem(prefix + "_crash_count", String(fb.crashes));
+        if (typeof fb.use !== "string" || !ENCODER.test(fb.use) || !Array.isArray(fb.failed)) return null;
+        var saved = storage.getItem(prefix + "_encoder");
+        if (saved !== null && fb.failed.indexOf(saved) < 0) return null;       // the saved encoder has not failed here
+        storage.setItem(prefix + "_encoder", fb.use);
+        storage.show(prefix + "_encoder");                    // as applyDefaults: the first SETTINGS message must carry it
+        return fb.use;
+    }
+
     var api = { createMuter: createMuter, createMediaTracker: createMediaTracker, cursorHidden: cursorHidden, createAutoGrab: createAutoGrab, createEscHold: createEscHold, createEscLadder: createEscLadder, escPlan: escPlan, ESC_RELEASE_MOUSE_MS: ESC_RELEASE_MOUSE_MS, ESC_EXIT_FULLSCREEN_MS: ESC_EXIT_FULLSCREEN_MS, memStorage: memStorage, resolve: resolve, depsOf: depsOf, order: order, rewrite: rewrite,
                 rewriteCodecUrls: rewriteCodecUrls, codecNames: codecNames,
                 storagePrefix: storagePrefix, settingsSeeds: settingsSeeds, seedSettings: seedSettings, createHideDebounce: createHideDebounce,
@@ -584,6 +637,7 @@
                 isRefusedSelfPost: isRefusedSelfPost, deliverSelfPost: deliverSelfPost, createFocusGate: createFocusGate,
                 createClipAssembler: createClipAssembler, rtcClipToWs: rtcClipToWs, clipSetMessages: clipSetMessages, isPasteKey: isPasteKey, createPasteGate: createPasteGate, b64ToText: b64ToText, CLIP_MAX: CLIP_MAX,
                 applyDefaults: applyDefaults, readDefaults: readDefaults, DEFAULT_KEYS: DEFAULT_KEYS,
+                reportDecoderOutput: reportDecoderOutput, PRESENT_ANCHOR: PRESENT_ANCHOR, fallbackState: fallbackState, watchFallback: watchFallback, applyFallback: applyFallback,
                 PATH_OK: PATH_OK, selfFetchDenied: selfFetchDenied, stripFontFaces: stripFontFaces, dataJsText: dataJsText };
     if (typeof window === "undefined") {
         if (typeof module !== "undefined" && module.exports) module.exports = api;
@@ -596,9 +650,9 @@
         try { Object.defineProperty(window, name, { value: value, configurable: true }); } catch (e) { /* keep going */ }
     }
     var cfg = { popout: false, hidePauseAfter: 10, clip: false, transport: "websocket" };       // set by the boot message; every pop-out adapter reads it when it runs
-    var stand = memStorage();
+    var stand = memStorage(), tabStand = memStorage();
     defineAll("localStorage", stand);
-    defineAll("sessionStorage", memStorage());
+    defineAll("sessionStorage", tabStand);
     try {
         Object.defineProperty(document, "cookie", { get: function () { return ""; }, set: function () {}, configurable: true });
     } catch (e) { /* keep going */ }
@@ -889,6 +943,12 @@
         document.title = "Selkies";
         // upstream-patch: selkies/0029
         applyDefaults(stand, m.defaults, storagePrefix(window.location.origin, window.location.pathname));
+        // upstream-patch: selkies/0031
+        if (m.fallback && typeof m.fallback === "object") {
+            var prefix = storagePrefix(window.location.origin, window.location.pathname);
+            applyFallback(stand, m.fallback, prefix);
+            watchFallback(stand, tabStand, prefix, send, function (f) { setTimeout(f, 0); });
+        }
         // upstream-patch: selkies/0012
         window.__SELKIES_DEFER_INITIALIZATION = true;           // what the client's own index.html sets inline
         var urls = {};

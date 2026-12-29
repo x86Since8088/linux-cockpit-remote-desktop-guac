@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- The Firefox harness page: it plays selkies-ui.js (a sandboxed frame, the nonce handshake, one MessagePort, the boot message, and a new frame 4 s after a
+     stream closed, as the page's reconnect does). The frame's WebSocket is bridged to /ws, which harness.js pipes to the Selkies unix socket.
+     Query: defaults=<JSON [[name,value],...]>  popout=1  stats=<seconds after attach at which the stats overlay is opened>. -->
+<meta charset="utf-8"><title>harness</title>
+<body style="margin:0"><div id="display" style="width:100vw;height:100vh"></div>
+<script src="/selkies-client.js"></script>
+<script>
+(function () {
+    var q = new URLSearchParams(location.search), enc = new TextEncoder(), dec = new TextDecoder();
+    var defaults = JSON.parse(q.get("defaults") || "[]"), popout = q.get("popout") === "1";
+    var rec = window.__rec = { attaches: [], cur: null, notices: [] };
+    function now() { return Math.round(performance.now()); }
+    var ctl = { openStream: function (path, protocols, h) {
+        var ws = new WebSocket("ws://" + location.host + "/ws" + path, protocols.split(",").map(function (s) { return s.trim(); }).filter(Boolean));
+        var a = { open: now(), msgs: [], texts: [], sent: [], closed: null, by: null };
+        rec.attaches.push(a); rec.cur = a; ws.binaryType = "arraybuffer";
+        ws.onopen = function () { h.open(); };
+        ws.onmessage = function (e) {
+            var bin = typeof e.data !== "string", u = bin ? new Uint8Array(e.data) : enc.encode(e.data);
+            if (bin) a.msgs.push([now(), u[0], u.length]); else if (a.texts.length < 400 && !/^(clipboard|cursor)/.test(e.data)) a.texts.push([now(), e.data.slice(0, 300)]);
+            h.message(bin ? 2 : 1, u);
+        };
+        ws.onclose = function (e) { if (a.closed === null) a.closed = now(); a.by = a.by || "server"; h.close({ code: e.code, reason: e.reason, wasClean: e.wasClean }); };
+        return { send: function (type, bytes) {
+                     if (type === 1) { var t = dec.decode(bytes); if (a.sent.length < 3000 && !/^(cw|_stats,|k[du]|m,|kh)/.test(t)) a.sent.push([now(), t.slice(0, 600)]); ws.send(t); } else ws.send(bytes);
+                 },
+                 close: function () { if (a.closed === null) a.closed = now(); a.by = "client"; ws.close(); } };
+    } };
+    function get(name) { return fetch("/cockpit/@localhost/guac-rdp-selkies/" + name).then(function (r) { return r.text(); }); }
+    function loadBoot() {
+        return get("selkies-files.json").then(function (t) {
+            var info = JSON.parse(t), names = info.modules.concat(info.styles);
+            return Promise.all(names.map(get)).then(function (all) {
+                var by = {}, modules = {}; names.forEach(function (n, i) { by[n] = all[i]; });
+                info.modules.forEach(function (n) { modules[n] = by[n]; });
+                return { t: "boot", modules: modules, styles: info.styles.map(function (n) { return by[n]; }), entry: info.entry };
+            });
+        });
+    }
+    var bridge = null, frame = null, listener = null, timer = null, memory = null;
+    function show() {
+        if (bridge) bridge.close();
+        if (listener) window.removeEventListener("message", listener);
+        var box = document.getElementById("display"); box.innerHTML = "";
+        var nonce = "n" + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2), f = document.createElement("iframe"), handed = false;
+        frame = f; f.id = "selkies-frame"; f.style.cssText = "width:100%;height:100%;border:0";
+        f.setAttribute("sandbox", "allow-scripts allow-pointer-lock");
+        f.setAttribute("allow", "clipboard-read; clipboard-write; fullscreen; autoplay" + (popout ? "; screen-wake-lock" : ""));
+        listener = function (ev) {
+            if (handed || ev.source !== f.contentWindow || ev.origin !== "null" || !ev.data || ev.data.selkiesReady !== nonce) return;
+            handed = true;
+            loadBoot().then(function (boot) {
+                var ch = new MessageChannel();
+                var opts = { onViolation: function (w) { console.log("HARNESS violation " + w); }, onStreamClose: function () { if (!timer) timer = setTimeout(function () { timer = null; show(); }, 4000); } };
+                if (window.GuacSelkiesLib.createFallbackMemory) {
+                    memory = memory || window.GuacSelkiesLib.createFallbackMemory();
+                    opts.onFallback = function (m) { var text = memory.report(m); if (text) { rec.notices.push([now(), text]); console.log("HARNESS notice " + text); } };
+                }
+                bridge = window.GuacSelkiesLib.createPortBridge(ctl, ch.port1, opts);
+                f.contentWindow.postMessage({ selkiesInit: 1 }, "*", [ch.port2]);
+                if (popout) { boot.popout = true; boot.hidePauseAfter = 10; boot.clip = false; }
+                if (defaults.length) boot.defaults = defaults;
+                if (memory) boot = memory.apply(boot);
+                ch.port1.postMessage(boot);
+            });
+        };
+        window.addEventListener("message", listener);
+        f.src = "/cockpit/@localhost/guac-rdp-selkies/index.html?socket_worker=false#" + nonce;
+        box.appendChild(f);
+    }
+    show();
+})();
+</script>

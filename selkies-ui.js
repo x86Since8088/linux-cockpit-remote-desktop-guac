@@ -20,6 +20,8 @@
     var probed = Promise.resolve();   // settles (never rejects) when the first Selkies probe answered or failed
     var popoutUsed = false;      // a pop-out opened for an application re-attaches to it once (env.popoutApp)
     var streamSeed = [];         // the saved stream defaults as they were when this page connected: a reconnect gets the same ones, a later Save does not reach it
+    // the encoder this window's frames fell back to (selkies/0031): page memory only. A cached older selkies-client.js has none.
+    var fallbacks = lib && lib.createFallbackMemory ? lib.createFallbackMemory() : null, fallbackText = null;
     var settingsWait = {}, settingsSeq = 0;
     var reconnectLeft = null;    // seconds the desktop had left when we pressed Connect (for the status line)
     var superseded = false;      // another window/tab of this user took the desktop; we do NOT re-attach on our own
@@ -453,6 +455,7 @@
                 bridge = lib.createPortBridge(ctl, ch.port1, {
                     onStreamOpen: onStreamOpen, onStreamClose: onStreamClose, onClip: clip ? clip.onFrame : null,
                     onRtc: function (st, ice) { rtcWatch.state(st, ice); },
+                    onFallback: onFallback,
                     onSettings: function (seq, values) { var w = settingsWait[seq]; if (w) { delete settingsWait[seq]; w.ok(values); } },
                     onViolation: function (why) { setBar("The Selkies frame misbehaved (" + why + "); connection closed."); env.setStatus("Selkies frame closed: " + why, "err"); }
                 });
@@ -460,6 +463,7 @@
                 var bootMsg = popout ? popoutBoot(boot) : boot;
                 if (ctl.state().transport === "webrtc") bootMsg = Object.assign({}, bootMsg, { transport: "webrtc" });     // the shell then speaks WebRTC signalling (selkies/0027)
                 if (streamSeed.length) bootMsg = Object.assign({}, bootMsg, { defaults: streamSeed });     // the Selkies tab's stream settings (selkies/0029)
+                if (fallbacks) bootMsg = fallbacks.apply(bootMsg);     // an encoder that failed in this window is not taken again (selkies/0031)
                 ch.port1.postMessage(bootMsg);
             }).catch(function (e) { env.setStatus("Could not load the Selkies client: " + (e && e.message), "err"); finish(true); });
         };
@@ -517,11 +521,19 @@
         });
     }
 
+    // The frame fell back to another encoder. Say so once; a reload follows a decoder crash, so the text is also the next "connected".
+    function onFallback(m) {
+        var text = fallbacks && fallbacks.report(m);
+        if (!text) return;
+        fallbackText = m.why === "crash" ? text : null;
+        env.setStatus(text);
+    }
     function onStreamOpen() {
         if (ctl.state().transport === "webrtc") rtcWatch.start();
         tries = 0;
         if (reconnectTimer) { global.clearTimeout(reconnectTimer); reconnectTimer = null; }
-        env.setStatus(reconnectLeft !== null && watcher ? watcher.reconnectedText(reconnectLeft) : W().connected);
+        env.setStatus(fallbackText || (reconnectLeft !== null && watcher ? watcher.reconnectedText(reconnectLeft) : W().connected));
+        fallbackText = null;
         reconnectLeft = null;
         if (muted) toCap("mute", { on: true });                                // a reloaded frame starts unmuted
     }

@@ -103,8 +103,9 @@ test("classicInlineWorkers: the shipped clipboard worker becomes a classic blob 
     const a = core.indexOf("var Tr=\""), b = core.indexOf("\",Er=");
     assert.ok(!/\b(import|export)\b/.test(core.slice(a, b)), "the worker source must stay free of import/export (it runs as a classic script)");
     assert.strictEqual(shell.classicInlineWorkers("let a=1"), "let a=1");
-    assert.strictEqual(shell.rewrite("selkies-core.js", core, {}), core, "not a pop-out: byte-for-byte as before (rewrite without opts)");
-    assert.strictEqual(shell.rewrite("selkies-core.js", core, {}, { popout: true }), out);
+    // every view gets the decoder-output report (selkies/0030); beyond that an in-page view is byte for byte as shipped
+    assert.strictEqual(shell.rewrite("selkies-core.js", core, {}), shell.reportDecoderOutput(core), "not a pop-out (rewrite without opts)");
+    assert.strictEqual(shell.rewrite("selkies-core.js", core, {}, { popout: true }), shell.classicInlineWorkers(shell.reportDecoderOutput(core)));
 });
 
 test("self-posts targeting location.origin are recognised; '*', '/' and other targets are not", () => {
