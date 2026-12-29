@@ -1,5 +1,8 @@
 ## 1.26.0.20261228 - 2026-12-28
 
+### Relay metadata filter (owner requirement)
+- The forwarder now checks every datagram in a fixed order, cheapest first, with a counter per reason in `status` and no reply to a drop: registered port, registered client IP, then on a known flow the RFC 7983 first-byte class and length, STUN well-formedness with this session's ufrag and MESSAGE-INTEGRITY (other STUN classes dropped and counted by type), and on an unknown flow only a valid signed Binding request. Rate limits come after the IP check and are per source. docs/SELKIES.md also records the accepted risk of other local accounts.
+
 ### Review fixes (same release, before anything was enabled anywhere)
 - **nft: only the forwarder may send to the host-only address.** A new output-hook rule drops UDP 34900-34963 to `10.251.79.1` from any uid but the forwarder's static account `edy-rdp-webrtc` (`meta skuid`, rendered by the loader; a uid survives forwarder restarts, a cgroup does not). The unit now runs as that account (not `DynamicUser`); `deploy.sh --with-webrtc` creates it and the loader refuses to load without it. Before: any local user could bind `10.251.79.1` and write straight to another user's Selkies port.
 - **Forwarder rate limit:** the source address is checked FIRST and spends nothing; the work budget is per source address:port (plus a large per-port ceiling), so a host flooding the port can no longer lock out the real client. A full flow table evicts its oldest quiet flow (reconnect churn). New control op `renew` (extends a registration without credentials). Remaining: a host on the same segment that spoofs the client's IP from many ports and knows a ufrag can make NEW checks wait (docs/SELKIES.md).

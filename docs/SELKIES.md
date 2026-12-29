@@ -746,3 +746,23 @@ its own source address:port bucket (20/s, burst 40) and one of a per-port ceilin
 budget. **Remaining:** a host on the same network segment that sees the ufrag (it is in the clear in every ICE check) and spoofs the client's IP from
 many source ports can use up the per-port ceiling and delay NEW checks; flows already mapped, and the browser's repeated checks once the flood ends,
 are unaffected, and `status` shows `drop_ratelimit`. A full flow table evicts the oldest flow quiet for 2 s instead of refusing the newcomer.
+
+### The relay filters by metadata before Selkies sees anything (1.26.0 owner requirement)
+Every datagram the forwarder receives meets these checks in this order, cheapest first; each drop has its own counter in `status` (`edy-rdp-webrtc-fwd` control op, per
+port, no password, no ufrag, no client address) and **no dropped datagram is ever answered**:
+1. **the port has a live registration** (`drop_no_registration`);
+2. **the source IP is the registered client** (`drop_wrong_client`): costs nothing, spends no budget, and every rate limit below comes after it;
+3. **a known flow** (source IP and port): the first byte must be a WebRTC class (RFC 7983: STUN 0-3, DTLS 20-63, RTP/RTCP 128-191) with the class's minimum length and at
+   most 2048 bytes (`drop_not_webrtc`: ZRTP, TURN channel data, QUIC and anything else; `drop_bad_length`; `drop_oversize`); a per-source flood guard (4000/s) applies here;
+4. **STUN on a known flow** must be a well-formed Binding request with this session's ufrag and a valid MESSAGE-INTEGRITY (the browser's ICE and consent checks), verified like
+   the first one, rate limited per source (`drops{<reason>}`: `bad-mi`, `unknown-ufrag`, ...). Any other STUN class (responses, errors, indications) is dropped and counted
+   by type only (`drop_stun_class`, `stun_other{"0x0101": n}`): under ICE-lite Selkies sends no checks of its own, so no responses to them are expected, and consent checks keep
+   passing (measured, below);
+5. **an unknown flow** is opened only by a valid signed Binding request (per-source budget, replay check, flow cap with eviction).
+Only what passes reaches Selkies.
+
+### Accepted risk: other local accounts (owner decision)
+Spoofing or bypass of the relay by another local account on the host is **not** a design goal. A local account can send to `10.251.79.1` directly; Selkies' own ICE and DTLS
+checks still apply to what it sends. The output-hook rule (only the forwarder's account may send to `10.251.79.1` in the range), the mux-socket ownership check and the skipping of
+ports a user already holds were finished and tested before this decision and are kept as defence in depth, not as a boundary to rely on. Traffic from the network is held
+to the nft rules and the relay's checks above. A failed bind of the mux port (it can happen by accident) is refused visibly: audit `reason=mux-unbound|mux-owner`, and the page offers WebSocket.

@@ -286,8 +286,9 @@ class ForwarderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r, b"REPLY:" + first[:8])
         self.assertEqual(self.upstream_rx, [first])
         # a mapped source relays anything (media, DTLS), in both directions
-        c.sendto(b"\x16\xfe\xfd media", ("127.0.0.2", self.port))
-        self.assertEqual(await self.rx(c), b"REPLY:\x16\xfe\xfd medi")
+        dtls = b"\x16\xfe\xfd" + b"\x00" * 10 + b"media"               # a DTLS record: first byte 22, 13 bytes of header
+        c.sendto(dtls, ("127.0.0.2", self.port))
+        self.assertEqual(await self.rx(c), b"REPLY:\x16\xfe\xfd\x00\x00\x00\x00\x00")
         self.assertEqual(self.fwd.sessions[self.port].count["accepted"], 1)
         # the replies come FROM the listen address and port (what the browser's ICE agent expects)
         self.assertEqual(c.getsockname()[0], "127.0.0.3")
@@ -365,6 +366,101 @@ class ForwarderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fwd.renew(self.port + 1, 100), {"ok": False, "error": "unknown-port"})
         self.assertEqual(self.fwd.renew(self.port, 0)["error"], "bad-ttl")
         self.assertEqual((await self.fwd.ctl_dispatch({"op": "renew", "port": self.port, "ttl": 50}))["ok"], True)
+
+    # ---- the order of the checks, one test per step (each: the drop counter, nothing forwarded upstream, NO reply) -----------------------------
+    async def flow(self):
+        """A registered session with one open flow; returns (client socket, session). The first check's reply is consumed."""
+        self.assertTrue((await self.reg())["ok"])
+        c = self.client(); c.sendto(build(tx=b"F" * 12), ("127.0.0.2", self.port)); self.assertIsNotNone(await self.rx(c))
+        self.upstream_rx.clear()
+        return c, self.fwd.sessions[self.port]
+
+    async def silent(self, c, pkt, sess, counter, n=1, label=""):
+        before = dict(sess.count); up = len(self.upstream_rx)
+        c.sendto(pkt, ("127.0.0.2", self.port))
+        self.assertIsNone(await self.rx(c, 0.15), "NEVER a reply to a dropped packet: " + label)
+        self.assertEqual(sess.count[counter] - before[counter], n, label + " -> " + counter)
+        self.assertEqual(len(self.upstream_rx), up, "nothing reached Selkies: " + label)
+
+    async def test_step1_a_port_without_a_live_registration_drops_everything(self):
+        c, sess = await self.flow()
+        sess.creds.clear()                                           # no credentials left: nobody is expected
+        await self.silent(c, b"\x16\xfe\xfd" + b"\0" * 20, sess, "drop_no_registration", label="a known flow with no registration")
+        sess.creds[UF] = PW.encode(); self.clock.t += 10 ** 6        # a lapsed registration (reap has not run yet)
+        await self.silent(c, build(), sess, "drop_no_registration", label="expired")
+
+    async def test_step2_only_the_registered_client_ip_gets_any_further(self):
+        c, sess = await self.flow()
+        other = self.client("127.0.0.4")
+        await self.silent(other, build(), sess, "drop_wrong_client", label="a valid-looking check from another IP")
+        await self.silent(other, b"\x80" + b"\0" * 40, sess, "drop_wrong_client", label="RTP from another IP")
+        for _ in range(3000):                                        # and it spends nobody's budget
+            self.fwd.on_datagram(sess, os.urandom(40), ("127.0.0.4", 5000))
+        self.assertEqual(sess.count["drop_ratelimit"], 0)
+
+    async def test_step3_a_known_flow_carries_only_webrtc_classes_of_sane_length(self):
+        c, sess = await self.flow()
+        bad_class = {"zrtp 16": b"\x10", "zrtp 19": b"\x13", "turn channel data 64": b"\x40", "turn 79": b"\x4f", "80": b"\x50", "127": b"\x7f", "192": b"\xc0", "255": b"\xff", "4": b"\x04", "15": b"\x0f", "20-1": b"\x00" if False else b"\x0e"}
+        for name, b0 in bad_class.items():
+            await self.silent(c, b0 + b"\0" * 60, sess, "drop_not_webrtc", label=name)
+        for name, pkt in {"empty": b"", "stun short": b"\x00\x01" + b"\0" * 5, "dtls short": b"\x16\xfe\xfd\0\0", "rtp short": b"\x80\x60\0\0"}.items():
+            await self.silent(c, pkt, sess, "drop_bad_length", label=name)
+        await self.silent(c, b"\x80" + b"\0" * (F.MAX_DATAGRAM + 1), sess, "drop_oversize", label="bigger than any WebRTC datagram")
+        # the classes it DOES carry
+        for name, pkt in {"dtls 20": b"\x14" + b"\0" * 20, "dtls 63": b"\x3f" + b"\0" * 20, "rtp 128": b"\x80" + b"\0" * 20, "rtcp 191": b"\xbf" + b"\0" * 20}.items():
+            n = len(self.upstream_rx); c.sendto(pkt, ("127.0.0.2", self.port)); await self.rx(c, 0.15)
+            self.assertEqual(len(self.upstream_rx), n + 1, name + " is forwarded")
+
+    async def test_step4_stun_on_a_known_flow_needs_this_sessions_ufrag_and_a_valid_integrity(self):
+        c, sess = await self.flow()
+        for name, pkt, reason in (("wrong password", build(pw="w" * 30), "bad-mi"), ("corrupt MI", build(good_mi=False), "bad-mi"), ("another session's ufrag", build(user="Other999:zzzz"), "unknown-ufrag"),
+                                  ("no MI", build(mi=False), "no-mi"), ("truncated", build()[:30], "bad-length"), ("bad cookie", b"\x00\x01\x00\x00" + b"\xde\xad\xbe\xef" + b"\0" * 12, "not-stun")):
+            b4 = sess.drops.get(reason, 0); up = len(self.upstream_rx)
+            c.sendto(pkt, ("127.0.0.2", self.port)); self.assertIsNone(await self.rx(c, 0.15), name)
+            self.assertEqual(sess.drops.get(reason, 0), b4 + 1, name); self.assertEqual(len(self.upstream_rx), up, name)
+        up = len(self.upstream_rx); c.sendto(build(), ("127.0.0.2", self.port)); self.assertIsNotNone(await self.rx(c)); self.assertEqual(len(self.upstream_rx), up + 1, "a consent check is forwarded")
+
+    async def test_step4_other_stun_classes_are_dropped_and_counted_by_type_only(self):
+        c, sess = await self.flow()
+        for mt in (0x0101, 0x0111, 0x0011):                          # success response, error response, indication
+            await self.silent(c, struct.pack(">HHI", mt, 0, W.MAGIC) + os.urandom(12), sess, "drop_stun_class", label="0x%04x" % mt)
+        self.assertEqual(sess.stun_other, {"0x0101": 1, "0x0111": 1, "0x0011": 1})
+
+    async def test_step5_an_unknown_flow_is_opened_only_by_a_valid_signed_request(self):
+        self.assertTrue((await self.reg())["ok"]); sess = self.fwd.sessions[self.port]
+        c = self.client()
+        for name, pkt in (("dtls", b"\x16\xfe\xfd" + b"\0" * 30), ("rtp", b"\x80" + b"\0" * 30), ("unsigned request", build(mi=False)), ("wrong password", build(pw="w" * 30))):
+            c.sendto(pkt, ("127.0.0.2", self.port)); self.assertIsNone(await self.rx(c, 0.12), name)
+        self.assertEqual(len(sess.flows), 0)
+        c.sendto(build(), ("127.0.0.2", self.port)); self.assertIsNotNone(await self.rx(c)); self.assertEqual(len(sess.flows), 1)
+
+    async def test_rate_limits_are_per_source_and_after_the_ip_check(self):
+        c, sess = await self.flow()
+        flood = ("127.0.0.3", c.getsockname()[1])
+        F.FLOW_BURST, F.FLOW_RATE = 60.0, 1.0                         # a small bucket, so the test floods a few hundred packets, not 8000
+        self.addCleanup(lambda: (setattr(F, "FLOW_BURST", 8000.0), setattr(F, "FLOW_RATE", 4000.0)))
+        for _ in range(int(F.FLOW_BURST) + 500):
+            self.fwd.on_datagram(sess, b"\x80" + b"\0" * 20, flood)
+        self.assertGreater(sess.count["drop_ratelimit"], 400)
+        await asyncio.sleep(0.2)
+        # another source port of the same client has its own bucket: its check still opens a flow
+        d = self.client(); d.sendto(build(tx=b"G" * 12), ("127.0.0.2", self.port)); self.assertIsNotNone(await self.rx(d), json.dumps([sess.count, sess.drops]))
+        # STUN verification on the known flow is rate limited per source too (a flood of signed-looking junk cannot burn the HMAC)
+        before = sess.count["drop_ratelimit"]
+        e = self.client(); e.sendto(build(tx=b"H" * 12), ("127.0.0.2", self.port)); await self.rx(e)
+        self.clock.t += 100
+        for _ in range(int(F.SRC_BURST) + 100):
+            self.fwd.on_datagram(sess, build(pw="w" * 30), e.getsockname())
+        self.assertGreater(sess.count["drop_ratelimit"], before + 50)
+
+    async def test_status_shows_every_counter_without_a_secret(self):
+        c, sess = await self.flow()
+        await self.silent(c, b"\xff" * 30, sess, "drop_not_webrtc")
+        c.sendto(build(user=UF + ":cli", pw="w" * 30), ("127.0.0.2", self.port)); await self.rx(c, 0.1)
+        st = self.fwd.status(); out = json.dumps(st)
+        self.assertIn("drop_not_webrtc", out); self.assertIn("drop_no_registration", out); self.assertIn("bad-mi", out)
+        for secret in (PW, UF, "127.0.0.3", "w" * 30):
+            self.assertNotIn(secret, out)
 
     async def test_flow_caps(self):
         self.assertTrue((await self.reg())["ok"])

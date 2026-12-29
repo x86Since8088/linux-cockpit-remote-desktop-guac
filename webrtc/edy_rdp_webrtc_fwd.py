@@ -49,6 +49,8 @@ MAX_TTL = 24 * 3600.0           # a registration the broker forgot to release di
 # per-port cap bounds the total. What remains (docs/SELKIES.md): a host on the same network segment that knows a ufrag (it is in the clear in every
 # ICE check) and spoofs the client's IP with many different source ports can use up the per-port cap and make NEW checks wait; flows that are already
 # mapped carry on, the browser repeats its checks, and the flood is visible in `status` (drop_ratelimit).
+FLOW_RATE = 4000.0              # a known flow's flood guard (media, data channel and RTCP of one browser stay far below it)
+FLOW_BURST = 8000.0
 SRC_RATE = 20.0
 SRC_BURST = 40.0
 SRC_TABLE = 256                 # source buckets kept (oldest forgotten)
@@ -57,7 +59,7 @@ UNVERIFIED_BURST = 2000.0
 FLOW_EVICT_IDLE = 2.0           # a full table evicts its oldest flow if that one has been quiet this long (reconnect churn), else refuses the newcomer
 TXID_MEMORY = 512               # recent accepted STUN transaction ids kept (a replay of one from another source is refused)
 CTL_LINE_MAX = 4096
-COUNTERS = ("rx_unmapped", "drop_ratelimit", "drop_wrong_client", "drop_flow_cap", "drop_replay", "drop_oversize", "drop_opening", "evicted_flows", "accepted", "c2s", "s2c", "expired_flows")
+COUNTERS = ("rx", "drop_no_registration", "drop_not_webrtc", "drop_bad_length", "drop_stun_class", "rx_unmapped", "drop_ratelimit", "drop_wrong_client", "drop_flow_cap", "drop_replay", "drop_oversize", "drop_opening", "evicted_flows", "accepted", "c2s", "s2c", "expired_flows")
 
 
 class Session:
@@ -70,10 +72,15 @@ class Session:
         self.expires = now + ttl
         self.tokens, self.tokens_at = UNVERIFIED_BURST, now
         self.src = OrderedDict()                    # (ip, port) -> [tokens, at]
+        self.fbuckets = OrderedDict()               # known flows: (ip, port) -> [tokens, at]
+        self.stun_other = {}                        # STUN message types (not requests) that arrived on known flows, as "0x0101" -> n
         self.txids = OrderedDict()                  # txid -> source it was accepted from
         self.transport = None
         self.count = {k: 0 for k in COUNTERS}
         self.drops = {}                             # StunError reason -> n
+
+    def client_key(self):
+        return (self.client, 0)
 
     def lookup(self, ufrag):
         return self.creds.get(ufrag)
@@ -125,27 +132,102 @@ class Forwarder:
         self.global_count = {"ctl_denied": 0, "ctl_bad": 0}
 
     # ---- the data path -----------------------------------------------------------------------------------------------------
+    # ---- the order of the checks (owner requirement): cheapest first, every drop counted by its reason, and NEVER a reply -----------------------------
+    #   1  the port has a live registration                              drop_no_registration
+    #   2  the source IP is the registered client                        drop_wrong_client     (costs nothing; every rate limit below comes AFTER this and is per source)
+    #   3  a KNOWN flow (source IP and port): the first byte is a WebRTC class (RFC 7983: STUN 0-3, DTLS 20-63, RTP/RTCP 128-191) with a sane length
+    #                                                                    drop_not_webrtc, drop_bad_length, drop_oversize
+    #   4  STUN on a known flow: well-formed, this session's ufrag, valid MESSAGE-INTEGRITY (a Binding request); other STUN classes see STUN_OTHER below
+    #                                                                    drops{<stun reason>}, drop_stun_class
+    #   5  an UNKNOWN flow: only a valid signed Binding request opens one  drops{<stun reason>}, drop_replay, drop_flow_cap
+    # Only what passes is forwarded to Selkies.
+    @staticmethod
+    def classify(data):
+        """None if `data` looks like WebRTC traffic (RFC 7983 first-byte ranges and the minimum length of each class), else the drop reason."""
+        n = len(data)
+        if n == 0:
+            return "drop_bad_length"
+        b = data[0]
+        if b <= 3:
+            return None if n >= 20 else "drop_bad_length"            # STUN
+        if 20 <= b <= 63:
+            return None if n >= 13 else "drop_bad_length"            # DTLS
+        if 128 <= b <= 191:
+            return None if n >= 12 else "drop_bad_length"            # RTP / RTCP
+        return "drop_not_webrtc"                                      # ZRTP 16-19, TURN channel data 64-79, QUIC, anything else
+
+    @staticmethod
+    def _take(buckets, key, rate, burst, now, table=SRC_TABLE):
+        """One token from the per-source bucket `key` (created full), True if there was one."""
+        b = buckets.get(key)
+        if b is None:
+            b = buckets[key] = [burst, now]
+            while len(buckets) > table:
+                buckets.popitem(last=False)
+        else:
+            buckets.move_to_end(key)
+        b[0] = min(burst, b[0] + (now - b[1]) * rate); b[1] = now
+        if b[0] < 1.0:
+            return False
+        b[0] -= 1.0
+        return True
+
+    def _known_stun(self, sess, data, now):
+        """Step 4. Returns True to forward. What arrives on a known flow (measured, docs/SELKIES.md): Binding requests (ICE and consent checks, with USERNAME and
+        MESSAGE-INTEGRITY keyed with the server's password: verified like the first one); under ICE-lite Selkies sends no checks of its own, so there are no
+        responses to them, and anything else of the STUN class (responses, indications, errors) is not part of the conversation and is dropped and counted."""
+        mtype = (data[0] << 8) | data[1] if len(data) >= 2 else -1
+        if mtype != W.BINDING_REQUEST:
+            sess.count["drop_stun_class"] += 1
+            k = "0x%04x" % mtype if mtype >= 0 else "short"
+            sess.stun_other[k] = sess.stun_other.get(k, 0) + 1
+            return False
+        if not self._take(sess.src, ("stun",) + sess.client_key(), SRC_RATE, SRC_BURST, now):
+            sess.count["drop_ratelimit"] += 1
+            return False
+        try:
+            W.check_binding_request(data, sess.lookup)
+        except W.StunError as exc:
+            sess.drops[exc.reason] = sess.drops.get(exc.reason, 0) + 1
+            return False
+        return True
+
     def on_datagram(self, sess, data, addr):
+        now = self.now()
+        sess.count["rx"] += 1
+        if not sess.creds or now >= sess.expires:   # 1: nothing registered (or it lapsed): nobody is expected here
+            sess.count["drop_no_registration"] += 1
+            return
+        if addr[0] != sess.client:                  # 2: only the one client the broker registered; costs nothing and spends no budget
+            sess.count["drop_wrong_client"] += 1
+            return
         flow = sess.flows.get(addr)
-        if flow is not None:                        # a mapped source: relay untouched
-            flow.last = self.now()
+        if flow is not None:
+            # 3: a known flow
+            if not self._take(sess.fbuckets, addr, FLOW_RATE, FLOW_BURST, now):     # per-source flood guard, after step 2
+                sess.count["drop_ratelimit"] += 1
+                return
+            if len(data) > MAX_DATAGRAM:
+                sess.count["drop_oversize"] += 1
+                return
+            why = self.classify(data)
+            if why is not None:
+                sess.count[why] += 1
+                return
+            if data[0] <= 3 and not self._known_stun(sess, data, now):                 # 4
+                return
+            flow.last = now
             if flow.tr is None:                     # its upstream socket is still being made: ICE retransmits, drop this one
                 sess.count["drop_opening"] += 1
                 return
-            if len(data) <= MAX_DATAGRAM:
-                sess.count["c2s"] += 1
-                flow.tr.sendto(data)
-            else:
-                sess.count["drop_oversize"] += 1
+            sess.count["c2s"] += 1
+            flow.tr.sendto(data)
             return
+        # 5: an unknown flow
         sess.count["rx_unmapped"] += 1
-        if addr[0] != sess.client:                  # only the one client the broker registered: checked FIRST, costs nothing, spends no budget
-            sess.count["drop_wrong_client"] += 1
-            return
         if len(data) > W.MAX_STUN:
             sess.count["drop_oversize"] += 1
             return
-        now = self.now()
         b = sess.src.get(addr)
         if b is None:
             b = sess.src[addr] = [SRC_BURST, now]
@@ -284,7 +366,7 @@ class Forwarder:
 
     def status(self):
         """Counters and shape only: no ufrag, no password, no client address."""
-        return {"ok": True, "sessions": {str(p): {"flows": len(s.flows), "creds": len(s.creds), "count": dict(s.count), "drops": dict(s.drops)}
+        return {"ok": True, "sessions": {str(p): {"flows": len(s.flows), "creds": len(s.creds), "count": dict(s.count), "drops": dict(s.drops), "stun_other": dict(s.stun_other)}
                                          for p, s in self.sessions.items()},
                 "total_flows": self.total_flows, "max_sessions": self.max_sessions, "ctl": dict(self.global_count)}
 
