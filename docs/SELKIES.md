@@ -699,3 +699,72 @@ pop-out the shell hides `navigator.clipboard` from the client, so its own engine
 - **Never logged.** No code of the bridge logs, traces or reports clipboard contents, only the state word (a unit test fails on a log call in the three sources). The only server-visible record is the session's own.
 - **Proof.** `tests/selkies-popout/harness.js` scenarios `clip-roundtrip`, `clip-off`, `clip-denied`, `clip-pending` (the frame's `allow=` has no clipboard, so only the page's I/O can pass), helper `tests/selkies-popout/xclip_gtk.py` (needs python3-gi: it owns / reads the X clipboard of the session's display; `GDK_BACKEND=x11`, `DISPLAY`/`SELKIES_DISPLAY`, `XAUTHORITY`); unit tests `tests/js/selkies_clipboard.test.js`.
 
+
+## WebRTC transport: the UDP forwarder and the host-only address (1.26.0)
+
+Selkies can stream over WebRTC instead of its WebSocket (media, audio and input then travel as UDP between the browser and Selkies; only the
+signalling uses the WebSocket). The transport is opt-in, for clients that open Cockpit **directly** on the host (the LAN address, the
+WireGuard address, the tailnet address); behind a front door only the WebSocket is offered. 1.26.0 ships the host side; the Session field
+that uses it arrives in the next release. Nothing here runs unless `./deploy.sh --with-webrtc` enabled it.
+
+```
+browser --UDP--> 192.168.2.14:349xx --edy-rdp-webrtc-fwd (unprivileged)--> 10.251.79.1:349xx (edywrtc0) = Selkies' only ICE address
+```
+
+* **Why a forwarder.** Selkies is a user unit (it cannot join a network namespace) and binds every address it is not told to ignore. It is
+  given ONE host-only address on a dummy interface, `edywrtc0` = `10.251.79.1/32`, and told to ignore every other interface. The forwarder
+  listens on the address the browser used and relays to it. The public port and the Selkies mux port are the same number, one per desktop,
+  `34900-34963` (64 desktops; the forwarder honours 16 at a time).
+* **What may open a flow** (`webrtc/edy_rdp_webrtc.py`, `webrtc/edy_rdp_webrtc_fwd.py`): a datagram from a source with no flow is dropped
+  silently unless it is a strictly parsed STUN Binding request whose USERNAME names an ICE ufrag registered for that port, whose
+  MESSAGE-INTEGRITY verifies with that session's ICE password, from the one client IP registered for the port, with a transaction id not
+  already accepted from another source. Then the source address:port is mapped; a client that moves must pass the check again. Nothing is
+  ever sent to an unverified source (no reflection, no amplification). Flows, sessions and unverified datagrams are bounded.
+* **Who registers.** Only the root broker, over `/run/edy-rdp-webrtc/ctl.sock` (0600; `SO_PEERCRED` uid 0 is checked as well). The ufrag and
+  password come from the SDP the broker itself relays; the port is the one the broker gave the session; the target is a constant. A user
+  cannot name any of them. ICE passwords are in memory only.
+* **The nft guard** (`hardening/edy-rdp-webrtc.nft`, table `inet edy_rdp_webrtc`): UDP 34900-34963 is dropped unless it is forwarder to Selkies
+  over `lo` (10.251.79.1 to 10.251.79.1) or addressed to a listed forwarder address; and an output-hook rule lets only the forwarder's static account
+  `edy-rdp-webrtc` send to 10.251.79.1 in the range (a local user cannot bind that address and write straight to someone's Selkies). It closes the range even if Selkies binds an interface
+  it was meant to ignore or one that appeared after it started, and it is closed with an empty address list or a failed load (the loader
+  puts the set and the table in one transaction). It drops only this range and accepts nothing outside it.
+* **The interface and the guard** are created by `edy-rdp-webrtc-net.service` (`webrtc/edy-rdp-webrtc-net.sh start|reload|stop|status`);
+  the forwarder unit (`edy-rdp-webrtc-fwd.service`) requires it.
+* **Configuration** (`.env`): `EDY_RDP_WEBRTC_LISTEN_ADDRS` (this host's own addresses, comma-separated; empty = off) and
+  `EDY_RDP_WEBRTC_CLIENT_NETS` (outer bound for client addresses; private ranges and 100.64.0.0/10 only). After a change:
+  `systemctl reload edy-rdp-webrtc-net.service && systemctl restart edy-rdp-webrtc-fwd.service`.
+* **Conflicts checked on edt1 (2026-12-28).** `10.251.79.0/24` is unused (no route, no address, no config mentions it). UDP 35000-35006
+  were already taken by other processes, which is why the range is 34900-34963 (inside the reservation the sysctl drop-in already holds,
+  where no UDP socket was bound). `ufw` is inactive and `iptables -S INPUT` is `ACCEPT`, so no host rule has to be added to let the
+  datagrams in; if a host does filter input, allow UDP 34900-34963 to the listed addresses.
+* **Test it** without touching the host: `python3 -m unittest tests/webrtc_test.py` and `bash tests/webrtc_nft_test.sh` (private
+  network namespace; real `ip` and `nft` there).
+
+### Forwarder budgets and what remains (1.26.0 review)
+A datagram from a source with no flow is dropped on its source address first (only the registered client IP gets any further), then costs one token of
+its own source address:port bucket (20/s, burst 40) and one of a per-port ceiling (1000/s). Another host's flood therefore never touches the client's
+budget. **Remaining:** a host on the same network segment that sees the ufrag (it is in the clear in every ICE check) and spoofs the client's IP from
+many source ports can use up the per-port ceiling and delay NEW checks; flows already mapped, and the browser's repeated checks once the flood ends,
+are unaffected, and `status` shows `drop_ratelimit`. A full flow table evicts the oldest flow quiet for 2 s instead of refusing the newcomer.
+
+### The relay filters by metadata before Selkies sees anything (1.26.0 owner requirement)
+Every datagram the forwarder receives meets these checks in this order, cheapest first; each drop has its own counter in `status` (`edy-rdp-webrtc-fwd` control op, per
+port, no password, no ufrag, no client address) and **no dropped datagram is ever answered**:
+1. **the port has a live registration** (`drop_no_registration`);
+2. **the source IP is the registered client** (`drop_wrong_client`): costs nothing, spends no budget, and every rate limit below comes after it;
+3. **a known flow** (source IP and port): the first byte must be a WebRTC class (RFC 7983: STUN 0-3, DTLS 20-63, RTP/RTCP 128-191) with the class's minimum length and at
+   most 2048 bytes (`drop_not_webrtc`: ZRTP, TURN channel data, QUIC and anything else; `drop_bad_length`; `drop_oversize`); a per-source flood guard (4000/s) applies here;
+4. **STUN on a known flow** must be a well-formed Binding request with this session's ufrag and a valid MESSAGE-INTEGRITY (the browser's ICE and consent checks), verified like
+   the first one, rate limited per source (`drops{<reason>}`: `bad-mi`, `unknown-ufrag`, ...). Any other STUN class (responses, errors, indications) is dropped and counted
+   by type only (`drop_stun_class`, `stun_other{"0x0101": n}`). **Measured against a live session: Selkies does send checks of its own, and the browser answers each with a
+   Binding success response (0x0101) that has no USERNAME and is signed with the browser's OWN ice-pwd; dropping those killed the connection after ~40 s.** They are therefore
+   handled: the broker relays the browser's SDP answer, takes its ice-pwd and registers it with the forwarder (`cpwd`), and a response on a known flow must carry a valid
+   MESSAGE-INTEGRITY keyed with it (`drops{response-bad-mi}` otherwise; with no client password known they are counted as `drop_stun_class`);
+5. **an unknown flow** is opened only by a valid signed Binding request (per-source budget, replay check, flow cap with eviction).
+Only what passes reaches Selkies.
+
+### Accepted risk: other local accounts (owner decision)
+Spoofing or bypass of the relay by another local account on the host is **not** a design goal. A local account can send to `10.251.79.1` directly; Selkies' own ICE and DTLS
+checks still apply to what it sends. The output-hook rule (only the forwarder's account may send to `10.251.79.1` in the range), the mux-socket ownership check and the skipping of
+ports a user already holds were finished and tested before this decision and are kept as defence in depth, not as a boundary to rely on. Traffic from the network is held
+to the nft rules and the relay's checks above. A failed bind of the mux port (it can happen by accident) is refused visibly: audit `reason=mux-unbound|mux-owner`, and the page offers WebSocket.

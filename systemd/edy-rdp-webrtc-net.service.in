@@ -1,0 +1,19 @@
+[Unit]
+Description=edy-rdp WebRTC transport: host-only address (edywrtc0) and the nft guard of UDP 34900-34963
+# Loaded before the forwarder and before any Selkies desktop can start in webrtc mode. Optional: deploy.sh --with-webrtc enables it, and
+# --with-units does not.
+Before=edy-rdp-webrtc-fwd.service edy-rdp-selkies-broker.service
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=@ENV_FILE@
+ExecStart=@LIBEXEC@/edy-rdp-webrtc-net start
+# a changed EDY_RDP_WEBRTC_LISTEN_ADDRS: atomic table replace, no window
+ExecReload=@LIBEXEC@/edy-rdp-webrtc-net reload
+ExecStop=@LIBEXEC@/edy-rdp-webrtc-net stop
+
+[Install]
+WantedBy=multi-user.target

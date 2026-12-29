@@ -15,6 +15,10 @@
 #                                     Selkies broker socket, which adds "Streaming: Selkies" to the
 #                                     Isolated session. NOT in --all; without it nothing changes.
 #                                     [--selkies-pkg FILE: use a downloaded package, still verified]
+#   ./deploy.sh --with-webrtc         opt-in: enable the WebRTC transport of the Selkies desktop (docs/SELKIES.md): the host-only
+#                                     interface edywrtc0 + nft guard of UDP 34900-34963 (edy-rdp-webrtc-net) and the unprivileged
+#                                     forwarder (edy-rdp-webrtc-fwd). Needs EDY_RDP_WEBRTC_LISTEN_ADDRS in .env (this host's own
+#                                     addresses that clients open Cockpit on); refuses without it. NOT in --all.
 #   ./deploy.sh --with-locked-remote-desktop   opt-in: install+enable the "Allow
 #                                     Locked Remote Desktop" extension for the
 #                                     invoking user (remote-unlock the locked
@@ -63,7 +67,7 @@ VERSION="$( [[ -f "$SRC/VERSION" ]] && cat "$SRC/VERSION" || echo "1.1.1" )"
 ROOT="/opt/$PROJECT"
 ACTION=deploy
 KEEP=1
-WITH_SELKIES=0; SELKIES_PKG=""
+WITH_SELKIES=0; SELKIES_PKG=""; WITH_WEBRTC=0
 WITH_USERS=0; WITH_DEPS=0; WITH_IMAGE=0; WITH_UNITS=0; WITH_ALRD=0; ALRD_USER=""
 WHEELS=""
 
@@ -94,6 +98,7 @@ while (($#)); do
     --with-image) WITH_IMAGE=1; shift ;;
     --with-units) WITH_UNITS=1; shift ;;
     --with-selkies) WITH_SELKIES=1; shift ;;
+    --with-webrtc) WITH_WEBRTC=1; shift ;;
     --selkies-pkg) SELKIES_PKG="${2:?--selkies-pkg needs a file}"; shift 2 ;;
     --with-locked-remote-desktop) WITH_ALRD=1; shift ;;   # opt-in, NOT in --all (security tradeoff)
     --alrd-user)  ALRD_USER="${2:?--alrd-user needs a name}"; shift 2 ;;   # desktop user for the above
@@ -525,6 +530,41 @@ enable_selkies() {
     systemctl try-restart edy-rdp-selkies-broker.service || true
 }
 
+# --with-webrtc: the opt-in WebRTC transport. The units were PLACED by install.sh; this is the only thing that enables them. It refuses
+# without a listen-address list (a forwarder that listens nowhere is useless and an empty nft set closes the whole range, which is
+# harmless but not what anyone asked for). Order: the interface + nft guard first, then the forwarder.
+enable_webrtc() {
+    [[ -z "$D" ]] || return 0
+    local addrs
+    addrs="$(env_get "$ENVF" EDY_RDP_WEBRTC_LISTEN_ADDRS || true)"
+    [[ -n "$addrs" ]] || die "--with-webrtc needs EDY_RDP_WEBRTC_LISTEN_ADDRS in $ENVF (the addresses of THIS host that clients open Cockpit on, e.g. 192.168.2.14,172.16.0.1). Nothing was enabled."
+    # the forwarder's static account: the nft guard names its uid (a DynamicUser's changes at every start)
+    getent passwd edy-rdp-webrtc >/dev/null 2>&1 \
+        || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group edy-rdp-webrtc \
+        || die "could not create the system account edy-rdp-webrtc. Nothing was enabled."
+    systemctl daemon-reload
+    systemctl enable edy-rdp-webrtc-net.service edy-rdp-webrtc-fwd.service \
+        || die "could not enable the WebRTC units"
+    systemctl reload-or-restart edy-rdp-webrtc-net.service \
+        || die "could not start edy-rdp-webrtc-net.service (journalctl -u edy-rdp-webrtc-net.service)"
+    systemctl restart edy-rdp-webrtc-fwd.service \
+        || die "could not start edy-rdp-webrtc-fwd.service (journalctl -u edy-rdp-webrtc-fwd.service)"
+    say enabled "edy-rdp-webrtc-net.service, edy-rdp-webrtc-fwd.service (WebRTC transport; listen $addrs)"
+}
+
+# A plain deploy re-applies an ALREADY ACTIVE WebRTC guard (a changed rule or address list is enforced at once, atomically) and nothing else:
+# a host that never enabled the transport is left exactly as it was, and an active forwarder is not restarted (its registrations are in memory).
+refresh_active_webrtc() {
+    [[ -z "$D" ]] || return 0
+    if systemctl is-active -q edy-rdp-webrtc-net.service 2>/dev/null; then
+        systemctl daemon-reload || true
+        systemctl reload edy-rdp-webrtc-net.service \
+            && say reloaded "edy-rdp-webrtc-net.service (atomic nft replace)" \
+            || warn "systemctl reload edy-rdp-webrtc-net.service failed - the OLD guard may still be loaded"
+    fi
+    return 0
+}
+
 pull_image() {
     local img
     img="$(env_get "$ENVF" GUACD_IMAGE || true)"
@@ -748,6 +788,12 @@ do_deploy() {
         ensure_acl_tools
         install_selkies
         enable_selkies
+    fi
+    if ((WITH_WEBRTC)); then
+        step "WebRTC transport (--with-webrtc)"
+        enable_webrtc
+    else
+        refresh_active_webrtc
     fi
 
     # The one running-state change a plain deploy makes, and why (I61): install.sh

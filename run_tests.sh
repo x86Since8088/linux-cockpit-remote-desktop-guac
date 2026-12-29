@@ -15,7 +15,7 @@ cd -- "$SRC"
 fail=0
 
 echo "== py_compile relay =="
-python3 -m py_compile "$SRC"/relay/*.py "$SRC"/selkies/*.py && echo "  ok" || { echo "  FAIL"; fail=1; }
+python3 -m py_compile "$SRC"/relay/*.py "$SRC"/selkies/*.py "$SRC"/webrtc/*.py && echo "  ok" || { echo "  FAIL"; fail=1; }
 
 echo "== relay unit tests (isolation, console gate, session tokens, allow-list, keepalive codec, registry, reaper) =="
 ( cd "$SRC/relay" && python3 -m unittest test_edy_rdp_relay test_session_registry test_control test_depcheck test_selfupdate test_edy_rdp_reaper ) \
@@ -183,6 +183,10 @@ echo "== headless session-port firewall: stateful rule + reserved ports (I61) ==
 # still drops a new off-box connection to a session port, and the 1.10.6 rule
 # reproduces the incident. The kernel half SKIPs where userns are unavailable.
 bash "$SRC/tests/headless_nft_test.sh" || { echo "  FAIL"; fail=1; }
+
+echo "== WebRTC transport (1.26.0): STUN parser, forwarder, control protocol, nft/unit/installer consistency; kernel guard in a private netns =="
+python3 -W ignore -m unittest "$SRC/tests/webrtc_test.py" || { echo "  FAIL"; fail=1; }
+bash "$SRC/tests/webrtc_nft_test.sh" || { rc=$?; [[ $rc -eq 77 ]] || { echo "  FAIL"; fail=1; }; }
 
 echo "== headless state dir (renamed relay group) + refusal reason =="
 bash "$SRC/tests/headless_state_dir_test.sh" || { echo "  FAIL"; fail=1; }
