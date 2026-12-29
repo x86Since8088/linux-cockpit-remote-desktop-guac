@@ -4018,3 +4018,26 @@ class WebRtcReview(unittest.TestCase):
     def _async(fn):
         async def co(): return fn()
         return co()
+
+
+class WebRtcClientPwd(unittest.TestCase):
+    setUp, start, stream_for = WebRtcBroker.setUp, WebRtcBroker.start, WebRtcBroker.stream_for
+    """The browser's STUN responses are keyed with ITS ice-pwd (measured on a live session): the broker passes it from the SDP answer to the forwarder."""
+    def test_the_answer_sdp_gives_the_forwarder_the_browsers_password_and_it_survives_a_reregistration(self):
+        st = self.stream_for(self.start()); port = next(iter(self.b.sessions.values())).wr_port
+        self.assertTrue(self.b.webrtc_register(st, json.dumps({"sdp": SDP})))
+        answer = json.dumps({"sdp": {"type": "answer", "sdp": SDP.replace(UFRAG, "Brow0001").replace(ICEPW, "browserpassword0123456789")}})
+        self.b.webrtc_client_pwd(st, answer)
+        self.assertIn({"op": "cpwd", "port": port, "pwd": "browserpassword0123456789"}, self.pl.calls)
+        self.b.webrtc_client_pwd(st, '{"hello":1}'); self.b.webrtc_client_pwd(st, "ice-pwd junk")
+        self.assertEqual(len([c for c in self.pl.calls if c["op"] == "cpwd"]), 1, "only an SDP counts")
+        # the forwarder restarted: the upkeep registers again AND hands the browser's password back
+        self.pl.calls.clear()
+        self.pl.ctl = lambda o, **kw: (self.pl.calls.append(o), {"ok": True, "sessions": {}})[1]
+        self.clock.t += 11; self.b._wr_maintain()
+        ops = [c["op"] for c in self.pl.calls]
+        self.assertEqual(ops[:3], ["status", "register", "cpwd"], ops)
+        self.assertNotIn("browserpassword0123456789", "\n".join(self.lines), "never logged")
+        # websocket sessions never talk to the forwarder about it
+        self.b.sessions[next(iter(self.b.sessions))].transport = "websocket"; self.pl.calls.clear()
+        self.b.webrtc_client_pwd(st, answer); self.assertEqual(self.pl.calls, [])

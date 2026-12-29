@@ -926,6 +926,7 @@ class Broker:
         self._wr_ports = set()  # UDP ports of the WebRTC desktops: running, starting, being released or quarantined (not reusable)
         self._wr_owner = {}     # port -> the uid it was taken for (the per-user cap)
         self._wr_creds = {}     # port -> (ufrag, pwd) of the latest registration, IN MEMORY ONLY: re-sent when the forwarder lost it
+        self._wr_cpwd = {}      # port -> the browser's own ice-pwd (from its SDP answer), in memory only: keys its STUN responses at the forwarder
         self._wr_due = {}       # port -> when the registration is next renewed
         self._wr_quarantine = set()   # ports whose UDP socket outlived its desktop (not yet closed): not handed out again
         self._wr_ctl_lock = threading.Lock()   # one forwarder conversation at a time, so a late release cannot overtake a newer register
@@ -1106,7 +1107,7 @@ class Broker:
                 else:
                     held = True
             with self._lock:
-                self._wr_creds.pop(port, None); self._wr_due.pop(port, None)
+                self._wr_creds.pop(port, None); self._wr_due.pop(port, None); self._wr_cpwd.pop(port, None)
                 if held:
                     self._wr_quarantine.add(port)           # stays reserved; the sweeper lets it go once the socket is gone
                     self.audit("webrtc", 0, "quarantine", port=port)
@@ -1151,6 +1152,8 @@ class Broker:
                     r = pl.ctl({"op": "renew", "port": port, "ttl": ttl}) if not lost else {"ok": False}
                     if not r.get("ok") and creds is not None:
                         r = pl.ctl({"op": "register", "port": port, "listen": listen, "client": client, "ufrag": creds[0], "pwd": creds[1], "ttl": ttl})
+                        if r.get("ok") and self._wr_cpwd.get(port):
+                            pl.ctl({"op": "cpwd", "port": port, "pwd": self._wr_cpwd[port]})
                         self.audit("webrtc", uid, "re-registered" if r.get("ok") else "re-register-failed", pub=pub, port=port)
             except (OSError, ValueError):
                 continue
@@ -1264,6 +1267,27 @@ class Broker:
             self._wr_due[port] = self.now() + ttl / 3.0
         self.audit("webrtc", st.uid, "ok", pub=sess.public, port=port)
         return True
+
+    def webrtc_client_pwd(self, st, text):
+        """A text frame the BROWSER sent on a WebRTC desktop's signalling stream. When it is the SDP answer, its ice-pwd is the key of the browser's STUN success
+        responses (the answers to the checks Selkies sends: measured, the connection dies if the relay drops them), so the forwarder is given it. Memory only,
+        never logged; a frame that is not an SDP is ignored."""
+        ice = WP.sdp_ice(text)
+        if ice is None or self.cfg.webrtc is None:
+            return
+        with self._lock:
+            sess = self.sessions.get(st.gen)
+            if sess is None or sess.transport != "webrtc" or sess.uid != st.uid or sess.wr_port is None:
+                return
+            port = sess.wr_port
+        try:
+            with self._wr_ctl_lock:
+                r = self.cfg.webrtc.ctl({"op": "cpwd", "port": port, "pwd": ice[1]})
+        except (OSError, ValueError):
+            return
+        if r.get("ok"):
+            with self._lock:
+                self._wr_cpwd[port] = ice[1]
 
     def switch_transport(self, uid, public):
         """The user's own WebRTC desktop -> WebSocket WITHOUT ending it (Selkies dual mode, POST /api/switch on the session's own socket). The
@@ -2840,6 +2864,7 @@ class Server:
 
     def _up(self, conn, up, st):                                # browser -> selkies
         cfg = self.b.cfg
+        rtc = self.b.stream_transport(st) == "webrtc"
         try:
             while not st.closed:
                 fr = read_frame(conn, idle=None, frame_deadline=cfg.frame_deadline)
@@ -2849,6 +2874,8 @@ class Server:
                 if st.draining:                                 # the upstream is gone: nothing to send it to
                     continue
                 if typ in (1, 2):
+                    if typ == 1 and rtc and b"ice-pwd" in p:
+                        self.b.webrtc_client_pwd(st, p.decode("utf-8", "replace"))
                     if typ == 1 and is_input(p):
                         self.b.note_input(st)
                     up.sendall(ws_frame(typ, p))
