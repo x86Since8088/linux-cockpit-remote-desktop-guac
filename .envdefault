@@ -234,6 +234,17 @@ EDY_RDP_SELKIES_AUDIO=on
 # The Selkies executable (the package installs it here).
 EDY_RDP_SELKIES_BIN=/opt/selkies/bin/selkies
 
+# --- optional WebRTC transport of the Selkies desktop (deploy.sh --with-webrtc; docs/SELKIES.md, "WebRTC transport") ---
+
+# Off unless --with-webrtc enabled edy-rdp-webrtc-net and edy-rdp-webrtc-fwd. The addresses of THIS host that a client may open Cockpit on
+# directly (comma-separated IPv4 literals, e.g. the LAN address, the WireGuard address, the tailnet address). The forwarder listens on UDP
+# 34900-34963 on exactly these; a desktop is offered WebRTC only when the browser's page address is one of them. Empty = no WebRTC.
+# Apply with: systemctl reload edy-rdp-webrtc-net.service && systemctl restart edy-rdp-webrtc-fwd.service
+EDY_RDP_WEBRTC_LISTEN_ADDRS=
+# Networks a client may be in (private ranges and 100.64.0.0/10 only; a public network is refused). The broker restricts each session to
+# the ONE address the Cockpit login came from; this list is the outer bound.
+#EDY_RDP_WEBRTC_CLIENT_NETS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10
+
 # --- the 3390 "Remote Login" door -------------------------------------------
 
 # Username of the greeter door credential that edy-rdp-rotate-rdplogin rotates.

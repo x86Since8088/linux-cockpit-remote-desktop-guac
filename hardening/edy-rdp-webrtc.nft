@@ -1,0 +1,36 @@
+#!/usr/sbin/nft -f
+# The UDP side of the opt-in WebRTC transport (docs/SELKIES.md, "WebRTC transport"). Loaded by edy-rdp-webrtc-net (webrtc/edy-rdp-webrtc-net.sh),
+# never by edy-rdp-firewall: the transport is off unless deploy.sh --with-webrtc enabled it.
+#
+# THE PORTS 34900-34963/udp are the sessions' mux ports: Selkies listens on one of them on the host-only address 10.251.79.1 (interface
+# edywrtc0), the edy-rdp-webrtc-fwd forwarder listens on the SAME port number on the address(es) in the set `fwd_addrs` and relays to it.
+# Nothing else may reach a Selkies UDP socket, and this table makes that true even if Selkies binds an address it was meant to ignore
+# (an interface added after it started, a changed ignore list, a new Selkies release): FAIL CLOSED, every datagram to the range is dropped
+# unless a rule below names it.
+#
+#   1. forwarder -> Selkies: only from 10.251.79.1 to 10.251.79.1 over lo. (The forwarder's upstream sockets are bound there.)
+#   2. anything else addressed to 10.251.79.1 in the range: dropped (a local user, a container, a routed packet).
+#   3. addressed to a forwarder listen address: accepted HERE (the forwarder verifies every datagram itself; it is the only socket there,
+#      because Selkies is told to ignore every other interface and would lose the bind race anyway: the forwarder binds first).
+#   4. everything else in the range, any family, any address: dropped. The set is EMPTY until the loader fills it from
+#      EDY_RDP_WEBRTC_LISTEN_ADDRS in the same nft transaction, so a failed or partial load leaves the range closed.
+#
+# This is not a firewall for the host: it drops only this one UDP range and accepts nothing outside it. The range is inside the
+# kernel's ephemeral range and is taken out of the allocator by /etc/sysctl.d/90-edy-rdp-headless.conf (34000-34999), so an outbound
+# UDP socket is never handed one of these ports and no reply is dropped by rule 4.
+#
+# `delete table` between two `table` lines makes `nft -f` of this file an ATOMIC replace (one transaction).
+table inet edy_rdp_webrtc
+delete table inet edy_rdp_webrtc
+table inet edy_rdp_webrtc {
+    set fwd_addrs {
+        type ipv4_addr
+    }
+    chain input {
+        type filter hook input priority filter; policy accept;
+        udp dport 34900-34963 iif "lo" ip saddr 10.251.79.1 ip daddr 10.251.79.1 accept
+        udp dport 34900-34963 ip daddr 10.251.79.1 drop
+        udp dport 34900-34963 ip daddr @fwd_addrs accept
+        udp dport 34900-34963 drop
+    }
+}

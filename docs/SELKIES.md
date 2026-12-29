@@ -681,3 +681,42 @@ pop-out the shell hides `navigator.clipboard` from the client, so its own engine
 - **Never logged.** No code of the bridge logs, traces or reports clipboard contents, only the state word (a unit test fails on a log call in the three sources). The only server-visible record is the session's own.
 - **Proof.** `tests/selkies-popout/harness.js` scenarios `clip-roundtrip`, `clip-off`, `clip-denied`, `clip-pending` (the frame's `allow=` has no clipboard, so only the page's I/O can pass), helper `tests/selkies-popout/xclip_gtk.py` (needs python3-gi: it owns / reads the X clipboard of the session's display; `GDK_BACKEND=x11`, `DISPLAY`/`SELKIES_DISPLAY`, `XAUTHORITY`); unit tests `tests/js/selkies_clipboard.test.js`.
 
+
+## WebRTC transport: the UDP forwarder and the host-only address (1.26.0)
+
+Selkies can stream over WebRTC instead of its WebSocket (media, audio and input then travel as UDP between the browser and Selkies; only the
+signalling uses the WebSocket). The transport is opt-in, for clients that open Cockpit **directly** on the host (the LAN address, the
+WireGuard address, the tailnet address); behind a front door only the WebSocket is offered. 1.26.0 ships the host side; the Session field
+that uses it arrives in the next release. Nothing here runs unless `./deploy.sh --with-webrtc` enabled it.
+
+```
+browser --UDP--> 192.168.2.14:349xx --edy-rdp-webrtc-fwd (unprivileged)--> 10.251.79.1:349xx (edywrtc0) = Selkies' only ICE address
+```
+
+* **Why a forwarder.** Selkies is a user unit (it cannot join a network namespace) and binds every address it is not told to ignore. It is
+  given ONE host-only address on a dummy interface, `edywrtc0` = `10.251.79.1/32`, and told to ignore every other interface. The forwarder
+  listens on the address the browser used and relays to it. The public port and the Selkies mux port are the same number, one per desktop,
+  `34900-34963` (64 desktops; the forwarder honours 16 at a time).
+* **What may open a flow** (`webrtc/edy_rdp_webrtc.py`, `webrtc/edy_rdp_webrtc_fwd.py`): a datagram from a source with no flow is dropped
+  silently unless it is a strictly parsed STUN Binding request whose USERNAME names an ICE ufrag registered for that port, whose
+  MESSAGE-INTEGRITY verifies with that session's ICE password, from the one client IP registered for the port, with a transaction id not
+  already accepted from another source. Then the source address:port is mapped; a client that moves must pass the check again. Nothing is
+  ever sent to an unverified source (no reflection, no amplification). Flows, sessions and unverified datagrams are bounded.
+* **Who registers.** Only the root broker, over `/run/edy-rdp-webrtc/ctl.sock` (0600; `SO_PEERCRED` uid 0 is checked as well). The ufrag and
+  password come from the SDP the broker itself relays; the port is the one the broker gave the session; the target is a constant. A user
+  cannot name any of them. ICE passwords are in memory only.
+* **The nft guard** (`hardening/edy-rdp-webrtc.nft`, table `inet edy_rdp_webrtc`): UDP 34900-34963 is dropped unless it is forwarder to Selkies
+  over `lo` (10.251.79.1 to 10.251.79.1) or addressed to a listed forwarder address. It closes the range even if Selkies binds an interface
+  it was meant to ignore or one that appeared after it started, and it is closed with an empty address list or a failed load (the loader
+  puts the set and the table in one transaction). It drops only this range and accepts nothing outside it.
+* **The interface and the guard** are created by `edy-rdp-webrtc-net.service` (`webrtc/edy-rdp-webrtc-net.sh start|reload|stop|status`);
+  the forwarder unit (`edy-rdp-webrtc-fwd.service`) requires it.
+* **Configuration** (`.env`): `EDY_RDP_WEBRTC_LISTEN_ADDRS` (this host's own addresses, comma-separated; empty = off) and
+  `EDY_RDP_WEBRTC_CLIENT_NETS` (outer bound for client addresses; private ranges and 100.64.0.0/10 only). After a change:
+  `systemctl reload edy-rdp-webrtc-net.service && systemctl restart edy-rdp-webrtc-fwd.service`.
+* **Conflicts checked on edt1 (2026-12-28).** `10.251.79.0/24` is unused (no route, no address, no config mentions it). UDP 35000-35006
+  were already taken by other processes, which is why the range is 34900-34963 (inside the reservation the sysctl drop-in already holds,
+  where no UDP socket was bound). `ufw` is inactive and `iptables -S INPUT` is `ACCEPT`, so no host rule has to be added to let the
+  datagrams in; if a host does filter input, allow UDP 34900-34963 to the listed addresses.
+* **Test it** without touching the host: `python3 -m unittest tests/webrtc_test.py` and `bash tests/webrtc_nft_test.sh` (private
+  network namespace; real `ip` and `nft` there).

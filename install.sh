@@ -78,6 +78,8 @@ LIBEXEC=(relay/edy_rdp_relay.py:edy_rdp_relay.py
          selkies/edy-rdp-selkies-logoff.py:edy-rdp-selkies-logoff
          selkies/edy-rdp-selkies-shim.py:edy-rdp-selkies-shim
          selkies/edy-rdp-selkies-app-exec.py:edy-rdp-selkies-app-exec
+         webrtc/edy_rdp_webrtc_fwd.py:edy-rdp-webrtc-fwd
+         webrtc/edy-rdp-webrtc-net.sh:edy-rdp-webrtc-net
          depcheck/edy-rdp-depsnapshot.py:edy-rdp-depsnapshot
          selfupdate/edy-rdp-selfupdate-apply.py:edy-rdp-selfupdate-apply
          selfupdate/edy-rdp-selfupdate-rollback.py:edy-rdp-selfupdate-rollback)
@@ -94,7 +96,8 @@ LIBS=(lib/edy-rdp-env.sh:edy-rdp-env.sh
       selkies/edy_rdp_shim_run.py:edy_rdp_shim_run.py
       selkies/edy_rdp_vdf.py:edy_rdp_vdf.py
       selkies/edy_rdp_mounts.py:edy_rdp_mounts.py
-      selkies/edy_rdp_wintrack.py:edy_rdp_wintrack.py)
+      selkies/edy_rdp_wintrack.py:edy_rdp_wintrack.py
+      webrtc/edy_rdp_webrtc.py:edy_rdp_webrtc.py)
 UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        edy-rdp-relay.service edy-rdp-reaper.service edy-rdp-reaper.timer
        edy-rdp-headless@.service edy-rdp-firewall.service
@@ -127,7 +130,10 @@ UNITS=(edy-rdp-guacd.service edy-rdp-relay.socket edy-rdp-control.socket
        # the companion-account provisioning one-shots (started only by the broker; never enabled)
        edy-rdp-selkies-companion-enable@.service edy-rdp-selkies-companion-disable@.service
        # the ONE-SHOT root unit of the shims' root steps (idmapped mounts, the shared Steam library): started only by the broker
-       edy-rdp-selkies-shim@.service)
+       edy-rdp-selkies-shim@.service
+       # Optional WebRTC transport of the Selkies desktop (deploy.sh --with-webrtc; docs/SELKIES.md): the host-only interface + nft guard, and the
+       # unprivileged UDP forwarder. PLACED always, enabled ONLY by --with-webrtc (never by --with-units or --with-selkies).
+       edy-rdp-webrtc-net.service edy-rdp-webrtc-fwd.service)
 # System files that are COPIED (rendered where they carry a placeholder), because
 # the software that reads them - systemd-tmpfiles, dbus, polkit, nft - does not
 # follow a symlink out of its own configuration directory in every distro's
@@ -137,6 +143,8 @@ SYSFILES=(systemd/edy-rdp-tmpfiles.conf:/usr/lib/tmpfiles.d/edy-rdp.conf
           hardening/edy-rdp-headless.rules:/etc/polkit-1/rules.d/49-edy-rdp-headless.rules
           hardening/edy-rdp-guacd.nft:/etc/nftables.d/edy-rdp-guacd.nft
           hardening/edy-rdp-headless.nft:/etc/nftables.d/edy-rdp-headless.nft
+          # The WebRTC transport's UDP guard (34900-34963). PLACED only; loaded by edy-rdp-webrtc-net.service, which --with-webrtc enables.
+          hardening/edy-rdp-webrtc.nft:/etc/nftables.d/edy-rdp-webrtc.nft
           # Reserves the headless session ports (33000-33999) from the ephemeral
           # allocator - KNOWN_ISSUES I61. Applied by edy-rdp-firewall.service.
           hardening/edy-rdp-headless-sysctl.conf:/etc/sysctl.d/90-edy-rdp-headless.conf
