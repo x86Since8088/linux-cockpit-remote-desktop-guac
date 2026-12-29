@@ -1,5 +1,14 @@
 ## 1.26.1.20261228 - 2026-12-28
 
+### Review fixes (before anything was enabled anywhere)
+- **Registrations are renewed** at a third of their lifetime while the session lives, and **registered again** after a forwarder restart (checked every 10 s, credentials kept in memory only); media used to die at exactly 60 minutes. A stale registration of a port is replaced (not `conflict`), registrations of vanished desktops are released at broker start, a port is reusable only after the forwarder acknowledged its release, and a socket that outlives the switch to WebSocket quarantines its port.
+- **Mux-port ownership:** before registering, the broker reads `/proc/net/udp`: the socket on the host-only address must be the desktop's own Selkies (a local user squatting the port is refused; ports a user holds are never handed out); a failed bind is visible (audit reason, page offers WebSocket).
+- **No port leak:** a WebRTC start gives its port back on every path (refused, failed, exception); two WebRTC desktops per user at most.
+- **The no-input timer no longer ends a WebRTC desktop in use** (input is invisible to the host); the Session window says so.
+- **Addresses are re-read from the .env per plan** (no broker restart, which cut every stream).
+- `sdp_ice` survives a nested document; mute reaches elements created after Mute.
+- **Audio and clipboard over WebRTC now work** (measured; see docs/SELKIES.md): clipboard both ways via the data channel with the 0016 safeguards; the old "does not work" known gap is gone.
+
 ### Added (the opt-in WebRTC transport; default stays WebSocket; needs 1.26.0 and `deploy.sh --with-webrtc`)
 - **Session field "Transport" (`websocket` | `webrtc`), Selkies desktop only, URL control `tr=`.** WebRTC sends picture, sound and input as UDP straight to the host for a client that opened Cockpit directly on one of the host's own addresses; only the signalling uses the WebSocket. Disabled, with the reason under it, behind a front door or any name, for a client the host does not serve, or where the forwarder is off. Applies at desktop start; a running desktop keeps its transport.
 - **The broker decides, not the page** (`selkies/edy_rdp_webrtc_plan.py`): the client address is the `RemoteHost` of the caller's own Cockpit login (logind, via `SO_PEERCRED`), the listen address is what the kernel answers that client from (asked of the forwarder), the port is the broker's own; the page's host name is only a hint that can switch the transport off. The forwarder accepts a flow only from that one client IP. The ICE ufrag/password in Selkies' SDP are registered with the forwarder before the frame is passed on; a desktop's end releases the port.
@@ -8,7 +17,7 @@
 - **Shell adapters (`selkies/0027`):** the client's `/api/status` and `/api/turn` are answered locally (no ICE server), the WebSocket becomes the signalling one, `RTCPeerConnection` is built with no ICE server and reports its state; in a WebSocket desktop the constructor throws. `webrtc 'block'` was tested and Chromium 151 does not honour it, so it is not used (docs/SELKIES.md).
 - **Upstream records:** `0027` (runtime adapter), `0028` (server flags, signalling and switch endpoints).
 - Forwarder: control op `route`. `.envdefault`: `EDY_RDP_WEBRTC_PROXY_IPS`.
-- **Known gaps** (docs/SELKIES.md): the clipboard (and the 0016 bridge) does not work over WebRTC; hide-pause is a WebSocket feature; audio over WebRTC and the Esc ladder were not tested.
+- **Known gaps** (docs/SELKIES.md): hide-pause is a WebSocket feature; the Esc ladder, cursor shape and the Special keys menu were not exercised over WebRTC.
 - Tests: `WebRtcBroker`, `WebRtcPlanner` in `selkies/test_selkies_broker.py`, `tests/js/selkies_webrtc.test.js`, golden `login/desktop+webrtc`; end to end in throwaway network namespaces (Chromium, real broker, start script, Selkies, forwarder in its production sandbox).
 
 ## 1.26.0.20261228 - 2026-12-28

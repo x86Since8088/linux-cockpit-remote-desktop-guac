@@ -808,22 +808,37 @@ code in an opaque-origin frame; a WebRTC-capable frame has a UDP path to any add
 cannot close it, in WebSocket sessions too (script that bypasses the shell's wrapper, for example through a child frame). The host-side guard
 (`hardening/edy-rdp-webrtc.nft`) protects the host's Selkies sockets, not the user's browser network.
 
-### Known gaps (tested, not fixed)
-* **Clipboard (including the pop-out clipboard bridge, patch 0016) does not work over WebRTC.** The bridge reads and writes the WebSocket text
-  protocol (`clipboard,...`, `cw`/`cr`); in WebRTC mode the session speaks JSON on the data channel (`{"type":...,"data":{"content":<base64>}}`) and
-  the frame has no `navigator.clipboard`. Measured against the same desktop: WebSocket carried the text both ways, WebRTC neither. Use WebSocket
-  when the clipboard matters.
-* **Hide-pause** (`hide_pause_after`) is a WebSocket feature (the client sends `STOP_VIDEO`); a hidden WebRTC window keeps streaming and the browser's own
-  background throttling applies. Nothing breaks (video continued while hidden and after).
-* Audio over WebRTC was **not tested** (a throwaway desktop could not be given a sound server without touching the user's real one). The page's mute
-  sets `muted` on every audio and video element of the frame, which is what a WebRTC audio track plays through, but that is not proven here.
-* Cursor shape, the Special keys menu and file/other sidebar actions were not exercised separately; keyboard (113 key presses, xev), mouse (button
-  presses and motion), screen resize (X went from 1280x720 to 1000x600 with the page) and pointer capture were.
-* The Esc hold ladder (4 s release of the captured mouse) was not exercised: headless Chromium does not run the browser's Esc handling, so the
-  same step does not release the lock over WebSocket either.
+### Known gaps and what was measured (WebRTC)
+* **Clipboard works over WebRTC, both directions, through the same safeguards as the 0016 bridge (since the 1.26.1 review).** The session speaks JSON on its data
+  channel (`clipboard-msg`, or `-start`/`-data`/`-end` for large text, gzipped as a bare gzip stream when 512 characters or more); the shell maps each message to the
+  WebSocket text the one assembler already understands (so the 1 MiB cap and the text/plain-only rule are the same), and sends `cw`/`cws`/`cwd`/`cwe`/`cr` over the data
+  channel (never over the signalling WebSocket). The Session's Clipboard setting gates both directions in the frame and in the page, nothing is ever logged, images are not
+  forwarded. Measured end to end: a short text with non-ASCII characters and 247,500 characters from the desktop reached the browser's clipboard; text written in the
+  browser and pasted with Ctrl+V reached the desktop's CLIPBOARD; with the setting switched off a later copy in the desktop did not reach the browser.
+* **Audio works over WebRTC.** With a test tone in the desktop's private sink the browser's `inbound-rtp` audio received 148 KB in 3 s with `audioLevel` 0.126 and rising
+  `totalAudioEnergy`; the audio track arrives in the same stream as the video (the client attaches that one element), so the page's Mute sets `muted` on it and Unmute clears it
+  (measured on the element; the loudspeaker itself was not listened to). An audio/video element created or played after Mute is muted at once (media tracker, tested).
+* **Hide-pause** (`hide_pause_after`) is a WebSocket feature (the client sends `STOP_VIDEO`); a hidden WebRTC window keeps streaming (measured: frames continued while hidden)
+  and the browser's own background throttling applies.
+* **The no-input timer does not apply to a WebRTC desktop.** The broker cannot see input that travels as encrypted UDP, so it cannot tell a desktop in use from an idle one;
+  ending one on a blind guess would lose work. The Session window says so under Transport; the disconnected timer (a signalling stream is attached while the page is
+  there) and the maximum lifetime still apply.
+* Cursor shape, the Special keys menu and sidebar file actions were not exercised separately; keyboard, mouse, screen resize and pointer capture were. The Esc hold ladder
+  (4 s release of the captured mouse) was not exercised: headless Chromium does not run the browser's Esc handling, so the same step does not release the lock over WebSocket either.
 * App-ended close: applications are WebSocket-only, so the pop-out close path is unchanged.
-* The logind lookup (`client_of`) was tested with a faked `loginctl` and `/proc` and, in the production broker sandbox, against a real session of
-  a throwaway user (it runs and answers "no Cockpit session" for a non-Cockpit one); a real direct Cockpit login was **not** used.
+* The logind lookup (`client_of`) was tested with a faked `loginctl` and `/proc` and, in the production broker sandbox, against a real session of a throwaway user (it runs and
+  answers "no Cockpit session" for a non-Cockpit one); a real direct Cockpit login was **not** used.
+
+### Registrations stay alive; addresses are re-read (1.26.1 review)
+The broker registers a session's ICE credentials with a lifetime (`wr_ttl`, 3600 s) and, while the session lives, renews it at a third of that and checks every 10 s that
+the forwarder still knows the port: after a forwarder restart it registers again from the credentials it keeps **in memory** (the browser's next ICE check, repeated every few
+seconds, opens a flow again). A port is reusable only after the forwarder has answered its release, a stale registration of a port is replaced rather than refused, and at start
+the broker releases registrations of desktops it no longer has. A broker restart loses the in-memory credentials: the registration is then only kept alive (`renew`) until the
+next page connect registers afresh. The listen addresses, client networks and proxies are re-read from the `.env` (`EDY_RDP_ENV_FILE`) at every plan, so changing
+`EDY_RDP_WEBRTC_LISTEN_ADDRS` needs `systemctl reload edy-rdp-webrtc-net.service && systemctl restart edy-rdp-webrtc-fwd.service` and **no** broker restart (which would cut
+every Selkies stream); an invalid value switches the transport off. The mux port on the host-only address must belong to the desktop's own Selkies (read from
+`/proc/net/udp` before every registration): a port a local user already holds is never handed out, a socket that outlives a switch to WebSocket quarantines its port, and a
+desktop whose Selkies could not bind the port is refused visibly (audit `reason=mux-owner|mux-unbound`, the page offers WebSocket).
 
 ### What a deploy creates (WebRTC)
 Interface `edywrtc0` (dummy, `10.251.79.1/32`, IPv6 off); nft table `inet edy_rdp_webrtc` (input hook, policy accept; the four rules for UDP

@@ -107,6 +107,42 @@ test("shell: mute covers an audio/video element created or played AFTER the user
     assert.ok(src.includes("HTMLMediaElement.prototype.play = function () { media.remember(this)") && src.includes("new MutationObserver"));
 });
 
+const b64 = (t) => Buffer.from(t, "utf8").toString("base64");
+test("shell: the session's JSON clipboard messages (WebRTC data channel) reach the SAME assembler and cap as the WebSocket ones", () => {
+    const a = shell.createClipAssembler(); const feed = (o) => { const w = shell.rtcClipToWs(JSON.stringify(o)); return w === null ? null : a.feed(w); };
+    assert.strictEqual(feed({ type: "clipboard-msg", data: { content: b64("Grüße ÄÖü"), is_binary_data: false, mime_type: "text/plain", total_size: 13 } }), "Grüße ÄÖü");
+    const big = "x".repeat(1000) + "é";                                    // chunked: start, data..., end; a chunk need not end on a base64 boundary
+    const raw = Buffer.from(big, "utf8"); const cut = 333;
+    assert.strictEqual(feed({ type: "clipboard-msg-start", data: { is_binary_data: false, mime_type: "text/plain", total_size: raw.length } }), null);
+    for (let i = 0; i < raw.length; i += cut) assert.strictEqual(feed({ type: "clipboard-msg-data", data: { content: raw.subarray(i, i + cut).toString("base64") } }), null);
+    assert.strictEqual(feed({ type: "clipboard-msg-end", data: {} }), big);
+    // the size cap: a transfer that announces more than CLIP_MAX is dropped whole, and so is one that outgrows it
+    assert.strictEqual(feed({ type: "clipboard-msg-start", data: { mime_type: "text/plain", total_size: shell.CLIP_MAX + 1 } }), null);
+    assert.strictEqual(feed({ type: "clipboard-msg-data", data: { content: b64("zz") } }), null);
+    assert.strictEqual(feed({ type: "clipboard-msg-end", data: {} }), null, "refused: nothing delivered");
+    assert.strictEqual(feed({ type: "clipboard-msg", data: { content: "A".repeat(shell.CLIP_MAX * 2 + 8), mime_type: "text/plain" } }), null, "an oversized single message is dropped");
+    // not clipboard text: images, other types, junk
+    for (const m of [{ type: "clipboard-msg", data: { content: b64("png"), is_binary_data: true, mime_type: "image/png" } }, { type: "clipboard-msg-start", data: { mime_type: "image/png", total_size: 10 } },
+                     { type: "cursor", data: {} }, { type: 5 }, { data: {} }, null, 7])
+        assert.strictEqual(feed(m), null, JSON.stringify(m));
+    assert.strictEqual(shell.rtcClipToWs("not json"), null); assert.strictEqual(shell.rtcClipToWs("[1]"), null);
+    assert.strictEqual(shell.rtcClipToWs(JSON.stringify({ type: "clipboard-msg-start", data: { mime_type: "text/html", total_size: 5 } })), "clipboard_start,x,-1", "other mime: refused by the assembler");
+});
+
+test("shell: the WebRTC clipboard hook obeys the Clipboard setting, logs nothing, and sends over the data channel", () => {
+    const src = read("selkies/selkies-shell.js");
+    const a = src.indexOf("function hookChannel"), b = src.indexOf("(function () {\n        var Native = window.RTCPeerConnection;");
+    const hook = src.slice(a, b);
+    assert.ok(hook.includes("if (!(cfg.popout && cfg.clip)) return;"), "off = nothing leaves the frame");
+    assert.ok(!/console\./.test(hook) && !/console\./.test(src.slice(src.indexOf("function rtcClipToWs"), src.indexOf("// Paste intent"))), "clipboard contents are never logged");
+    const os = src.slice(src.indexOf("function openSocket()"), src.indexOf("// The session gzips a text message"));
+    assert.ok(/cfg\.transport === "webrtc"\) \{\s*for \(i = 0; i < dataChannels\.length/.test(os) && os.indexOf("dataChannels") < os.indexOf("sockets[k]"),
+              "a WebRTC desktop's commands go over the data channel, NEVER to the signalling WebSocket (it is the only open one)");
+    assert.ok(/if \(clipGz > 0\) clipChain = clipChain\.then\(function \(\) \{ clipFeed\(w\); \}\)/.test(hook), "a plain message behind compressed chunks waits for them (start/data.../end order)");
+    assert.ok(/u8\[0\] !== 0x1f \|\| u8\[1\] !== 0x8b/.test(src), "the session's compressed messages are bare gzip");
+    assert.ok(src.includes('pc.addEventListener("datachannel", function (ev) { hookChannel(ev.channel); });'));
+});
+
 // ---- the page client ------------------------------------------------------------------------------------------------------------------
 function rig(host) {
     const log = [], chans = [];
