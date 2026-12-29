@@ -73,6 +73,7 @@ class Session:
         self.tokens, self.tokens_at = UNVERIFIED_BURST, now
         self.src = OrderedDict()                    # (ip, port) -> [tokens, at]
         self.fbuckets = OrderedDict()               # known flows: (ip, port) -> [tokens, at]
+        self.cpwds = OrderedDict()                  # the client's own ice-pwd values (from its SDP answer): they key its Binding SUCCESS responses
         self.stun_other = {}                        # STUN message types (not requests) that arrived on known flows, as "0x0101" -> n
         self.txids = OrderedDict()                  # txid -> source it was accepted from
         self.transport = None
@@ -177,6 +178,18 @@ class Forwarder:
         MESSAGE-INTEGRITY keyed with the server's password: verified like the first one); under ICE-lite Selkies sends no checks of its own, so there are no
         responses to them, and anything else of the STUN class (responses, indications, errors) is not part of the conversation and is dropped and counted."""
         mtype = (data[0] << 8) | data[1] if len(data) >= 2 else -1
+        if mtype == W.BINDING_SUCCESS and sess.cpwds:
+            # the browser's answer to a check Selkies sent (measured: they arrive on every live session and the connection dies if they are dropped)
+            if not self._take(sess.src, ("stun",) + sess.client_key(), SRC_RATE, SRC_BURST, now):
+                sess.count["drop_ratelimit"] += 1
+                return False
+            try:
+                W.check_binding_response(data, [p.encode() for p in sess.cpwds])
+            except W.StunError as exc:
+                k = "response-" + exc.reason
+                sess.drops[k] = sess.drops.get(k, 0) + 1
+                return False
+            return True
         if mtype != W.BINDING_REQUEST:
             sess.count["drop_stun_class"] += 1
             k = "0x%04x" % mtype if mtype >= 0 else "short"
@@ -341,6 +354,19 @@ class Forwarder:
         sess.expires = max(sess.expires, now + ttl)
         return {"ok": True}
 
+    def client_pwd(self, port, pwd):
+        """Record the client's own ICE password for a port (it keys the client's STUN responses). Unknown port: not ok."""
+        sess = self.sessions.get(port) if isinstance(port, int) and not isinstance(port, bool) else None
+        if sess is None:
+            return {"ok": False, "error": "unknown-port"}
+        if not W.valid_pwd(pwd):
+            return {"ok": False, "error": "bad-credentials"}
+        sess.cpwds.pop(pwd, None)
+        sess.cpwds[pwd] = True
+        while len(sess.cpwds) > MAX_CREDS_PER_SESSION:
+            sess.cpwds.popitem(last=False)
+        return {"ok": True}
+
     def renew(self, port, ttl):
         """Extend a live registration without re-sending any credential (the broker does this while its session lives). Unknown port: not ok, and the
         broker then registers again (the forwarder restarted, or the registration expired)."""
@@ -415,6 +441,8 @@ class Forwarder:
         op = req["op"]
         if op == "register":
             return await self.register(req)
+        if op == "cpwd":
+            return self.client_pwd(req.get("port"), req.get("pwd"))
         if op == "renew":
             return self.renew(req.get("port"), req.get("ttl", 3600))
         if op == "release":

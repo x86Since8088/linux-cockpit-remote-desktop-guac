@@ -35,6 +35,7 @@ DEFAULT_CLIENT_NETS = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
 # ---- STUN ----------------------------------------------------------------------------------------------------------------------
 MAGIC = 0x2112A442
 BINDING_REQUEST = 0x0001
+BINDING_SUCCESS = 0x0101
 ATTR_USERNAME = 0x0006
 ATTR_MESSAGE_INTEGRITY = 0x0008
 ATTR_FINGERPRINT = 0x8028
@@ -151,6 +152,37 @@ def check_binding_request(data, lookup):
     if not mi_key_ok(data, mi, pw):
         raise StunError("bad-mi")
     return server_ufrag, txid
+
+
+def check_binding_response(data, pwds):
+    """A Binding SUCCESS response arriving from the client on a known flow: the answer to a check Selkies sent (a server may still send them under ICE-lite). It carries
+    no USERNAME; its MESSAGE-INTEGRITY is keyed with the password of the side that ANSWERED, the browser's own ice-pwd (from the SDP answer the broker relayed),
+    so it is verified against the client passwords registered for the port. Raises StunError(reason); returns the transaction id."""
+    mtype, txid, attrs = parse_stun(data)
+    if mtype != BINDING_SUCCESS:
+        raise StunError("not-response")
+    mi = fp = None
+    for idx, (t, off, ln) in enumerate(attrs):
+        if t == ATTR_MESSAGE_INTEGRITY:
+            if mi is not None or ln != 20:
+                raise StunError("bad-mi")
+            mi, mi_idx = off, idx
+        elif t == ATTR_FINGERPRINT:
+            if fp is not None or ln != 4 or idx != len(attrs) - 1:
+                raise StunError("bad-fingerprint")
+            fp = off
+    if mi is None:
+        raise StunError("no-mi")
+    if any(t != ATTR_FINGERPRINT for t, _o, _l in attrs[mi_idx + 1:]):
+        raise StunError("attr-after-mi")
+    if fp is not None:
+        body = bytearray(data[:fp - 4])
+        body[2:4] = struct.pack(">H", fp - 4 + 8 - 20)
+        if (binascii.crc32(bytes(body)) & 0xFFFFFFFF) ^ FINGERPRINT_XOR != struct.unpack(">I", data[fp:fp + 4])[0]:
+            raise StunError("bad-fingerprint")
+    if not any(mi_key_ok(data, mi, p) for p in pwds):
+        raise StunError("bad-mi")
+    return txid
 
 
 # ---- validators ----------------------------------------------------------------------------------------------------------------
