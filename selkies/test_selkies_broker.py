@@ -895,7 +895,10 @@ class EncoderChoice(unittest.TestCase):
 
     def test_start_script_passes_the_encoder_list_with_h264_first_and_cpu_unchanged(self):
         src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "edy-rdp-selkies-start.sh")).read()
-        self.assertIn("--use-cpu=true " + self.WANT, src)
+        # 1.26.1: the list sits in a variable so a WebRTC desktop can drop jpeg (WebSocket-only) and keep H.264 first
+        self.assertIn('--use-cpu=true "--encoder=$encoders"', src)
+        self.assertIn("encoders=" + self.WANT.split("=", 1)[1] + "\n", src)
+        self.assertIn("encoders=h264enc,h265enc,vp8enc,vp9enc,av1enc        #", src)
         self.assertEqual(src.count("--encoder="), 1)                                  # one exec line serves the desktop and the application
         self.assertNotIn("--encoder=h264enc \\", src)                                  # the locked single value is gone
         lst = [x for x in self.WANT.split("=", 1)[1].split(",")]
