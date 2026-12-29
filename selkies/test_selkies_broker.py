@@ -3995,7 +3995,7 @@ class WebRtcReview(unittest.TestCase):
                 clock.t += 10
                 run(self._async(lambda: holder["f"].reap()))
                 self.b._wr_maintain() if step >= 0 else None                    # the upkeep (renews at ttl/3, checks the forwarder every 10 s)
-                client.sendto(b"\x16\xfe\xfdmedia", ("127.0.0.2", base))
+                client.sendto(b"\x16\xfe\xfd" + b"\0" * 10 + b"media", ("127.0.0.2", base))
                 try: ok_before.append(client.recvfrom(100)[0].startswith(b"E:"))
                 except socket.timeout: ok_before.append(False)
             self.assertTrue(all(ok_before), "media kept flowing for 80 s on a 30 s registration: %s" % ok_before)
