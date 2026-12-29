@@ -530,25 +530,52 @@ enable_selkies() {
     systemctl try-restart edy-rdp-selkies-broker.service || true
 }
 
+# --with-webrtc's settings, checked in pre-flight with the forwarder's OWN parsers (what it would refuse to start on stops the deploy while
+# nothing has been changed). $1 = the .env this host has now, or empty when it has none yet. Prints the problem and returns 1.
+webrtc_env_problem() {
+    local addrs="" nets=""
+    if [[ -n "$1" ]]; then
+        addrs="$(env_get "$1" EDY_RDP_WEBRTC_LISTEN_ADDRS || true)"
+        nets="$(env_get "$1" EDY_RDP_WEBRTC_CLIENT_NETS || true)"
+    fi
+    if [[ -z "${addrs//[ ,]/}" ]]; then
+        echo "--with-webrtc needs EDY_RDP_WEBRTC_LISTEN_ADDRS in $ENVF (the addresses of THIS host that clients open Cockpit on, e.g. 192.168.2.14,172.16.0.1)."
+        return 1
+    fi
+    python3 -I -B - "$SRC/webrtc" "$addrs" "$nets" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import edy_rdp_webrtc as W
+if not W.parse_addrs(sys.argv[2]):
+    print("EDY_RDP_WEBRTC_LISTEN_ADDRS: a comma-separated list of this host's own IPv4 addresses (not loopback, link-local, multicast or %s)" % W.INTERNAL_ADDR)
+    sys.exit(1)
+if not W.parse_nets(sys.argv[3] or W.DEFAULT_CLIENT_NETS):
+    print("EDY_RDP_WEBRTC_CLIENT_NETS: a comma-separated list of private or 100.64.0.0/10 IPv4 networks")
+    sys.exit(1)
+PY
+}
+
 # --with-webrtc: the opt-in WebRTC transport. The units were PLACED by install.sh; this is the only thing that enables them. It refuses
 # without a listen-address list (a forwarder that listens nowhere is useless and an empty nft set closes the whole range, which is
 # harmless but not what anyone asked for). Order: the interface + nft guard first, then the forwarder.
 enable_webrtc() {
     [[ -z "$D" ]] || return 0
     local addrs
+    # A failure here RETURNS (never dies): the payload is already swapped in, so the rest of the deploy (the firewall refresh above all) must still
+    # run. do_deploy reports the failure at the end. The settings themselves were checked in pre-flight (webrtc_env_problem).
     addrs="$(env_get "$ENVF" EDY_RDP_WEBRTC_LISTEN_ADDRS || true)"
-    [[ -n "$addrs" ]] || die "--with-webrtc needs EDY_RDP_WEBRTC_LISTEN_ADDRS in $ENVF (the addresses of THIS host that clients open Cockpit on, e.g. 192.168.2.14,172.16.0.1). Nothing was enabled."
+    [[ -n "$addrs" ]] || { warn "EDY_RDP_WEBRTC_LISTEN_ADDRS in $ENVF is empty"; return 1; }
     # the forwarder's static account: the nft guard names its uid (a DynamicUser's changes at every start)
     getent passwd edy-rdp-webrtc >/dev/null 2>&1 \
         || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group edy-rdp-webrtc \
-        || die "could not create the system account edy-rdp-webrtc. Nothing was enabled."
-    systemctl daemon-reload
+        || { warn "could not create the system account edy-rdp-webrtc"; return 1; }
+    systemctl daemon-reload || { warn "systemctl daemon-reload failed"; return 1; }
     systemctl enable edy-rdp-webrtc-net.service edy-rdp-webrtc-fwd.service \
-        || die "could not enable the WebRTC units"
+        || { warn "could not enable the WebRTC units"; return 1; }
     systemctl reload-or-restart edy-rdp-webrtc-net.service \
-        || die "could not start edy-rdp-webrtc-net.service (journalctl -u edy-rdp-webrtc-net.service)"
+        || { warn "could not start edy-rdp-webrtc-net.service (journalctl -u edy-rdp-webrtc-net.service)"; return 1; }
     systemctl restart edy-rdp-webrtc-fwd.service \
-        || die "could not start edy-rdp-webrtc-fwd.service (journalctl -u edy-rdp-webrtc-fwd.service)"
+        || { warn "could not start edy-rdp-webrtc-fwd.service (journalctl -u edy-rdp-webrtc-fwd.service)"; return 1; }
     say enabled "edy-rdp-webrtc-net.service, edy-rdp-webrtc-fwd.service (WebRTC transport; listen $addrs)"
 }
 
@@ -732,6 +759,14 @@ $(sed 's/^/    /' <<<"$problems")
     Fix the named key(s) and re-run. Nothing was changed."
         fi
     fi
+    if ((WITH_WEBRTC)); then
+        if problems="$(webrtc_env_problem "$envf_now")"; then
+            ok "WebRTC settings validate (--with-webrtc)"
+        else
+            die "${problems:-the WebRTC settings could not be checked (python3)}
+    Fix that and re-run. Nothing was changed."
+        fi
+    fi
     report_prereqs || warn "deploy will copy files, but the relay cannot run until these
        exist. Re-run with --with-deps, or install them yourself."
     ok "manifest: ${#PAGE[@]} page files, ${#LIBEXEC[@]} libexec, ${#LIBS[@]} libs, ${#UNITS[@]} units, ${#SYSFILES[@]} system files"
@@ -789,9 +824,10 @@ do_deploy() {
         install_selkies
         enable_selkies
     fi
+    local webrtc_failed=0
     if ((WITH_WEBRTC)); then
         step "WebRTC transport (--with-webrtc)"
-        enable_webrtc
+        enable_webrtc || webrtc_failed=1
     else
         refresh_active_webrtc
     fi
@@ -894,6 +930,12 @@ do_deploy() {
 
     STEP="dependency snapshot (after)"
     run_depsnapshot after
+
+    if ((webrtc_failed)); then
+        STEP="WebRTC transport (--with-webrtc)"
+        die "the WebRTC transport was NOT fully enabled (see the WARN above). Everything else in this deploy was applied
+    ($VERSION is installed). Fix the cause and re-run: $SELF --with-webrtc"
+    fi
 
     cat <<EOF
 
