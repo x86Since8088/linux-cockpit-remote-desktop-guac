@@ -12,6 +12,7 @@
   <script type="text/javascript" src="sessionform.js"></script>
   <script type="text/javascript" src="appbar.js"></script>
   <script type="text/javascript" src="hamburger.js"></script>
+  <script type="text/javascript" src="selkies-defaults.js"></script>
   <script type="text/javascript" src="selkies-client.js"></script>
   <script type="text/javascript" src="popout-close.js"></script>
   <script type="text/javascript" src="selkies-ui.js"></script>
@@ -22,6 +23,7 @@
   <div class="tabs">
     <button class="tab active" id="tab-connect" data-panel="panel-connect">Connect</button>
     <button class="tab" id="tab-apps" data-panel="panel-apps">Applications</button>
+    <button class="tab" id="tab-selkies" data-panel="panel-selkies" hidden>Selkies</button>
     <button class="tab" id="tab-sessions" data-panel="panel-sessions">Active Sessions</button>
     <button class="tab" id="tab-deskui" data-panel="panel-deskui">Desktop UI</button>
     <button class="tab" id="tab-deps" data-panel="panel-deps">Dependencies</button>
@@ -198,6 +200,11 @@
     <p class="hint">Applications you can open on their own in a Selkies stream, without a desktop around them. Defined by the Applications page schema (docs/APPS.md).</p>
     <div id="apps-root"></div>
     <div id="apps-status" class="status" role="status" aria-live="polite"></div>
+  </section>
+
+  <section id="panel-selkies" class="panel" hidden aria-labelledby="tab-selkies">
+    <!-- edy-rdp:schema selkies-defaults -- the form is generated from schema/selkies-defaults.json by selkies-defaults.js -->
+    <div id="selkies-defaults-root"></div>
   </section>
 
   <section id="panel-sessions" class="panel" hidden>
@@ -701,6 +708,6 @@
     </div>
   </section>
 
-  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.26.1.20261229</span></footer>
+  <footer id="appfoot" class="muted">cockpit-guac-rdp <span id="appver">1.27.0.20261229</span></footer>
 </body>
 </html>

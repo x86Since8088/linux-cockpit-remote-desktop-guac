@@ -1,0 +1,39 @@
+# edy-rdp:schema upstream-patch
+id: "0029"
+slug: saved-defaults-seed
+title: "Saved stream defaults are written to the client's storage before it starts"
+why: >-
+  The Selkies tab (selkies-defaults.js) saves per-user defaults for the settings of the client's side panel. The client keeps those
+  settings in localStorage under `<origin+pathname, unsafe characters -> _>_<name>` and sends what it finds there with its first
+  SETTINGS message; in the sandboxed frame that storage is the shell's in-memory stand-in (0006), empty at every connection. The shell
+  writes the parent's [name, value] pairs into it before the client is imported (an allow-list of names and value forms), with the
+  `_explicit_choice` mark for the settings the client otherwise ignores, and answers {t:"settings-get"} with the listed settings for
+  "Copy from the open desktop". Depends on the key prefix, the names and value types below, the mark, and the storage being read at start.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["applyDefaults", "readDefaults", "DEFAULT_KEYS"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "replace(/[^a-zA-Z0-9._-]/g,`_`)"
+  - file: "selkies-core.js"
+    literal: "_explicit_choice`)===`true`"
+  - file: "selkies-core.js"
+    literal: "[`video_crf`,`encoder`,`manual_resolution`,`audio_bitrate`,`video_fullcolor`"
+  - file: "selkies-core.js"
+    literal: "let e=`SETTINGS,${JSON.stringify(t)}`"
+  - file: "selkies-core.js"
+    literal: "`use_paint_over_quality`,`cpu_encode_threading`]"
+  - file: "selkies-core.js"
+    literal: "on=Z(`useCssScaling`,!1)"
+  - file: "selkies-core.js"
+    literal: "B=la(`manual_width`,null),V=la(`manual_height`,null)"
+  - file: "selkies-core.js"
+    literal: "mn=ma(`scaling_dpi`,null)===null?hn():la(`scaling_dpi`,96)"
+  - file: "selkies-core.js"
+    literal: "window.localStorage.getItem(fa(`framerate`))"

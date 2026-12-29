@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "edy-rdp:schema:selkies-defaults",
+  "title": "Selkies defaults",
+  "description": "The Selkies tab: the per-user file ~/.config/edy-rdp/selkies-defaults.json (selkies-defaults.js validates it against this). `x-session` names fields of session-types.json, whose names, options, limits, labels and help are used as they are. `x-stream` are the Selkies 2.3.0 client's own stored settings (docs/SELKIES.md, 'Saved defaults'); tests compare them with a captured server_settings message and with the start script.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "session": {
+      "type": "object"
+    },
+    "stream": {
+      "type": "object"
+    }
+  },
+  "x-version": 1,
+  "x-max-bytes": 16384,
+  "x-path": ".config/edy-rdp/selkies-defaults.json",
+  "x-session": [
+    {
+      "name": "open_in",
+      "apply": "next"
+    },
+    {
+      "name": "hide_pause_after",
+      "apply": "next"
+    },
+    {
+      "name": "clipboard",
+      "apply": "next",
+      "builtin": true,
+      "help": "Pop-out windows: share the clipboard both ways. The in-page view uses the Selkies client's own clipboard."
+    },
+    {
+      "name": "connection",
+      "apply": "start"
+    },
+    {
+      "name": "transport",
+      "apply": "start"
+    },
+    {
+      "name": "companion",
+      "apply": "start",
+      "help": "Run the desktop as your separate account. It must be set up once in the Session window."
+    },
+    {
+      "name": "keep",
+      "apply": "start",
+      "help": "The disconnected and no-input timers do not end a desktop that is kept running."
+    },
+    {
+      "name": "tdisc",
+      "apply": "start",
+      "help": "How long a desktop with no window attached is kept."
+    },
+    {
+      "name": "tinput",
+      "apply": "start",
+      "help": "How long a desktop with no keyboard or mouse input is kept."
+    },
+    {
+      "name": "tlife",
+      "apply": "start",
+      "help": "The longest a desktop runs."
+    }
+  ],
+  "x-groups": {
+    "start": {
+      "title": "When a desktop starts",
+      "intro": "Fills the Session window and is sent when this page starts or opens a Selkies desktop. Connection, transport, account and timers take effect with a new desktop only: a running desktop keeps its own. The others apply at the next connection."
+    },
+    "stream": {
+      "title": "Picture and stream",
+      "intro": "The settings of the Selkies side panel, given to the desktop at every connection (also to a desktop that is already running) and to application windows. A change you make in the side panel wins until that connection ends. Not set sends nothing: a running desktop keeps what it has."
+    }
+  },
+  "x-stream": [
+    {
+      "name": "encoder",
+      "label": "Encoder",
+      "type": "enum",
+      "options": [
+        [
+          "h264enc",
+          "H.264"
+        ],
+        [
+          "h265enc",
+          "H.265"
+        ],
+        [
+          "vp8enc",
+          "VP8"
+        ],
+        [
+          "vp9enc",
+          "VP9"
+        ],
+        [
+          "av1enc",
+          "AV1"
+        ],
+        [
+          "jpeg",
+          "JPEG (WebSocket only)"
+        ]
+      ],
+      "builtin": "h264enc",
+      "help": "The video codec. A browser that cannot decode it moves to one it can. H.264 is the cheapest on the CPU; JPEG works over WebSocket only.",
+      "storage": "encoder"
+    },
+    {
+      "name": "framerate",
+      "label": "Frame rate (frames per second)",
+      "type": "int",
+      "min": 8,
+      "max": 240,
+      "builtin": 60,
+      "help": "The most frames per second the desktop sends.",
+      "storage": "framerate"
+    },
+    {
+      "name": "rate_control_mode",
+      "label": "Rate control",
+      "type": "enum",
+      "options": [
+        [
+          "cbr",
+          "Constant bitrate"
+        ],
+        [
+          "crf",
+          "Constant quality (CRF)"
+        ]
+      ],
+      "builtin": "cbr",
+      "help": "Constant bitrate keeps the chosen rate; constant quality keeps the chosen quality and lets the rate vary.",
+      "storage": "rate_control_mode",
+      "explicit": true
+    },
+    {
+      "name": "video_bitrate",
+      "label": "Video bitrate (kbit/s)",
+      "type": "int",
+      "min": 100,
+      "max": 1000000,
+      "builtin": 8000,
+      "help": "Used with constant bitrate. With the Adaptive connection it is a ceiling the stream is steered below. A desktop on the Fixed rate connection accepts 1000 to 50000 and ignores values outside that.",
+      "storage": "video_bitrate",
+      "builtinText": "8000 (12000 with the Fixed rate connection)"
+    },
+    {
+      "name": "video_crf",
+      "label": "Quality (CRF)",
+      "type": "int",
+      "min": 5,
+      "max": 50,
+      "builtin": 25,
+      "help": "Used with constant quality. Lower is better picture and more data.",
+      "storage": "video_crf"
+    },
+    {
+      "name": "video_fullcolor",
+      "label": "Full colour (4:4:4)",
+      "type": "bool",
+      "builtin": false,
+      "help": "Sharper coloured text; costs CPU and bandwidth. Turned off by the browser if it cannot decode it.",
+      "storage": "video_fullcolor"
+    },
+    {
+      "name": "video_10bit",
+      "label": "10-bit colour",
+      "type": "bool",
+      "builtin": false,
+      "help": "Only useful together with full colour; costs CPU.",
+      "storage": "video_10bit"
+    },
+    {
+      "name": "video_streaming_mode",
+      "label": "Turbo (encode every frame)",
+      "type": "bool",
+      "builtin": false,
+      "help": "Encodes every frame like a video stream, not only what changed.",
+      "storage": "video_streaming_mode"
+    },
+    {
+      "name": "use_cpu",
+      "label": "CPU encoding",
+      "type": "bool",
+      "builtin": true,
+      "help": "Off lets the host's GPU encode, where it has one your account may use.",
+      "storage": "use_cpu"
+    },
+    {
+      "name": "cpu_encode_threading",
+      "label": "Multi-threaded CPU encoding",
+      "type": "bool",
+      "builtin": true,
+      "help": "Spread one frame over several CPU cores.",
+      "storage": "cpu_encode_threading",
+      "explicit": true
+    },
+    {
+      "name": "use_paint_over_quality",
+      "label": "Sharpen a still picture",
+      "type": "bool",
+      "builtin": true,
+      "help": "Sends a better picture of a screen that stopped changing (constant quality and JPEG).",
+      "storage": "use_paint_over_quality",
+      "explicit": true
+    },
+    {
+      "name": "video_paintover_crf",
+      "label": "Still picture quality (CRF)",
+      "type": "int",
+      "min": 5,
+      "max": 50,
+      "builtin": 18,
+      "help": "Lower is better.",
+      "storage": "video_paintover_crf"
+    },
+    {
+      "name": "video_paintover_burst_frames",
+      "label": "Still picture extra frames",
+      "type": "int",
+      "min": 1,
+      "max": 30,
+      "builtin": 5,
+      "help": "Frames sent after a clean-up so the encoder settles.",
+      "storage": "video_paintover_burst_frames"
+    },
+    {
+      "name": "jpeg_quality",
+      "label": "JPEG quality",
+      "type": "int",
+      "min": 1,
+      "max": 100,
+      "builtin": 40,
+      "help": "Used by the JPEG encoder only. Higher is better.",
+      "storage": "jpeg_quality"
+    },
+    {
+      "name": "paint_over_jpeg_quality",
+      "label": "JPEG still picture quality",
+      "type": "int",
+      "min": 1,
+      "max": 100,
+      "builtin": 90,
+      "help": "Used by the JPEG encoder only.",
+      "storage": "paint_over_jpeg_quality"
+    },
+    {
+      "name": "audio_bitrate",
+      "label": "Sound bitrate (bit/s)",
+      "type": "enum",
+      "options": [
+        [
+          "32000",
+          "32 kbit/s"
+        ],
+        [
+          "48000",
+          "48 kbit/s"
+        ],
+        [
+          "64000",
+          "64 kbit/s"
+        ],
+        [
+          "96000",
+          "96 kbit/s"
+        ],
+        [
+          "128000",
+          "128 kbit/s"
+        ],
+        [
+          "192000",
+          "192 kbit/s"
+        ],
+        [
+          "256000",
+          "256 kbit/s"
+        ],
+        [
+          "320000",
+          "320 kbit/s"
+        ],
+        [
+          "384000",
+          "384 kbit/s"
+        ],
+        [
+          "510000",
+          "510 kbit/s"
+        ]
+      ],
+      "builtin": "128000",
+      "help": "Only when the host has Selkies sound switched on.",
+      "storage": "audio_bitrate"
+    },
+    {
+      "name": "resolution",
+      "label": "Desktop resolution",
+      "type": "resolution",
+      "from": "resolution",
+      "builtin": "window",
+      "storage": "manual_resolution",
+      "also": [
+        "manual_width",
+        "manual_height"
+      ],
+      "help": "Window size follows your browser window; a fixed size is scaled into it."
+    },
+    {
+      "name": "scaling_dpi",
+      "label": "Desktop scaling (text and icons)",
+      "type": "enum",
+      "options": [
+        [
+          "96",
+          "100%"
+        ],
+        [
+          "120",
+          "125%"
+        ],
+        [
+          "144",
+          "150%"
+        ],
+        [
+          "168",
+          "175%"
+        ],
+        [
+          "192",
+          "200%"
+        ],
+        [
+          "216",
+          "225%"
+        ],
+        [
+          "240",
+          "250%"
+        ],
+        [
+          "264",
+          "275%"
+        ],
+        [
+          "288",
+          "300%"
+        ]
+      ],
+      "builtin": null,
+      "help": "How large the desktop draws its text and controls.",
+      "storage": "scaling_dpi",
+      "builtinText": "follows your browser's display"
+    },
+    {
+      "name": "hidpi",
+      "label": "HiDPI (render at your screen's pixel density)",
+      "type": "bool",
+      "builtin": true,
+      "help": "Off renders at a lower resolution and stretches the picture: less CPU and bandwidth, softer text.",
+      "storage": "useCssScaling",
+      "invert": true,
+      "explicit": true
+    },
+    {
+      "name": "force_aligned_resolution",
+      "label": "Round resolution to multiples of 16",
+      "type": "bool",
+      "builtin": false,
+      "help": "A workaround for some hardware decoders.",
+      "storage": "force_aligned_resolution"
+    }
+  ],
+  "x-refs": [
+    {
+      "file": "selkies-defaults.js",
+      "functions": [
+        "validate",
+        "seeds",
+        "fromSeeds",
+        "createLayer",
+        "createStore",
+        "mount"
+      ]
+    }
+  ]
+}
