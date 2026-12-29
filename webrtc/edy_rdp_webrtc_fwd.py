@@ -44,11 +44,20 @@ MAX_CREDS_PER_SESSION = 16      # one per (re)connect of the page; the oldest is
 MAX_DATAGRAM = 2048             # a WebRTC datagram is under the path MTU
 IDLE_SECONDS = 60.0             # a flow with no packet either way for this long is closed (ICE consent checks come every ~5 s)
 MAX_TTL = 24 * 3600.0           # a registration the broker forgot to release dies after this
-UNVERIFIED_RATE = 200.0         # datagrams per second a port will even LOOK at from a source that has no flow; beyond it they are dropped unread
-UNVERIFIED_BURST = 400.0
+# Work done for a source that has no flow yet (parse + one HMAC per datagram). Spent ONLY by datagrams from the registered client IP (every other
+# source is dropped before it costs anything), per source address:port, so one noisy port cannot starve the client's real one; a second, large
+# per-port cap bounds the total. What remains (docs/SELKIES.md): a host on the same network segment that knows a ufrag (it is in the clear in every
+# ICE check) and spoofs the client's IP with many different source ports can use up the per-port cap and make NEW checks wait; flows that are already
+# mapped carry on, the browser repeats its checks, and the flood is visible in `status` (drop_ratelimit).
+SRC_RATE = 20.0
+SRC_BURST = 40.0
+SRC_TABLE = 256                 # source buckets kept (oldest forgotten)
+UNVERIFIED_RATE = 1000.0        # per-port ceiling over all sources
+UNVERIFIED_BURST = 2000.0
+FLOW_EVICT_IDLE = 2.0           # a full table evicts its oldest flow if that one has been quiet this long (reconnect churn), else refuses the newcomer
 TXID_MEMORY = 512               # recent accepted STUN transaction ids kept (a replay of one from another source is refused)
 CTL_LINE_MAX = 4096
-COUNTERS = ("rx_unmapped", "drop_ratelimit", "drop_wrong_client", "drop_flow_cap", "drop_replay", "drop_oversize", "drop_opening", "accepted", "c2s", "s2c", "expired_flows")
+COUNTERS = ("rx_unmapped", "drop_ratelimit", "drop_wrong_client", "drop_flow_cap", "drop_replay", "drop_oversize", "drop_opening", "evicted_flows", "accepted", "c2s", "s2c", "expired_flows")
 
 
 class Session:
@@ -60,6 +69,7 @@ class Session:
         self.flows = {}                             # (ip, port) -> Flow
         self.expires = now + ttl
         self.tokens, self.tokens_at = UNVERIFIED_BURST, now
+        self.src = OrderedDict()                    # (ip, port) -> [tokens, at]
         self.txids = OrderedDict()                  # txid -> source it was accepted from
         self.transport = None
         self.count = {k: 0 for k in COUNTERS}
@@ -129,19 +139,28 @@ class Forwarder:
                 sess.count["drop_oversize"] += 1
             return
         sess.count["rx_unmapped"] += 1
-        now = self.now()
-        sess.tokens = min(UNVERIFIED_BURST, sess.tokens + (now - sess.tokens_at) * UNVERIFIED_RATE)
-        sess.tokens_at = now
-        if sess.tokens < 1.0:                       # bounded work for strangers: dropped unread
-            sess.count["drop_ratelimit"] += 1
+        if addr[0] != sess.client:                  # only the one client the broker registered: checked FIRST, costs nothing, spends no budget
+            sess.count["drop_wrong_client"] += 1
             return
-        sess.tokens -= 1.0
         if len(data) > W.MAX_STUN:
             sess.count["drop_oversize"] += 1
             return
-        if addr[0] != sess.client:                  # only the one client the broker registered; checked before any crypto
-            sess.count["drop_wrong_client"] += 1
+        now = self.now()
+        b = sess.src.get(addr)
+        if b is None:
+            b = sess.src[addr] = [SRC_BURST, now]
+            while len(sess.src) > SRC_TABLE:
+                sess.src.popitem(last=False)
+        else:
+            sess.src.move_to_end(addr)
+        b[0] = min(SRC_BURST, b[0] + (now - b[1]) * SRC_RATE); b[1] = now
+        sess.tokens = min(UNVERIFIED_BURST, sess.tokens + (now - sess.tokens_at) * UNVERIFIED_RATE)
+        sess.tokens_at = now
+        if b[0] < 1.0 or sess.tokens < 1.0:         # bounded work: dropped unread
+            sess.count["drop_ratelimit"] += 1
             return
+        b[0] -= 1.0
+        sess.tokens -= 1.0
         try:
             _ufrag, txid = W.check_binding_request(data, sess.lookup)
         except W.StunError as exc:
@@ -152,8 +171,14 @@ class Forwarder:
             sess.count["drop_replay"] += 1
             return
         if len(sess.flows) >= MAX_FLOWS_PER_SESSION or self.total_flows >= MAX_FLOWS_TOTAL:
-            sess.count["drop_flow_cap"] += 1
-            return
+            # a reconnecting page leaves its old flows behind until they idle out: make room by evicting the oldest QUIET one of this session
+            old = min(sess.flows.values(), key=lambda f: f.last, default=None)
+            if old is not None and len(sess.flows) >= MAX_FLOWS_PER_SESSION and now - old.last >= FLOW_EVICT_IDLE:
+                sess.count["evicted_flows"] += 1
+                self._drop_flow(sess, old)
+            if len(sess.flows) >= MAX_FLOWS_PER_SESSION or self.total_flows >= MAX_FLOWS_TOTAL:
+                sess.count["drop_flow_cap"] += 1
+                return
         sess.txids[txid] = addr
         while len(sess.txids) > TXID_MEMORY:
             sess.txids.popitem(last=False)
@@ -234,6 +259,17 @@ class Forwarder:
         sess.expires = max(sess.expires, now + ttl)
         return {"ok": True}
 
+    def renew(self, port, ttl):
+        """Extend a live registration without re-sending any credential (the broker does this while its session lives). Unknown port: not ok, and the
+        broker then registers again (the forwarder restarted, or the registration expired)."""
+        sess = self.sessions.get(port) if isinstance(port, int) and not isinstance(port, bool) else None
+        if sess is None:
+            return {"ok": False, "error": "unknown-port"}
+        if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or ttl <= 0:
+            return {"ok": False, "error": "bad-ttl"}
+        sess.expires = max(sess.expires, self.now() + min(float(ttl), MAX_TTL))
+        return {"ok": True, "creds": len(sess.creds)}
+
     def release(self, port):
         sess = self.sessions.pop(port, None) if isinstance(port, int) and not isinstance(port, bool) else None
         if sess is None:
@@ -297,6 +333,8 @@ class Forwarder:
         op = req["op"]
         if op == "register":
             return await self.register(req)
+        if op == "renew":
+            return self.renew(req.get("port"), req.get("ttl", 3600))
         if op == "release":
             return self.release(req.get("port"))
         if op == "route":

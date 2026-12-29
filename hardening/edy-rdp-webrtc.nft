@@ -15,6 +15,10 @@
 #   4. everything else in the range, any family, any address: dropped. The set is EMPTY until the loader fills it from
 #      EDY_RDP_WEBRTC_LISTEN_ADDRS in the same nft transaction, so a failed or partial load leaves the range closed.
 #
+#   5. SENDERS (output hook): only the forwarder's own uid (@FWD_UID@, the static system account edy-rdp-webrtc, resolved by the loader) may
+#      send to 10.251.79.1 in the range. Without this, any local user could bind 10.251.79.1 and send straight to another user's Selkies port
+#      (rule 1 sees only addresses). A uid, not a cgroup: it survives a forwarder restart, which re-creates the service's cgroup.
+#
 # This is not a firewall for the host: it drops only this one UDP range and accepts nothing outside it. The range is inside the
 # kernel's ephemeral range and is taken out of the allocator by /etc/sysctl.d/90-edy-rdp-headless.conf (34000-34999), so an outbound
 # UDP socket is never handed one of these ports and no reply is dropped by rule 4.
@@ -32,5 +36,9 @@ table inet edy_rdp_webrtc {
         udp dport 34900-34963 ip daddr 10.251.79.1 drop
         udp dport 34900-34963 ip daddr @fwd_addrs accept
         udp dport 34900-34963 drop
+    }
+    chain output {
+        type filter hook output priority filter; policy accept;
+        udp dport 34900-34963 ip daddr 10.251.79.1 meta skuid != @FWD_UID@ drop
     }
 }

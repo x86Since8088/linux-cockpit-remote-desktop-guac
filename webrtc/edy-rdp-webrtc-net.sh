@@ -33,10 +33,18 @@ addrs() {   # validated listen addresses, one per line; fails (and prints nothin
     return 0
 }
 
+FWD_USER=${EDY_RDP_WEBRTC_USER:-edy-rdp-webrtc}
+fwd_uid() {   # the forwarder's static uid (EDY_RDP_WEBRTC_FWD_UID overrides it for the kernel test); no such account = no table (fail closed)
+    local u="${EDY_RDP_WEBRTC_FWD_UID:-$(id -u -- "$FWD_USER" 2>/dev/null)}"
+    [[ "$u" =~ ^[0-9]+$ ]] || { echo "no account $FWD_USER: the forwarder's sender rule cannot be written (deploy.sh --with-webrtc creates it)" >&2; return 1; }
+    printf '%s\n' "$u"
+}
+
 load_table() {
-    local list
+    local list uid
     list="$(addrs)" || return 1
-    { cat -- "$RULES"
+    uid="$(fwd_uid)" || return 1
+    { sed "s/@FWD_UID@/$uid/g" -- "$RULES"
       [[ -z "$list" ]] || echo "add element $TABLE $SET { $(paste -sd, <<<"$list") }"
     } | "$NFT" -f -
 }

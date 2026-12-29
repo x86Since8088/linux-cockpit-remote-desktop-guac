@@ -5,9 +5,11 @@ After=edy-rdp-webrtc-net.service
 
 [Service]
 Type=simple
-# No account of its own to manage: a transient uid per start. It owns /run/edy-rdp-webrtc (the control socket, mode 0600; only the root
-# broker may use it, and the program also checks SO_PEERCRED).
-DynamicUser=yes
+# A STATIC system account (created by deploy.sh --with-webrtc): the nft guard allows exactly this uid to send to the host-only address, and a uid
+# (unlike a cgroup) survives a restart of the service. It owns /run/edy-rdp-webrtc (the control socket, mode 0600; only the root broker may use
+# it, and the program also checks SO_PEERCRED).
+User=edy-rdp-webrtc
+Group=edy-rdp-webrtc
 RuntimeDirectory=edy-rdp-webrtc
 RuntimeDirectoryMode=0700
 Environment=PYTHONDONTWRITEBYTECODE=1

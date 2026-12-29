@@ -323,6 +323,49 @@ class ForwarderTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.1)
         self.assertEqual(sess.count["accepted"], 1)
 
+    async def test_noise_from_other_hosts_cannot_lock_out_the_client(self):
+        self.assertTrue((await self.reg())["ok"])
+        sess = self.fwd.sessions[self.port]
+        for i in range(5000):                                    # a LAN host hammering the port: dropped on the source address, before any budget is spent
+            self.fwd.on_datagram(sess, os.urandom(60), ("127.0.0.9", 40000 + i % 50))
+        self.assertEqual(sess.count["drop_wrong_client"], 5000); self.assertEqual(sess.count["drop_ratelimit"], 0)
+        c = self.client()
+        c.sendto(build(), ("127.0.0.2", self.port))
+        self.assertIsNotNone(await self.rx(c), "the real client's check still gets through")
+
+    async def test_the_clients_own_flood_on_one_port_does_not_starve_its_real_port(self):
+        self.assertTrue((await self.reg())["ok"])
+        sess = self.fwd.sessions[self.port]
+        for i in range(3000):                                    # spoofed packets claiming the client's IP, from one source port
+            self.fwd.on_datagram(sess, os.urandom(60), ("127.0.0.3", 9))
+        self.assertGreater(sess.count["drop_ratelimit"], 2000)
+        c = self.client()                                        # the real client's source port has its own bucket
+        c.sendto(build(), ("127.0.0.2", self.port))
+        self.assertIsNotNone(await self.rx(c))
+
+    async def test_a_full_flow_table_evicts_the_oldest_quiet_flow(self):
+        self.assertTrue((await self.reg())["ok"])
+        cs = []
+        for i in range(F.MAX_FLOWS_PER_SESSION):
+            c = self.client(); cs.append(c); c.sendto(build(), ("127.0.0.2", self.port)); self.assertIsNotNone(await self.rx(c, 0.2))
+        late = self.client()
+        late.sendto(build(), ("127.0.0.2", self.port))
+        self.assertIsNone(await self.rx(late, 0.2), "everything is still fresh: the newcomer waits")
+        self.clock.t += F.FLOW_EVICT_IDLE + 1
+        late.sendto(build(), ("127.0.0.2", self.port))
+        self.assertIsNotNone(await self.rx(late, 0.3), "the oldest quiet flow made room (reconnect churn)")
+        self.assertEqual(self.fwd.sessions[self.port].count["evicted_flows"], 1)
+
+    async def test_renew_extends_without_credentials_and_unknown_port_says_so(self):
+        self.assertTrue((await self.reg(ttl=100))["ok"])
+        self.clock.t += 90
+        self.assertEqual(self.fwd.renew(self.port, 100), {"ok": True, "creds": 1})
+        self.clock.t += 90; self.fwd.reap()
+        self.assertIn(self.port, self.fwd.sessions, "renewed: still registered past the first ttl")
+        self.assertEqual(self.fwd.renew(self.port + 1, 100), {"ok": False, "error": "unknown-port"})
+        self.assertEqual(self.fwd.renew(self.port, 0)["error"], "bad-ttl")
+        self.assertEqual((await self.fwd.ctl_dispatch({"op": "renew", "port": self.port, "ttl": 50}))["ok"], True)
+
     async def test_flow_caps(self):
         self.assertTrue((await self.reg())["ok"])
         got = 0
@@ -463,16 +506,19 @@ class Consistency(unittest.TestCase):
     def test_nft_file(self):
         nft = read("hardening/edy-rdp-webrtc.nft")
         rng = "%d-%d" % (W.PORT_MIN, W.PORT_MAX)
-        self.assertEqual(len(re.findall(r"udp dport " + rng, nft)), 4)
+        self.assertEqual(len(re.findall(r"udp dport " + rng, nft)), 5)
         self.assertIn("ip saddr %s ip daddr %s" % (W.INTERNAL_ADDR, W.INTERNAL_ADDR), nft)
         self.assertIn("ip daddr %s drop" % W.INTERNAL_ADDR, nft)
         self.assertIn("table inet " + W.NFT_TABLE, nft)
         self.assertIn("delete table inet " + W.NFT_TABLE, nft)                  # atomic replace
-        rules = [l.strip() for l in nft.splitlines() if l.strip().startswith("udp dport")]
+        rules = [l.strip() for l in nft.split("chain output")[0].splitlines() if l.strip().startswith("udp dport")]
         self.assertTrue(rules[-1].endswith("drop") and rules[-1] == "udp dport %s drop" % rng, "the LAST rule drops the whole range: fail closed")
         self.assertTrue(rules[0].endswith("accept") and 'iif "lo"' in rules[0])
         self.assertIn("policy accept", nft)                                       # it drops only this range
         self.assertIn("set fwd_addrs", nft)
+        out = nft.split("chain output", 1)[1]                                      # the SENDER rule: only the forwarder's uid may send to the host-only address
+        self.assertIn("type filter hook output", out)
+        self.assertRegex(out, r"udp dport %s ip daddr %s meta skuid != @FWD_UID@ drop" % (rng, re.escape(W.INTERNAL_ADDR)))
         self.assertNotRegex(nft, r"elements\s*=")                                  # the set is EMPTY in the file; the loader fills it
 
     def test_sysctl_reservation_covers_the_range(self):
@@ -487,12 +533,12 @@ class Consistency(unittest.TestCase):
     def test_units(self):
         fwd = read("systemd/edy-rdp-webrtc-fwd.service.in")
         net = read("systemd/edy-rdp-webrtc-net.service.in")
-        for want in ("DynamicUser=yes", "CapabilityBoundingSet=\n", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes",
+        for want in ("User=edy-rdp-webrtc", "Group=edy-rdp-webrtc", "CapabilityBoundingSet=\n", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes",
                      "PrivateTmp=yes", "RestrictAddressFamilies=AF_INET AF_UNIX", "MemoryDenyWriteExecute=yes", "SystemCallFilter=@system-service",
                      "IPAddressDeny=any", "RuntimeDirectory=edy-rdp-webrtc", "RuntimeDirectoryMode=0700", "ProtectKernelTunables=yes", "RestrictNamespaces=yes",
                      "LockPersonality=yes", "Restart=on-failure"):
             self.assertIn(want, fwd, want)
-        self.assertNotRegex(fwd, r"(?m)^User=root")
+        self.assertNotRegex(fwd, r"(?m)^User=root"); self.assertNotIn("DynamicUser", "".join(l for l in fwd.splitlines() if not l.startswith("#")))
         self.assertNotRegex(fwd, r"(?m)^AmbientCapabilities=\S")
         self.assertIn("Requires=%s" % W.NET_UNIT, fwd)
         self.assertIn("IPAddressAllow=", fwd)
@@ -540,10 +586,12 @@ class NetScript(unittest.TestCase):
             os.chmod(p, 0o755)
         self.rules = os.path.join(self.d, "r.nft")
         with open(self.rules, "w") as fh:
-            fh.write("table inet edy_rdp_webrtc\n")
+            fh.write("table inet edy_rdp_webrtc\n# uid @FWD_UID@\n")
 
-    def run_net(self, verb, addrs):
+    def run_net(self, verb, addrs, extra_env=None):
         env = dict(os.environ, NFT=os.path.join(self.d, "nft"), IP=os.path.join(self.d, "ip"), EDY_RDP_WEBRTC_NFT=self.rules, EDY_RDP_WEBRTC_LISTEN_ADDRS=addrs)
+        env.setdefault("EDY_RDP_WEBRTC_FWD_UID", "4242") if not extra_env else None
+        env.update(extra_env or {})
         return subprocess.run(["bash", os.path.join(SRC, "webrtc/edy-rdp-webrtc-net.sh"), verb], env=env, capture_output=True, text=True)
 
     def logtext(self):
@@ -557,6 +605,17 @@ class NetScript(unittest.TestCase):
         self.assertLess(t.index("nft -f"), t.index("link add edywrtc0 type dummy") if "link add edywrtc0 type dummy" in t else 10 ** 9)
         self.assertIn("-4 addr replace 10.251.79.1/32 dev edywrtc0", t)
         self.assertIn("link set edywrtc0 up", t)
+
+    def test_the_senders_uid_is_written_into_the_rule_and_a_missing_account_refuses(self):
+        r = self.run_net("start", "192.168.2.14")
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("# uid 4242", self.logtext())
+        os.unlink(self.log)
+        r = self.run_net("start", "192.168.2.14", {"EDY_RDP_WEBRTC_FWD_UID": "", "EDY_RDP_WEBRTC_USER": "no-such-account-xyz"})
+        self.assertNotEqual(r.returncode, 0); self.assertIn("no account", r.stderr); self.assertEqual(self.logtext(), "", "nothing was loaded: fail closed")
+        os.unlink(self.log) if os.path.exists(self.log) else None
+        for bad in ("12 ; reboot", "-1", "abc"):
+            r = self.run_net("start", "192.168.2.14", {"EDY_RDP_WEBRTC_FWD_UID": bad})
+            self.assertNotEqual(r.returncode, 0, bad)
 
     def test_empty_list_leaves_the_set_empty(self):
         r = self.run_net("start", "")
