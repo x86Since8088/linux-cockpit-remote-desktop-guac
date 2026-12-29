@@ -1,3 +1,9 @@
+## 1.27.1.20261229 - 2026-12-29
+
+### Fixed
+- **Selkies in Firefox tore its stream down and reloaded 22 seconds after every connection, for as long as the window stayed open** (in the page and in pop-outs, with every encoder but JPEG). The browser's decoder was working: the client's watchdog never heard of its output, because Firefox decodes in the client's video worker while our sandboxed frame reads the stream on the page (`socket_worker=false`), a combination in which the worker sends no decode report. The frame shell now has the worker report its output (upstream adapter `selkies/0030`). docs/SELKIES.md, "Decoder watchdog and fallback".
+- **A browser that really cannot decode an encoder no longer loops.** The client's crash count and fallback encoder were lost with the frame's reload, so the saved encoder came back every time. The page now keeps them in memory for the life of the window (`selkies/0031`), the next frame starts on the encoder that works (H.264, after a third crash JPEG), and the status line says once which encoder is used and why.
+
 ## 1.27.0.20261229 - 2026-12-29
 
 ### Added

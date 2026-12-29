@@ -509,6 +509,10 @@
                 // The frame reports its WebRTC connection's state (selkies/0027): fixed words only, never data. The page decides what a state means.
                 if (typeof m.state !== "string" || typeof m.ice !== "string" || !has(RTC_STATES, m.state) || !has(RTC_STATES, m.ice)) return bad("bad rtc state");
                 if (opts.onRtc) opts.onRtc(m.state, m.ice);
+            } else if (m.t === "fallback") {
+                // The frame's decoder fallback (selkies/0031): encoder names, a fixed reason and a count, nothing else.
+                if (!validFallback(m)) return bad("bad fallback");
+                if (opts.onFallback) opts.onFallback({ use: m.use, failed: m.failed, why: m.why, crashes: m.crashes });
             } else if (m.t === "settings") {
                 // The frame's answer to "settings-get" (selkies/0029, "Copy from the open desktop"): short [name, value] text pairs only.
                 if (typeof m.seq !== "number" || !Array.isArray(m.values) || m.values.length > 64 || !m.values.every(function (p) {
@@ -529,6 +533,37 @@
         };
         return { close: function () { kill("closed by the page", true); }, streams: function () { return count; },
                  post: function (m) { if (!dead) { try { port.postMessage(m); } catch (e) { /* closed */ } } } };
+    }
+
+    // ---- the decoder fallback this window remembers (selkies/0031) -----------------------------------------
+    // Page memory only: a new window starts from the saved defaults again.
+    var ENCODER_NAMES = { h264enc: "H.264", h265enc: "H.265", vp8enc: "VP8", vp9enc: "VP9", av1enc: "AV1", jpeg: "JPEG" };
+    function validFallback(m) {
+        if (!m) return false;
+        if (m.why === "healthy") return m.use === "" && m.failed === "" && m.crashes === 0;
+        return has(ENCODER_NAMES, m.use) && (m.failed === "" || has(ENCODER_NAMES, m.failed)) && (m.why === "crash" || m.why === "no-decoder") &&
+            typeof m.crashes === "number" && m.crashes === Math.floor(m.crashes) && m.crashes >= 0 && m.crashes <= 99;
+    }
+    function createFallbackMemory() {
+        var use = null, failed = [], crashes = 0, told = {};
+        return {
+            // -> the status line text, the first time this window meets this outcome; else null
+            report: function (m) {
+                if (!validFallback(m)) return null;
+                if (m.why === "healthy") { crashes = 0; return null; }
+                use = m.use; crashes = m.crashes;
+                if (m.failed && failed.indexOf(m.failed) < 0) failed.push(m.failed);
+                if (failed.indexOf(use) >= 0) failed.splice(failed.indexOf(use), 1);
+                var key = m.why + " " + m.failed + " " + use;
+                if (has(told, key)) return null;
+                told[key] = true;
+                // (after a crash `failed` is the encoder first chosen, not always the one that was running, so no name is given)
+                return "This window streams with the " + ENCODER_NAMES[use] + " encoder: " +
+                    (m.why === "crash" ? "this browser's video decoder failed." : "this browser cannot decode " + ENCODER_NAMES[m.failed || use] + ".");
+            },
+            // the boot message of the next frame: always with `fallback`, which is what lets that frame report
+            apply: function (boot) { return Object.assign({}, boot, { fallback: { use: use, failed: failed.slice(), crashes: crashes } }); }
+        };
     }
 
     // ---- the pop-out clipboard bridge (page side) ------------------------------------------------------
@@ -628,7 +663,7 @@
         };
     }
 
-    var api = { create: create, createRtcWatch: createRtcWatch, createIdleWatcher: createIdleWatcher, createPortBridge: createPortBridge, createClipboardSync: createClipboardSync, CLIP_MAX: CLIP_MAX, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
+    var api = { create: create, createRtcWatch: createRtcWatch, createIdleWatcher: createIdleWatcher, createPortBridge: createPortBridge, createFallbackMemory: createFallbackMemory, createClipboardSync: createClipboardSync, CLIP_MAX: CLIP_MAX, frame: frame, ctrlFrame: ctrlFrame, Deframer: Deframer, BROKER: BROKER };
     if (typeof module !== "undefined" && module.exports) module.exports = api;
     else global.GuacSelkiesLib = api;
 })(typeof window !== "undefined" ? window : globalThis);

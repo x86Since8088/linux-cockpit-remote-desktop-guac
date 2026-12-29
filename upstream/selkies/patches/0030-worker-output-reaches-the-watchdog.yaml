@@ -1,0 +1,33 @@
+# edy-rdp:schema upstream-patch
+id: "0030"
+slug: worker-output-reaches-the-watchdog
+title: "The video worker's decoded frames reach the client's decoder watchdog when the page reads the socket"
+why: >-
+  The client raises "decoder produced no output while chunks arrived" when chunks keep arriving and nothing tells it of an output for
+  4 s. With the video worker it learns of outputs only from the worker's `wireStats` message, whose timer starts only when the worker
+  reads the socket. The shell needs socket_worker=false, so the page posts `chunk` messages and no `wireStats` is ever sent: a browser
+  that decodes in the worker (Firefox: no VideoTrackGenerator, no MediaStreamTrackGenerator) retried in software at 8 s and 15 s, then
+  closed the socket and reloaded at 22 s, forever, although its decoder worked. The shell's module rewrite adds to the worker's
+  present() a `wireStats` (presents 1, everything else empty) at most once a second, only when it has no socket port. Depends on that
+  text of present(), on `wirePort`, and on the page treating `presents > 0` as an output.
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["reportDecoderOutput", "PRESENT_ANCHOR", "PRESENT_ALIVE"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "presentedFrames++;\n  if (statsOpen) noteDecoded(f);"
+    note: "the worker's one full-frame output (the text the shell rewrites)"
+  - file: "selkies-core.js"
+    literal: "(t.presents||0)>0&&(Ve=performance.now())"
+    note: "the page counts a wireStats with presents > 0 as decoder output"
+  - file: "selkies-core.js"
+    literal: "decoder produced no output while chunks arrived"
+  - file: "selkies-core.js"
+    literal: "wirePort = m.port;"
+    note: "wirePort is set only when the worker reads the socket itself"

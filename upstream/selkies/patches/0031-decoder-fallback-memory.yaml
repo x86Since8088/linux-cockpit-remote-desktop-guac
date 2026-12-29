@@ -1,0 +1,26 @@
+# edy-rdp:schema upstream-patch
+id: "0031"
+slug: decoder-fallback-memory
+title: "The client's encoder fallback survives the frame's own reload, in the page's memory"
+why: >-
+  After a decoder failure the client writes a crash count and a safer encoder to its storage and reloads. In the sandboxed frame that
+  storage is the shell's in-memory stand-in (0006), so the reload (and the page's new frame) started from the saved encoder again and
+  never reached the client's third-crash jpeg step. The shell watches the two keys, reports {t:"fallback", use, failed, why, crashes}
+  to the page (fixed words and a count, validated by the page), and writes what the page remembers into the next frame's storage
+  before the client starts. Depends on the key names and on the order "keys written, then reload".
+kind: runtime-adapter
+status: active
+tree: web-client
+implementation:
+  file: selkies/selkies-shell.js
+  symbols: ["watchFallback", "fallbackState", "applyFallback"]
+targets:
+  - file: selkies-core.js
+    upstream_sha256: a7bf18700ba82771b2770012241a97626d6236bf6b5149869baea99142e060fa
+anchors:
+  - file: "selkies-core.js"
+    literal: "`${Tr}_crash_count`"
+  - file: "selkies-core.js"
+    literal: "encoderPick:`${e(`encoder`)}_pick`,fallbackTab:`${e(`encoder`)}_pick_tab`"
+  - file: "selkies-core.js"
+    literal: "decoder crash ${n} in this browser"

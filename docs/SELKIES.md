@@ -678,6 +678,29 @@ The server can be a throwaway `selkies session --host --session "sleep 3000" ...
 Limits: visibility is simulated (`document.hidden` + a `visibilitychange` event in the frame; a headless page cannot be hidden), headless Chromium
 refuses a real wake lock ("permission request denied") although the policy now allows it, and the harness serves plain http, not Cockpit.
 
+## Decoder watchdog and fallback (1.27.1)
+
+The client gives up on a decoder that puts out nothing while chunks arrive: after 4 to 8 s it retries in software, 7 s later it lets the
+browser choose again, and 7 s after that (22 s in all) it closes the stream and reloads its frame on a safer encoder.
+
+**Which browsers depend on `selkies/0030`.** The frame reads the stream on the page (`socket_worker=false`, the only socket the shim can
+stand in for). Chromium decodes on the page too. Firefox decodes in the client's video worker, and there the client learns of outputs only
+from a report the worker sends when it reads the socket itself, so without the adapter every Firefox session was torn down 22 s after each
+attach although video was being decoded. The adapter adds that report (at most one a second).
+
+**What a window remembers (`selkies/0031`).** After an encoder fallback the frame tells the page, over its port, the encoder now used, the
+one that failed, whether it was a crash or a missing decoder, and the crash count. The page (`selkies-client.js`,
+`createFallbackMemory`) checks each field against fixed words and hands them to the next frame, which starts on the working encoder even
+when a saved default names the failed one. Nothing is written to disk; a new window starts from the saved defaults. A minute of healthy
+picture clears the count. The status line names the encoder and the reason once.
+
+**H.265 in Firefox on Linux.** Firefox there has no H.265 WebCodecs decoder, so a saved `h265enc` is switched to H.264 at the start of the
+first frame (the status line says so) and later frames of the window start on H.264. Saving H.264 as the default avoids the switch.
+
+**Reproducing.** `tests/selkies-firefox/server.sh DIR` runs a private Selkies (application session, unix socket only) and
+`tests/selkies-firefox/harness.js --sock DIR/s.sock --profile ~/snap/firefox/common/NAME` drives a headless Firefox over WebDriver BiDi
+with no dependencies, printing how long each attach lived, the longest gap without a frame and the console lines of the frame.
+
 ## Poor connection, rate cuts and the Connection profile (1.25.5)
 
 Selkies' own **congestion control** (`--congestion-control`, default on) steers the video rate of a WebSocket display. It reads the queue a
