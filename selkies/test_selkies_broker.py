@@ -699,7 +699,7 @@ class Misc(unittest.TestCase):
         self.assertNotIn("webrtc", s.replace("--mode=websockets", ""))
         for off in ("--microphone-enabled=false", "--webcam-enabled=false",
                     "--gamepad-enabled=false", "--printing-enabled=false", "--file-transfers=none",
-                    "--command-enabled=false", "--ui-show-sidebar=false"):
+                    "--command-enabled=false", "--ui-show-sidebar=true"):
             self.assertIn(off, s)
         self.assertIn("--unix-socket=", s); self.assertNotIn("--port", s); self.assertNotIn("--public", s)
         # audio: ONLY the private per-session sink's monitor; the off path exists; never the default sink/monitor

@@ -279,7 +279,7 @@ case "$phase" in
       --enable-sharing=false --enable-collab=false --enable-shared=false \
       --enable-player2=false --enable-player3=false --enable-player4=false \
       --second-screen=false --pelorus=false --enable-metrics-http=false \
-      --ui-show-sidebar=false --ui-show-core-buttons=false --ui-show-logo=false \
+      --ui-show-sidebar=true --ui-show-core-buttons=false --ui-show-logo=false \
       --ui-sidebar-show-files=false --ui-sidebar-show-apps=false --ui-sidebar-show-sharing=false \
       --ui-sidebar-show-gamepads=false --ui-sidebar-show-webcam=false --ui-sidebar-show-audio-settings=false
     ;;
