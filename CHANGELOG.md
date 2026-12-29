@@ -1,3 +1,13 @@
+## 1.25.5.20261228 - 2026-12-28
+
+### Added
+- **Session field "Connection" (`adaptive` | `lan`), Selkies desktop only.** `adaptive` (default) is today's behaviour. `lan` starts Selkies with `--congestion-control=false --video-bitrate=12000,1000-50000` (fixed 12 Mbit/s, sidebar range 1 to 50 Mbit/s) for wired or good Wi-Fi links where Selkies' congestion control cuts the rate to 200-1500 kbps and shows "Poor connection" although the round trip is at its floor. Flow: `schema/session-types.json` (`connection`), `index.html` (`opt-connection`), URL control `cn=`, `selkies-client.js` `setConnection` (sent with `start`), the broker's allow-list (`CONNECTIONS`, `invalid / bad-connection`), `edy-rdp-selkies-start prepare <uid> <connection>` and `run`'s fixed flag list. Applied at desktop start; applications stay adaptive.
+- `docs/SELKIES.md`: why the banner and the cuts appear, that a cut rate is remembered per page for a day and that setting a bitrate in the sidebar resets it, and the Connection profile.
+- Tests: `ConnectionProfile` in `selkies/test_selkies_broker.py` (allow-list, helper hand-over, script validation, fixed flag list), `tests/golden/modes.json` gains `login/desktop+connection_lan`, `tests/js/session_form.test.js` and `tests/js/selkies_client.test.js`.
+
+### Measured (no transport change)
+- The broker relay (`edy_rdp_selkies_broker.py` `_down`/`_up`) forwards each Selkies message on two blocking threads with no buffering, batching or dropping. Driven with a socketpair at 60 messages per second it adds 0.14 ms (2 kB) and 0.28 ms (60 kB) at p50, 0.4 and 1.3 ms at p99, 1.9 ms at most. The cause of the "Poor connection" cuts seen on edt1 is in the host-to-laptop Wi-Fi TCP path (retransmit bursts, cwnd 1-2), not in this relay; details in the PR.
+
 ## 1.25.4.20261228 - 2026-12-28
 
 ### Fixed

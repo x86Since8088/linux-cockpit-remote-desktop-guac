@@ -816,6 +816,71 @@ class UidPolicy(unittest.TestCase):
         self.assertLess(src.index("bad EDY_RDP_SELKIES_AUDIO"), src.index("mktemp"))
 
 
+class ConnectionProfile(unittest.TestCase):
+    """1.25.5: the Session window's Connection profile (adaptive | lan) is allow-listed by the broker and by the start helper."""
+
+    def broker(self):
+        class Sd(FakeSysd):
+            def start(self, uid, app=None, spec=None):
+                self.spec = spec
+                return super().start(uid, app=app, spec=spec)
+        c = B.Config.from_env({})
+        c.web_dir = tempfile.mkdtemp(); open(os.path.join(c.web_dir, "VERSION"), "w").write("2.3.0\n")
+        c.uid_min, c.uid_max, c.getpwuid = 1, 2 ** 31, fake_pw
+        return B.Broker(c, sysd=Sd(), secret=b"s" * 32, audit_fn=lambda l: None)
+
+    def test_the_allow_list_is_exactly_adaptive_and_lan(self):
+        self.assertEqual(B.CONNECTIONS, ("adaptive", "lan"))
+
+    def test_bad_values_are_refused_before_anything_starts(self):
+        b = self.broker()
+        for bad in ("LAN", "lan ", "fast", "", "--congestion-control=true", "lan;id", "lan\n", 1, True, ["lan"], {"a": 1}):
+            with self.subTest(v=bad):
+                r = b.start(ME, connection=bad)
+                self.assertEqual(r, {"ok": False, "error": "invalid", "reason": "bad-connection"})
+        self.assertFalse(hasattr(b.sysd, "spec"))
+
+    def test_good_values_reach_the_starter_and_the_default_is_adaptive(self):
+        for given, want in ((None, "adaptive"), ("adaptive", "adaptive"), ("lan", "lan")):
+            with self.subTest(v=given):
+                b = self.broker()
+                r = b.start(ME, connection=given)
+                self.assertTrue(r.get("ok"), r)
+                self.assertEqual(b.sysd.spec["connection"], want)
+
+    def test_the_dispatcher_passes_only_the_connection_field(self):
+        b = self.broker()
+        seen = {}
+        b.start = lambda uid, mode=None, timers=None, profile=None, catalog=None, connection=None: seen.update(c=connection) or {"ok": True}
+        srv = B.Server.__new__(B.Server); srv.b = b
+        srv._dispatch("start", ME, BR1, {"connection": "lan"})
+        self.assertEqual(seen["c"], "lan")
+
+    def test_start_script_prepare_refuses_an_unknown_profile(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.join(here, "edy-rdp-selkies-start.sh")
+        if not (1000 <= os.getuid() <= 60000):
+            self.skipTest("needs a login-range uid")
+        for bad in ("fast", "LAN", "lan;id", "--congestion-control=true", "1"):
+            with self.subTest(v=bad):
+                d = tempfile.mkdtemp()
+                env = dict(os.environ, EDY_RDP_SELKIES_SECRET_DIR=d)
+                r = subprocess.run(["bash", script, "prepare", str(os.getuid()), bad], capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("bad connection profile", r.stderr)
+                self.assertEqual(os.listdir(d), [])
+        src = open(script).read()
+        self.assertIn('EDY_RDP_SELKIES_CONNECTION="%s"', src)
+        self.assertLess(src.index("bad connection profile"), src.index("mktemp"))
+
+    def test_start_script_run_maps_each_profile_to_a_fixed_flag_set(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "edy-rdp-selkies-start.sh")).read()
+        self.assertIn("conn_args=(--congestion-control=false --video-bitrate=12000,1000-50000)", src)
+        self.assertEqual(src.count("--congestion-control"), 2)                       # the comment and the one fixed list; never built from input
+        self.assertIn('"${conn_args[@]}"', src)
+        self.assertIn("bad EDY_RDP_SELKIES_CONNECTION", src)
+
+
 # ------------------------------------------------------------------ 1.13.0: the desktop runs in the user's own manager
 
 class FakeRun:
@@ -880,11 +945,19 @@ class UserManagerMechanism(unittest.TestCase):
         sd, c = user_sysd(tempfile.mkdtemp(), cpu_quota="400%", memory_max="8G", tasks_max="32768")
         self.assertTrue(sd.start(ME))
         calls = sd._run.calls
-        self.assertEqual(calls[1], "/x/edy-rdp-selkies-start prepare %d" % ME)           # password first
+        self.assertEqual(calls[1], "/x/edy-rdp-selkies-start prepare %d adaptive" % ME)  # password first; the default Connection profile
         self.assertEqual(calls[2], "systemctl --user -M alice@.host set-property --runtime edy-rdp-selkies.service "
                                    "CPUQuota=400% MemoryMax=8G TasksMax=32768")
         self.assertEqual(calls[-1], "systemctl --user -M alice@.host start edy-rdp-selkies.service")
         self.assertFalse(any("enable-linger" in x for x in calls))                       # a running manager is never touched
+
+    def test_start_hands_the_lan_connection_profile_to_the_helper(self):
+        sd, c = user_sysd(tempfile.mkdtemp())
+        self.assertTrue(sd.start(ME, spec={"connection": "lan"}))
+        self.assertEqual(sd._run.calls[1], "/x/edy-rdp-selkies-start prepare %d lan" % ME)
+        sd, c = user_sysd(tempfile.mkdtemp())
+        self.assertTrue(sd.start(ME, spec={"connection": "--congestion-control=true"}))   # belt and braces: never a free-form value
+        self.assertEqual(sd._run.calls[1], "/x/edy-rdp-selkies-start prepare %d adaptive" % ME)
 
     def test_defaults_clear_any_earlier_limit(self):
         sd, c = user_sysd(tempfile.mkdtemp())

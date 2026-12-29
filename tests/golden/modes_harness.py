@@ -26,7 +26,7 @@ def norm(text, t):
     return text.replace(t, "<T>").replace("localuser:" + pwd.getpwuid(ME).pw_name, "localuser:<U>")
 
 
-def capture_one(script, runs_in, session, existing_gdk_debug=None):
+def capture_one(script, runs_in, session, existing_gdk_debug=None, connection=None):
     t = tempfile.mkdtemp(prefix="edy-golden-")
     rt = os.path.join(t, "rt"); d = os.path.join(rt, str(ME)); os.makedirs(d, mode=0o700)
     secret = os.path.join(t, "secret"); os.makedirs(secret)
@@ -53,6 +53,8 @@ def capture_one(script, runs_in, session, existing_gdk_debug=None):
             "DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "GNOME"}
     if existing_gdk_debug:
         base["GDK_DEBUG"] = existing_gdk_debug
+    if connection:
+        base["EDY_RDP_SELKIES_CONNECTION"] = connection      # the Connection profile the prepare phase handed over (1.25.5)
     phase, extra = ("run", []) if session == "desktop" else ("run-app", ["gimp"])
     # the background helper `run` starts must not race the explicit one below: it gives up at once (wait 0)
     r = subprocess.run(["bash", script, phase, str(ME)] + extra, capture_output=True, text=True, env=dict(base, EDY_RDP_SELKIES_X11_WAIT="0"), timeout=60)
@@ -103,6 +105,7 @@ def capture(script_dir):
     for runs_in, session in MODES:
         res["%s/%s" % (runs_in, session)] = capture_one(script, runs_in, session)
     res["login/desktop+gdk_debug"] = capture_one(script, "login", "desktop", "gl-disable")
+    res["login/desktop+connection_lan"] = capture_one(script, "login", "desktop", None, "lan")
     return res
 
 

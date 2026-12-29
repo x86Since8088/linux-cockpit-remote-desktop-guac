@@ -4286,7 +4286,8 @@
         { key: "xmouse", id: "opt-xmouse",    kind: "check"  },
         { key: "trace",  id: "opt-trace",     kind: "check"  },
         { key: "openin", id: "opt-openin",    kind: "select" },
-        { key: "hp",     id: "opt-hidepause", kind: "select" }
+        { key: "hp",     id: "opt-hidepause", kind: "select" },
+        { key: "cn",     id: "opt-connection", kind: "select" }
     ];
     var CONTROLS_LS_KEY = "edy-rdp-controls";
     // history.replaceState() changes location.hash but does NOT fire a
@@ -4548,6 +4549,7 @@
             popoutApp: function () { return POPOUT_APP; },
             clipboardOn: function () { var e = $("opt-clipboard"); return !e || e.checked; },                                                  // the session's Clipboard setting (#opt-clipboard / URL clip=): off = no clipboard bridge either way
             isPopout: function () { return !!(SEAT_MODE || POPOUT_APP); },                                  // a window of its own (desktop or application): the stream-delay adapters apply
+            connection: function () { var e = $("opt-connection"); return e ? e.value : null; },          // session field connection (adaptive | lan), sent with the start request
             hidePauseAfter: function () { var e = $("opt-hidepause"); return e ? e.value : null; },        // session field hide_pause_after (seconds; -1 never, 0 at once)
             appBarHost: function () { return POPOUT_APP ? $("appbar-host") : null; },          // the application bar lives in the pop-out's menu panel, nowhere else
             showApps: function () { selectTab("tab-apps"); },

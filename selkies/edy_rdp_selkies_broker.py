@@ -98,6 +98,9 @@ APP_WM_BINARIES = {"openbox": "openbox", "matchbox": "matchbox-window-manager"} 
 DEFAULT_TASKS_MAX = "16384"
 BASIC_USER = "edy"
 RELAY_USER = "edy-relay"
+# The Session window's Connection profile (schema/session-types.json "connection"): the only values that may reach the start helper. The helper
+# maps each to a fixed set of Selkies flags; nothing the page sends is ever put on a command line.
+CONNECTIONS = ("adaptive", "lan")
 # Idle timer defaults per desktop type when neither its own setting nor EDY_RDP_SELKIES_IDLE_TTL is set.
 # "private" / "personal" are the container desktops of a later phase: nothing uses them yet.
 IDLE_TTL_DEFAULTS = {"login": 900.0, "companion": 3600.0, "private": 900.0, "personal": 3600.0}
@@ -649,7 +652,10 @@ class Systemd:
             if app:
                 ok = self._helper("prepare-app", uid, app, spec["audio"], spec["wm"], input=spec["profile"])
             else:
-                ok = self._helper("prepare", uid)
+                conn = (spec or {}).get("connection", "adaptive")
+                if conn not in CONNECTIONS:                  # belt and braces: the broker's own allow-list again before the helper
+                    conn = "adaptive"
+                ok = self._helper("prepare", uid, conn)
             if not ok:
                 self.stop(uid, app)
                 return False
@@ -1099,12 +1105,17 @@ class Broker:
         else:
             self.sysd.stop(run_uid)
 
-    def start(self, uid, mode=None, timers=None, profile=None, catalog=None):
+    def start(self, uid, mode=None, timers=None, profile=None, catalog=None, connection=None):
         """Start (idempotently) the caller's own Selkies unit and mint a session handle. mode "login" runs it as
         the caller; "companion" runs it as the caller's mapped companion account (one desktop per user and mode).
         With `profile` (the page's full application profile, validated here) or `catalog` (the id of an administrator's
         catalog entry) it starts that ONE application alone instead (one instance per user, mode and application, at most
         cfg.max_apps applications per user); the mode defaults to the profile's runs_in and must equal it."""
+        if connection is None:
+            connection = "adaptive"
+        if not isinstance(connection, str) or connection not in CONNECTIONS:     # allow-list: only these names ever reach the helper
+            self.audit("start", uid, "invalid", reason="bad-connection")
+            return {"ok": False, "error": "invalid", "reason": "bad-connection"}
         prof = None
         if profile is not None or catalog is not None:
             if not self.cfg.uid_ok(uid):
@@ -1132,7 +1143,7 @@ class Broker:
             if req_timers is None:
                 return {"ok": False, "error": "invalid", "reason": "bad-timers"}
         if prof is None:
-            return self._start(uid, mode, req_timers, None)
+            return self._start(uid, mode, req_timers, None, connection)
         key = (uid, mode, prof["id"])
         with self._lock:
             mine = {k for k in self.by_app if k[0] == uid} | {k for k in self._app_pending if k[0] == uid}
@@ -1141,7 +1152,7 @@ class Broker:
                 return {"ok": False, "error": "unavailable", "reason": "too-many-apps", "max": self.cfg.max_apps}
             self._app_pending.add(key)
         try:
-            return self._start(uid, mode, req_timers, prof)
+            return self._start(uid, mode, req_timers, prof, connection)
         finally:
             with self._lock:
                 self._app_pending.discard(key)
@@ -1189,7 +1200,7 @@ class Broker:
         return {"ok": True, "session": handle, "public": sess.public, "ttl": int(self.cfg.key_ttl), "mode": mode,
                 "timers": view, "clamped": [], "app": app, "app_name": sess.app_name}
 
-    def _start(self, uid, mode, req_timers, prof):
+    def _start(self, uid, mode, req_timers, prof, connection="adaptive"):
         app_id = prof["id"] if prof else None
         if not self.cfg.uid_ok(uid):
             return self._fail(uid, "start", why="uid-policy")
@@ -1234,9 +1245,9 @@ class Broker:
                         spec["shims"] = shims_spec
                     started = self.sysd.start(run_uid, app=app_id, spec=spec)
                 elif shims_spec:
-                    started = self.sysd.start(run_uid, spec={"shims": shims_spec})
+                    started = self.sysd.start(run_uid, spec={"shims": shims_spec, "connection": connection})
                 else:
-                    started = self.sysd.start(run_uid)
+                    started = self.sysd.start(run_uid, spec={"connection": connection})
                 if not started:
                     why = getattr(self.sysd, "shim_failure", {}).pop((run_uid, app_id), None)
                     if why:
@@ -2338,7 +2349,7 @@ class Server:
         if op == "companion-disable":
             return b.companion_disable(uid)
         if op == "start":
-            return b.start(uid, mode, req.get("timers"), profile=req.get("app"), catalog=req.get("catalog"))
+            return b.start(uid, mode, req.get("timers"), profile=req.get("app"), catalog=req.get("catalog"), connection=req.get("connection"))
         if op == "resume":
             if "public" in req:                                  # the pop-out's sid=: exactly that session
                 return b.resume(uid, mode, req.get("app"), public=req.get("public"))

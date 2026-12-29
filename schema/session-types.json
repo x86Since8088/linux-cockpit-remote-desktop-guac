@@ -210,6 +210,15 @@
       ],
       "default": "10",
       "description": "Pop-out windows only: seconds a pop-out may stay hidden (behind another window, minimised, another tab) before its video is paused to save bandwidth and CPU. Showing it again within that time costs nothing; after it the picture is blank for a moment while the stream restarts. 0 pauses at once (Selkies' own behaviour); -1 never pauses."
+    },
+    "connection": {
+      "title": "Connection",
+      "enum": [
+        "adaptive",
+        "lan"
+      ],
+      "default": "adaptive",
+      "description": "Selkies desktop only, applied when the desktop starts (a running desktop keeps the profile it started with until it is stopped). adaptive: Selkies' own congestion control steers the video rate to what the path carries (the default; right for the internet and a steady link). lan: congestion control off and a fixed bitrate (12 Mbit/s to begin with, 1 to 50 Mbit/s in the sidebar), for a wired or good Wi-Fi link where the rate cuts and the Poor connection banner are false alarms. A path slower than the fixed rate lags or drops frames instead of lowering the quality."
     }
   },
   "required": [
@@ -247,7 +256,8 @@
     "tinput",
     "tlife",
     "open_in",
-    "hide_pause_after"
+    "hide_pause_after",
+    "connection"
   ],
   "x-fields": {
     "target": {
@@ -543,6 +553,32 @@
         "30": "After 30 seconds",
         "60": "After 1 minute",
         "300": "After 5 minutes"
+      },
+      "base": {
+        "visible": false,
+        "requires": {
+          "visible": "selkies.installed"
+        },
+        "rules": [
+          {
+            "if": {
+              "target": "isolated",
+              "streaming": "selkies"
+            },
+            "then": {
+              "visible": true
+            }
+          }
+        ]
+      }
+    },
+    "connection": {
+      "id": "opt-connection",
+      "kind": "select",
+      "wrap": "connectionwrap",
+      "optionLabels": {
+        "adaptive": "Adaptive (recommended)",
+        "lan": "Fixed rate (fast LAN or Wi-Fi)"
       },
       "base": {
         "visible": false,

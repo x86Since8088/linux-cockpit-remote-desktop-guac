@@ -317,6 +317,29 @@ test('open_in (1.17.1): a Session window field for the Selkies desktop only, def
   assert.strictEqual(ev('isolated', 'selkies', 'absent').fields.open_in.visible, false, 'no Selkies installed: nothing to open');
 });
 
+test('connection (1.25.5): a Session window field for the Selkies desktop only, default adaptive, lan = fixed rate; URL control cn=', () => {
+  assert.deepStrictEqual(SCHEMA.properties.connection.enum, ['adaptive', 'lan']);
+  assert.strictEqual(SCHEMA.properties.connection.default, 'adaptive');
+  assert.strictEqual(SCHEMA['x-fields'].connection.id, 'opt-connection');
+  assert.deepStrictEqual(Object.keys(SCHEMA['x-fields'].connection.optionLabels), SCHEMA.properties.connection.enum);
+  const vis = (target, streaming) => ev(target, streaming, 'usable').fields.connection.visible;
+  assert.strictEqual(vis('isolated', 'selkies'), true);
+  assert.strictEqual(vis('isolated', 'guac'), false);
+  assert.strictEqual(vis('console', 'guac'), false);
+  assert.strictEqual(ev('isolated', 'selkies', 'absent').fields.connection.visible, false);
+  const fs = require('node:fs'), pth = require('node:path');
+  const html = fs.readFileSync(pth.join(__dirname, '..', '..', 'index.html'), 'utf8');
+  const opts = [...html.match(/<select id="opt-connection">([\s\S]*?)<\/select>/)[1].matchAll(/<option value="([a-z]+)"[^>]*>([^<]*)</g)].map((m) => [m[1], m[2]]);
+  assert.deepStrictEqual(opts.map((o) => o[0]), SCHEMA.properties.connection.enum, 'index.html offers exactly the schema values');
+  opts.forEach((o) => assert.strictEqual(o[1], SCHEMA['x-fields'].connection.optionLabels[o[0]]));
+  assert.ok(html.includes('id="connectionwrap"'));
+  const g = fs.readFileSync(pth.join(__dirname, '..', '..', 'guac-rdp.js'), 'utf8');
+  assert.ok(/key: "cn",\s+id: "opt-connection", kind: "select"/.test(g), 'URL control cn=');
+  assert.ok(g.includes('connection: function () { var e = $("opt-connection")'), 'the page hands the value to selkies-ui');
+  const ui = fs.readFileSync(pth.join(__dirname, '..', '..', 'selkies-ui.js'), 'utf8');
+  assert.ok(ui.includes('ctl.setConnection(env.connection ? env.connection() : null)'));
+});
+
 test('hide_pause_after (1.23.0): a Session window field for the Selkies desktop only, default "After 10 seconds", -1 never / 0 at once', () => {
   assert.deepStrictEqual(SCHEMA.properties.hide_pause_after.enum, ['-1', '0', '5', '10', '30', '60', '300']);
   assert.strictEqual(SCHEMA.properties.hide_pause_after.default, '10');

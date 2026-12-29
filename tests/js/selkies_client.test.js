@@ -102,9 +102,27 @@ test("begin: start then issue; state never carries the key or the handle", async
     assert.strictEqual(st.phase, "ready"); assert.strictEqual(st.haveKey, true);
     const dump = JSON.stringify(c.state()) + JSON.stringify(Object.keys(c)) + String(c.begin);
     assert.ok(!/K\d|H\d/.test(JSON.stringify(c.state())));
-    assert.deepStrictEqual(Object.keys(c).sort(), ["appOp", "begin", "companionDisable", "companionEnable", "companionStatus", "end", "list", "openStream", "probe", "refresh", "release", "sessionGone", "setApp", "setMode", "setTimers", "setTimersOf", "shims", "shimsReport", "state", "stopPublic", "takeBack"]);
+    assert.deepStrictEqual(Object.keys(c).sort(), ["appOp", "begin", "companionDisable", "companionEnable", "companionStatus", "end", "list", "openStream", "probe", "refresh", "release", "sessionGone", "setApp", "setConnection", "setMode", "setTimers", "setTimersOf", "shims", "shimsReport", "state", "stopPublic", "takeBack"]);
     assert.deepStrictEqual(r.log.map((x) => x.op), ["start", "issue"]);
     void dump;
+});
+
+test("setConnection: the desktop start carries the Connection profile; only adaptive|lan, never an application start (1.25.5)", async () => {
+    let r = rig(); let c = mk(r);
+    await c.begin();
+    assert.strictEqual(r.log[0].op, "start"); assert.ok(!("connection" in r.log[0]), "no profile chosen: nothing sent (the broker's default is adaptive)");
+    r = rig(); c = mk(r); c.setConnection("lan");
+    await c.begin();
+    assert.strictEqual(r.log[0].connection, "lan");
+    r = rig(); c = mk(r); c.setConnection("lan"); c.setConnection("--congestion-control=true");     // a value off the list clears it
+    await c.begin();
+    assert.ok(!("connection" in r.log[0]));
+    r = rig(); c = mk(r); c.setConnection("adaptive");
+    await c.begin();
+    assert.strictEqual(r.log[0].connection, "adaptive");
+    r = rig(); c = mk(r); c.setConnection("lan"); c.setApp({ app: { id: "x" }, mode: "login" });
+    await c.begin().catch(() => {});
+    assert.ok(!("connection" in r.log[0]), "an application start has its own profile; the desktop's Connection is not sent with it");
 });
 
 test("renews at HALF the ttl, then again, and counts renewals", async () => {
