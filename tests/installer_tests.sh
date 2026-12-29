@@ -712,6 +712,44 @@ deploy_refuses_stale_env_before_swap() {
     return $bad
 }
 
+# 10e. the ROOT (un-staged) system-file placement, which no staged run takes: a
+#      real ./deploy.sh died on the webrtc table's @FWD_UID@ while DESTDIR runs only
+#      reported it. Runs install.sh's own loop with D="" and every destination
+#      re-pointed under the temp dir, so it needs no root.
+installer_root_sysfile_placement() {
+    local T="$TMP/sysfiles" bad=0 out nft=hardening/edy-rdp-webrtc.nft
+    fresh_tree "$T"
+    place() {   # $1 = D ('' = a real root install); output of the loop, rc passed through
+        (
+            set -Eeuo pipefail
+            eval "$(sed -n '/^render_sysfile_to_stdout() {/,/^}/p;/^leftover_placeholders() {/,/^}/p' "$T/src/install.sh")"
+            say() { echo "$*"; }; die() { echo "FATAL $*"; exit 1; }
+            D="$1"; SRC="$T/src"; RELAY_USER="$(id -un)"; ENV_FILE="$T/.env"
+            list=(); for f in "${SYSFILES[@]}"; do list+=("${f%%:*}:$T/dst${f#*:}"); done
+            SYSFILES=("${list[@]}")
+            body="$(sed -n '/^    for f in "${SYSFILES\[@\]}"; do$/,/^    done$/p' <(sed -n '/^do_install() {/,/^}/p' "$SRC/install.sh"))"
+            [[ -n "$body" ]] || die "cannot find the SYSFILES loop in do_install"
+            eval "run() { $body"$'\n'"}"
+            run
+        ) 2>&1
+    }
+    out="$(place '')" || { echo "a root install refuses the shipped system files: $(grep FATAL <<<"$out")"; return 1; }
+    cmp -s "$T/src/$nft" "$T/dst/etc/nftables.d/edy-rdp-webrtc.nft" \
+        || { echo "the webrtc table was not placed with @FWD_UID@ intact"; bad=1; }
+    # the exception is one token in one file: everything else stays fatal, staged or not
+    local file token d
+    for d in '' "$T/stage"; do
+        for file in "$nft:@OTHER@" "hardening/edy-rdp-guacd.nft:@FWD_UID@" "systemd/edy-rdp-tmpfiles.conf:@OTHER@"; do
+            token="${file#*:}"; file="${file%:*}"
+            cp -- "$T/src/$file" "$T/keep"; printf 'directive %s\n' "$token" >> "$T/src/$file"
+            if out="$(place "$d")"; then echo "D='$d': $token in $file was accepted"; bad=1
+            else grep -q "unrendered placeholder in $file: $token" <<<"$out" || { echo "D='$d' $file: $out"; bad=1; }; fi
+            cp -- "$T/keep" "$T/src/$file"
+        done
+    done
+    return $bad
+}
+
 # 11. every shell script parses; shellcheck when the host has it (it is not on edt1).
 shell_syntax() {
     local bad=0 f files=()
@@ -965,6 +1003,7 @@ for t in installer_staged_install_completes \
          deploy_creates_tmpfiles_on_every_deploy \
          deploy_refuses_stale_env_before_swap \
          deploy_keeps_newest_previous_payload \
+         installer_root_sysfile_placement \
          shell_syntax \
          deploy_migrate_shadow_group_rename \
          deploy_migrate_pulse_auto_defaults \

@@ -1066,16 +1066,21 @@ do_install() {
     # polkit and nft read their own directories under policies that do not all
     # follow a link out of them.
     for f in "${SYSFILES[@]}"; do
-        local dst="$D${f#*:}"
+        local dst="$D${f#*:}" left
         install -d -m 0755 -- "$(dirname -- "$dst")"
         render_sysfile_to_stdout "$SRC/${f%%:*}" > "$dst.new"
-        if [[ -n "$(leftover_placeholders "$dst.new")" ]]; then
-            if [[ -n "$D" ]]; then
-                say staged "$dst (placeholders left: no live $RELAY_USER while staging)"
-            else
-                rm -f "$dst.new"; die "unrendered placeholder in ${f%%:*}"
-            fi
+        left="$(leftover_placeholders "$dst.new")"
+        # DEFERRED to load time, this one token in this one file: the forwarder's uid
+        # does not exist until deploy.sh --with-webrtc creates the account, so
+        # edy-rdp-webrtc-net substitutes it when it loads the table.
+        if [[ "${f%%:*}" == hardening/edy-rdp-webrtc.nft ]]; then left="${left//@FWD_UID@ /}"; fi
+        # A staged install has no live $RELAY_USER. That excuses @RELAY_UID@ and
+        # nothing else, so a staged run refuses what a root run would refuse.
+        if [[ -n "$D" && "$left" == *@RELAY_UID@* ]]; then
+            left="${left//@RELAY_UID@ /}"
+            say staged "$dst (@RELAY_UID@ left: no live $RELAY_USER while staging)"
         fi
+        [[ -z "$left" ]] || { rm -f "$dst.new"; die "unrendered placeholder in ${f%%:*}: $left"; }
         chmod 0644 "$dst.new"; mv -f -- "$dst.new" "$dst"; say installed "$dst"
     done
 
