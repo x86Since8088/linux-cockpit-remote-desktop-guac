@@ -1,3 +1,9 @@
+## 1.25.4.20261228 - 2026-12-28
+
+### Fixed
+- **Selkies: the settings sidebar and its dock toggle are back.** The start script passed `--ui-show-sidebar=false`; until 1.25.3 the client never received the server's settings and showed its built-in defaults (sidebar visible), and 1.25.3 made the flag take effect and hid it. It is now `--ui-show-sidebar=true`. The core buttons, the logo and the Files/Apps/Sharing/Gamepads/Webcam/Audio sections stay hidden; Video Settings, Screen, Stats, Clipboard and Shortcuts show.
+- Tests: `selkies/test_selkies_broker.py` and `tests/golden/modes.json` follow the flag; `docs/SELKIES.md` updated.
+
 ## 1.25.3.20261227 - 2026-12-27
 
 ### Fixed

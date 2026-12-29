@@ -244,7 +244,8 @@ Flags turned **off** for v1 (explicit on the command line so a changed upstream 
 | `--second-screen=false` | single display |
 | `--pelorus=false` | the built-in AI desktop agent API is off |
 | `--enable-metrics-http=false` | no metrics endpoint |
-| `--ui-show-sidebar=false --ui-show-core-buttons=false --ui-show-logo=false` and `--ui-sidebar-show-{files,apps,sharing,gamepads,webcam,audio-settings}=false` | the Selkies chrome is hidden; the guac-rdp toolbar (Fullscreen, Disconnect, End session, key status) replaces it. The *Apps* panel would also fetch a remote catalog |
+| `--ui-show-core-buttons=false --ui-show-logo=false` and `--ui-sidebar-show-{files,apps,sharing,gamepads,webcam,audio-settings}=false` | the core buttons, the logo and the unused sections are hidden. The *Apps* panel would also fetch a remote catalog |
+| `--ui-show-sidebar=true` (1.25.4) | the Selkies settings sidebar and its dock toggle stay available (Video Settings, Screen, Stats, Clipboard, Shortcuts) beside the guac-rdp toolbar (Fullscreen, Disconnect, End session, key status). It was `false` until 1.25.3, but the client never received the server settings before 1.25.3 and so showed the sidebar anyway; 1.25.3 made the flag take effect and removed it |
 
 Left on: `--enable-resize=true` (the remote screen follows the browser window) and `--enable-clipboard=true`
 (both directions, browser permission prompts apply). `--basic-auth` is on with the per-start password.
