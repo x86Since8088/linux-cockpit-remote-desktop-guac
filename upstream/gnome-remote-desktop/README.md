@@ -55,11 +55,14 @@ ninja -C build src/gnome-remote-desktop-daemon
 cp -a /usr/libexec/gnome-remote-desktop-daemon /usr/libexec/gnome-remote-desktop-daemon.orig-edt1
 install -m0755 build/src/gnome-remote-desktop-daemon /usr/libexec/gnome-remote-desktop-daemon
 systemctl restart gnome-remote-desktop.service
+# then, for each user with a running remote session: restart their
+# gnome-remote-desktop-handover.service (docs/KNOWN_ISSUES.md I130)
 ```
 One binary serves `--system` (3390) and `--handover` (greeter); both sides of the patch
 ship in it. The greeter's handover daemon is spawned per-connection by GDM, so it picks
 up the new binary on the next connect. A door credential must be configured:
-`grdctl --system rdp set-credentials rdplogin <key>` (the client passes NLA against it;
+`grdctl --system rdp set-credentials rdplogin` (it prompts for the key; never put it on the
+command line, which pkexec logs. The client passes NLA against it;
 the real login happens at the GDM greeter). NOTE: an apt upgrade of gnome-remote-desktop
 overwrites the daemon — re-apply after upgrades.
 

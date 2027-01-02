@@ -17,6 +17,7 @@ HTTPS channel.
 | Relay socket present | `ls -l /run/edy-rdp/guacd.sock` | mode `0660`, group `cockpit-guac-rdp` |
 | Reaper timer | `systemctl status edy-rdp-reaper.timer` | `active (waiting)` |
 | Credential rotation | `systemctl list-timers edy-rdp-rotate-rdplogin.timer` | next run shown |
+| 3390 login accepted but stays at the greeter | `journalctl --user -u gnome-remote-desktop-handover -g "session id"` (as that user) | empty; else restart that unit (KNOWN_ISSUES I130) |
 | Start-time bootstrap | `journalctl -u edy-rdp-relay -g bootstrap` | `[bootstrap] env OK`, `prereqs OK`, `venv.env: unchanged` (or `wrote`) at the last start; never a `FAIL` line |
 | Interpreter in use | `cat /opt/cockpit-guac-rdp/venv.env` | `EDY_RDP_PYTHON=/usr/bin/python3` while `requirements.txt` is empty; the venv's python3 once it is not |
 | Pulse bind (audio) | `mountpoint /run/edy-rdp-pulse/native` + `findmnt -o TARGET,PROPAGATION /run/edy-rdp-pulse` | `is a mountpoint` after a seat login; propagation `shared` |

@@ -245,7 +245,8 @@ A `.env` carries **locations and settings, never a secret** — `install.sh` and
 relay's start-time bootstrap refuse a value that looks like a credential (same check,
 same library). The 3390 door key in particular lives
 in gnome-remote-desktop's own credential store, written by
-`edy-rdp-rotate-rdplogin`; only the *username* appears here.
+`edy-rdp-rotate-rdplogin` (on stdin, never a command line; needs gnome-remote-desktop 47+);
+only the *username* appears here.
 
 Apply changes with `systemctl restart edy-rdp-relay.service` (and
 `edy-rdp-guacd.service` for the image).
