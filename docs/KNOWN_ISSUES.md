@@ -331,7 +331,7 @@ password field accepts typed input; a correct password lands the user's GNOME de
 `Aborting handover` (no 30 s timeout). Two non-grd gotchas surfaced while testing and are recorded so
 they are not re-diagnosed as grd bugs:
   1. **Door credential required.** grd Remote Login needs an RDP "door" credential in the system SAM
-     (`grdctl --system rdp set-credentials rdplogin <key>`); with an empty credentials.ini the client
+     (`grdctl --system rdp set-credentials rdplogin`, key on stdin); with an empty credentials.ini the client
      dies at NLA with `ntlm_fetch_ntlm_v2_hash: Could not find user in SAM` / `SEC_E_NO_CREDENTIALS`,
      well before the handover. The real user login still happens at the GDM greeter (see I15/I16).
   2. **FreeRDP3 client defaults to Kerberos.** This host is AD-joined (realm AD.EDT1.LAB), so winpr
@@ -379,7 +379,7 @@ by the grd patch rather than by a receive-deny.
 
 **Net state of the 3390 greeter path:** fully working for native RDSTLS clients (xfreerdp3, mstsc). Two
 pieces are required together — the grd method-call patch AND handover.conf policy v2 — plus a configured
-door credential (`grdctl --system rdp set-credentials rdplogin <key>`). guacd (FreeRDP2) still cannot do
+door credential (`grdctl --system rdp set-credentials rdplogin`, key on stdin). guacd (FreeRDP2) still cannot do
 RDSTLS, so the browser plugin's Isolated scenario keeps the per-user headless path; the greeter is the
 native-client route.
 
@@ -2319,3 +2319,22 @@ page; the modal is only hidden by itself if the page reconnects on its own (clie
   trace, tab) holds no credentials, and none were added. Double clicks cause a single reload.
 **Verified:** unit tests `tests/js/popout_reconnect_modal.test.js` (fake DOM; wiring asserted on the shipped source). **Not verified:** a real
 browser (no live-host changes).
+
+### I130 · The nightly door-key rotation stranded remote sessions at the greeter, and logged the key · Sev M · FIXED (1.27.2.20270102)
+**Symptom (seen live 2027-01-02):** after `edy-rdp-rotate-rdplogin` ran, a 3390 login by a user who already had a remote session was
+accepted by GDM and then stayed at the greeter. `/org/gnome/RemoteDesktop/Rdp/Handovers/session<ID>` showed `HandoverIsWaiting=true`.
+**Cause:** the restarted system daemon no longer knows the session's `gnome-remote-desktop-handover.service`. The helper calls
+`RequestHandover` too early, gets `NO_HANDOVER` and watches for objects; when its object appears, gnome-remote-desktop 50.2 looks the
+session up with `sd_pid_get_session(getpid())`, which fails for a process in `user@UID.service` ("Could not get session id"), and gives up.
+**Fix:** after the restart the rotation finds every remote graphical user session (active or online), waits about 20 s in total for its
+handover object and restarts only that user's handover helper, if it is active. No object: logged, not restarted.
+**Manual recovery** (as root, once the `Handovers/session<ID>` object exists; the desktop is not touched):
+`runuser -u USER -- env XDG_RUNTIME_DIR=/run/user/UID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/UID/bus systemctl --user restart gnome-remote-desktop-handover.service`
+(as that user: `systemctl --user restart gnome-remote-desktop-handover.service`). The same applies after any other restart of
+`gnome-remote-desktop.service`, e.g. a package upgrade or a daemon rebuild.
+**Key in the journal:** `grdctl --system` re-runs itself through pkexec, which logs the full command line. The key now goes in on stdin
+(`printf '%s\n' "$key" | grdctl --system rdp set-credentials rdplogin`, username as the only argument). Reading both from a pipe
+crashes grdctl 50.2 (each prompt buffers the whole pipe), so keep the username in argv. grdctl 46 takes argv only: the rotation
+refuses there; the isolated-session start (no pkexec) falls back to argv. Old journal entries are left as they are.
+**Verified:** stub tests `tests/rotate_handover_test.py`; password-on-stdin against the real grdctl 50.2 `--headless` with a throwaway
+HOME. **Not verified:** a live rotation, and the stdin path through `--system`/pkexec (read from source: the child inherits stdin).

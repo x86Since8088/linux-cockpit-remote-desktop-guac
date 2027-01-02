@@ -47,6 +47,9 @@ python3 -W ignore "$SRC/tests/session_schema_test.py" || { echo "  FAIL"; fail=1
 
 echo "== Applications page: schemas, profile validator (shared corpus), admin catalog, per-app launcher =="
 python3 -W ignore "$SRC/tests/apps_test.py" || { echo "  FAIL"; fail=1; }
+echo "== 3390 door rotation: key off argv, handover helpers restarted (I130; stubs only) =="
+python3 -W ignore "$SRC/tests/rotate_handover_test.py" || { echo "  FAIL"; fail=1; }
+
 echo "== Installer: every imported selkies/edy_rdp_*.py module is in install.sh LIBS =="
 python3 -W ignore "$SRC/tests/install_libs_test.py" || { echo "  FAIL"; fail=1; }
 

@@ -1,3 +1,9 @@
+## 1.27.2.20270102 - 2027-01-02
+
+### Fixed
+- **After the nightly door-key rotation a Remote Login could stick at the greeter** (password accepted, desktop never shown) for a user whose remote session was already running. The rotation restarts the system gnome-remote-desktop daemon and the session's handover helper does not re-register by itself; the rotation now waits for each remote session's handover object and restarts that user's `gnome-remote-desktop-handover.service`. KNOWN_ISSUES I130.
+- **The door key was written to the journal.** It was passed to `grdctl --system rdp set-credentials` in argv, and grdctl's pkexec logs the command line. It now goes in on stdin (also the isolated session's gate credential). The rotation needs gnome-remote-desktop 47 or newer and refuses to rotate otherwise. Keys of earlier rotations remain in the journal; each is replaced by the next rotation.
+
 ## 1.27.1.20261229 - 2026-12-29
 
 ### Fixed

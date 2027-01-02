@@ -87,7 +87,10 @@ runU grdctl --headless rdp set-port "$port"            >/dev/null 2>&1
 runU grdctl --headless rdp disable-port-negotiation    >/dev/null 2>&1
 runU grdctl --headless rdp set-tls-cert "$cdir/rdp-tls.crt" >/dev/null 2>&1
 runU grdctl --headless rdp set-tls-key  "$cdir/rdp-tls.key" >/dev/null 2>&1
-runU grdctl --headless rdp set-credentials "$user" "$cred" >/dev/null 2>&1
+# password on stdin, not argv (any local user can read argv). grdctl 46 cannot read
+# it there and answers EX_USAGE (64); only then is argv used.
+printf '%s\n' "$cred" | runU grdctl --headless rdp set-credentials "$user" >/dev/null 2>&1
+[ "${PIPESTATUS[1]}" != 64 ] || runU grdctl --headless rdp set-credentials "$user" "$cred" >/dev/null 2>&1
 runU grdctl --headless rdp enable                      >/dev/null 2>&1
 runU systemctl --user restart gnome-remote-desktop-headless.service
 
